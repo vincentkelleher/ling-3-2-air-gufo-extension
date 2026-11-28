@@ -1080,4 +1080,10 @@ the reference output. Thinking-off stays `Paris` / `Tokyo`, `stop`, one token.
 The same France request through the authenticated llama-swap front door on :8080
 (`Authorization: Bearer $AI_BOX_API_KEY`, model `ling-3.2-air`) returns `content: "Paris"`, no
 `reasoning_content`, `finish_reason: "stop"`, one completion token: llama-swap forwards
-`chat_template_kwargs` unchanged to the Gufo upstream.
+`chat_template_kwargs` unchanged to the Gufo upstream. A longer thinking-off answer ("three primary colors of
+light") also ends `finish_reason: "stop"` after 14 tokens with no reasoning.
+
+Known limitation, unchanged here: client `stop` sequences are refused with "stop sequences require exact
+incremental token decoding" because the runner descriptor does not claim
+`capabilities.incremental_text_is_exact`. EOS stopping is unaffected (above); the field is forwarded by the
+front door and rejected by the host before the runner is entered.
