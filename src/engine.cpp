@@ -189,6 +189,20 @@ struct Engine::Impl {
   float* bgate{nullptr};
   float* bup{nullptr};
   float* bout{nullptr};
+  /// Grouped-MoE scratch: one slot per (row, expert) pair, plus the prepared
+  /// activations for the gate/up (per row) and down (per pair) integer dots.
+  float* bpair_gate{nullptr};
+  float* bpair_up{nullptr};
+  float* bpair_down{nullptr};
+  std::int8_t* bpair_q8{nullptr};
+  float* bpair_scale{nullptr};
+  int* bpair_sums{nullptr};
+  std::int8_t* bchunk_q8{nullptr};
+  float* bchunk_scale{nullptr};
+  int* bchunk_sums{nullptr};
+  /// Measurement only: LING3_MOE_TIMING wraps the routed-MoE stage in events.
+  hipEvent_t moe_start{nullptr};
+  hipEvent_t moe_stop{nullptr};
   float* blogits{nullptr};
   float* snapshot{nullptr};
   std::size_t snapshot_floats{0};
@@ -408,6 +422,10 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   // The widest activation the prepared/wide path quantises is the KDA inner width (the
   // output projection reads it); the rest are n_embd.
   const std::size_t act_cols = std::max<std::size_t>(config.n_embd, config.KdaInner());
+  // Grouped MoE keeps one slot per (chunk row, selected expert).
+  const std::size_t grouped_pairs =
+      static_cast<std::size_t>(Impl::kMaxChunk) * config.n_expert_used;
+  const std::size_t grouped_ff = grouped_pairs * config.n_ff_exp;
 
   auto alloc = [](float** pointer, std::size_t count) {
     return hipMalloc(reinterpret_cast<void**>(pointer), count * sizeof(float)) ==
@@ -471,6 +489,14 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
       alloc(&m.bgate, Impl::kMaxChunk * config.n_ff_exp) &&
       alloc(&m.bup, Impl::kMaxChunk * config.n_ff_exp) &&
       alloc(&m.bout, Impl::kMaxChunk * n_embd) &&
+      alloc(&m.bpair_gate, grouped_ff) && alloc(&m.bpair_up, grouped_ff) &&
+      alloc(&m.bpair_down, grouped_pairs * n_embd) &&
+      hipMalloc(reinterpret_cast<void**>(&m.bpair_q8), grouped_ff * sizeof(std::int8_t)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bpair_scale), (grouped_ff / 256) * sizeof(float)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bpair_sums), (grouped_ff / 256) * 8 * sizeof(int)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bchunk_q8), static_cast<std::size_t>(Impl::kMaxChunk) * n_embd * sizeof(std::int8_t)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bchunk_scale), (static_cast<std::size_t>(Impl::kMaxChunk) * n_embd / 256) * sizeof(float)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bchunk_sums), (static_cast<std::size_t>(Impl::kMaxChunk) * n_embd / 256) * 8 * sizeof(int)) == hipSuccess &&
       alloc(&m.blogits, 8 * static_cast<std::size_t>(config.n_vocab)) &&
       alloc(&m.snapshot, config.n_layer_total *
                              (9 * kda_inner +
@@ -1440,6 +1466,13 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     if (error != nullptr) *error = "engine: chunk size out of range";
     return false;
   }
+  // Measurement knob: accumulate the routed-MoE stage's GPU time per chunk.
+  const bool moe_timing = std::getenv("LING3_MOE_TIMING") != nullptr;
+  double chunk_moe_ms = 0.0;
+  if (moe_timing && m.moe_start == nullptr) {
+    hipEventCreate(&m.moe_start);
+    hipEventCreate(&m.moe_stop);
+  }
 
   for (int i = 0; i < M; ++i) {
     hip::LaunchEmbeddingRow(dev(weights.token_embd),
@@ -1659,16 +1692,49 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                               c.n_expert, c.n_group, c.n_group_used, c.n_expert_used,
                               c.expert_weights_scale, m.brouter_ids, m.brouter_w,
                               static_cast<std::size_t>(M), c.n_expert, stream);
-      for (int i = 0; i < M; ++i) {
-        const std::size_t row = static_cast<std::size_t>(i) * n_embd;
-        const std::size_t slot = static_cast<std::size_t>(i) * c.n_expert_used;
-        hip::LaunchMoeGather(dev(layer.gate_exps), Storage(layer.gate_exps.type),
-                             dev(layer.up_exps), Storage(layer.up_exps.type),
-                             dev(layer.down_exps), Storage(layer.down_exps.type), n_embd,
-                             c.n_ff_exp, m.bffnh + row, m.brouter_ids + slot,
-                             m.brouter_w + slot, c.n_expert_used, m.bx + row,
-                             m.expert_gate, m.expert_up, m.expert_down, m.moe_q8,
-                             m.moe_scale, m.moe_sums, stream);
+      // Grouped expert read: one launch per weight matrix over the chunk, with the
+      // (expert, token) buckets built and read on the device. Opt-in: it is 1.5x on
+      // prefill but did not reach the 3x the schedule was expected to buy, so the
+      // per-row loop stays the default (notes/prefill-design.md). The grouped path is
+      // bit-identical to it (same integer dots, same combine order).
+      if (moe_timing) {
+        hipEventRecord(m.moe_start, stream);
+      }
+      bool grouped = std::getenv("LING3_GROUPED_MOE") != nullptr && M > 1;
+      if (grouped) {
+        const hip::MoeGroupedWorkspace work{
+            m.bcounts,       m.bcursor,        m.boffsets,
+            m.bslots,        m.bpair_gate,     m.bpair_up,
+            m.bpair_down,    m.bchunk_q8,      m.bchunk_scale,
+            m.bchunk_sums,   m.bpair_q8,       m.bpair_scale,
+            m.bpair_sums};
+        grouped = hip::LaunchMoeGatherGrouped(
+            dev(layer.gate_exps), Storage(layer.gate_exps.type),
+            dev(layer.up_exps), Storage(layer.up_exps.type),
+            dev(layer.down_exps), Storage(layer.down_exps.type), n_embd,
+            c.n_ff_exp, m.bffnh, static_cast<std::size_t>(M), c.n_expert_used,
+            m.brouter_ids, m.brouter_w, c.n_expert, work, m.bx, stream);
+      }
+      if (!grouped) {
+        for (int i = 0; i < M; ++i) {
+          const std::size_t row = static_cast<std::size_t>(i) * n_embd;
+          const std::size_t slot = static_cast<std::size_t>(i) * c.n_expert_used;
+          hip::LaunchMoeGather(dev(layer.gate_exps), Storage(layer.gate_exps.type),
+                               dev(layer.up_exps), Storage(layer.up_exps.type),
+                               dev(layer.down_exps), Storage(layer.down_exps.type),
+                               n_embd, c.n_ff_exp, m.bffnh + row,
+                               m.brouter_ids + slot, m.brouter_w + slot,
+                               c.n_expert_used, m.bx + row, m.expert_gate,
+                               m.expert_up, m.expert_down, m.moe_q8, m.moe_scale,
+                               m.moe_sums, stream);
+        }
+      }
+      if (moe_timing) {
+        hipEventRecord(m.moe_stop, stream);
+        hipEventSynchronize(m.moe_stop);
+        float elapsed = 0.0f;
+        hipEventElapsedTime(&elapsed, m.moe_start, m.moe_stop);
+        chunk_moe_ms += elapsed;
       }
       hip::LaunchGemm(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
                       c.n_ff_shexp, n_embd, m.bffnh, M, n_embd, m.bffa, c.n_ff_shexp,
@@ -1741,6 +1807,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       *error = std::string("engine: chunked prefill failed: ") + hipGetErrorString(status);
     }
     return false;
+  }
+  if (moe_timing) {
+    std::fprintf(stderr, "[moe] rows %d moe_ms %.3f\n", M, chunk_moe_ms);
   }
   return true;
 }

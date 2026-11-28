@@ -36,6 +36,52 @@ void LaunchBuildExpertLists(const std::int32_t* ids, std::size_t tokens,
                             std::vector<std::int32_t>* host_counts = nullptr,
                             std::vector<std::int32_t>* host_offsets = nullptr);
 
+/// Builds the per-expert buckets entirely on the device: `counts`, exclusive
+/// `offsets` (and `cursor` seeded from them) plus the pair slots grouped by
+/// expert. Unlike LaunchBuildExpertLists it never reads the device back to the
+/// host and never synchronises the stream, so one chunk costs no host round trip.
+void LaunchBuildExpertBuckets(const std::int32_t* ids, std::size_t tokens,
+                              std::size_t top_k, std::size_t n_expert,
+                              std::int32_t* counts, std::int32_t* cursor,
+                              std::int32_t* offsets, std::int32_t* slots,
+                              hipStream_t stream);
+
+/// Device scratch for the grouped routed MoE over a chunk of `rows` rows. The
+/// sizes in the comments use `top_k` selections per row, expert width `n_ff` and
+/// hidden width `n_embd`.
+struct MoeGroupedWorkspace {
+  std::int32_t* counts;   // n_expert
+  std::int32_t* cursor;   // n_expert
+  std::int32_t* offsets;  // n_expert
+  std::int32_t* slots;    // rows * top_k
+  float* pair_gate;       // rows * top_k * n_ff
+  float* pair_up;         // rows * top_k * n_ff
+  float* pair_down;       // rows * top_k * n_embd
+  std::int8_t* act_x;     // rows * n_embd
+  float* act_x_scale;     // rows * n_embd / 256
+  int* act_x_sums;        // rows * n_embd / 256 * 8
+  std::int8_t* act_pair;  // rows * top_k * n_ff
+  float* act_pair_scale;  // rows * top_k * n_ff / 256
+  int* act_pair_sums;     // rows * top_k * n_ff / 256 * 8
+};
+
+/// Grouped routed MoE for a whole chunk: the buckets are built on the device and
+/// each weight matrix (gate, up, down) is covered by exactly one launch whose
+/// grid walks the bucket list in device memory. Every selected expert's weights
+/// are read once per chunk instead of once per row, and the slots are combined
+/// into `out` (the chunk's residual, added into) in the same order the per-row
+/// path uses, so the result is identical to LaunchMoeGather per row. Q4_K/Q6_K
+/// take the prepared integer dot with weight reuse across a bucket; other
+/// storages keep the exact float dot the per-row path falls back to. Returns
+/// false only if a matrix width is not usable (nothing is launched then).
+[[nodiscard]] bool LaunchMoeGatherGrouped(
+    const void* gate_exps, StorageType gate_type, const void* up_exps,
+    StorageType up_type, const void* down_exps, StorageType down_type,
+    std::size_t n_embd, std::size_t n_ff, const float* x, std::size_t rows,
+    std::size_t top_k, const std::int32_t* ids, const float* weights,
+    std::size_t n_expert, const MoeGroupedWorkspace& work, float* out,
+    hipStream_t stream);
+
 /// `dst[i][*] = src[indices[i]][*]` for `count` rows of `width` floats.
 void LaunchGatherRows(const float* src, const std::int32_t* indices,
                       std::size_t count, std::size_t width, float* dst,
