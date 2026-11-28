@@ -25,9 +25,10 @@ at the bottom.
   tokenizer on 184 cases (9,807 tokens) — and a chat renderer byte-identical to
   the model's own Jinja template on 18 cases.
 - **Text engine on the GPU**: all 43 blocks (35 KDA + 7 MLA + the MTP block, used
-  only for opt-in speculation), MoE routing and expert gather, LM head, greedy sampler. Weights
-  are registered zero-copy from the reader's mapping, so an 80 GiB model loads in
-  ~2 s warm.
+  only for opt-in speculation), MoE routing and expert gather, LM head, and token
+  selection: the device argmax for a greedy request, Gufo's own sampler otherwise.
+  Weights are registered zero-copy from the reader's mapping, so an 80 GiB model
+  loads in ~2 s warm.
 - **Usable from the CLI**: `gufo prompt`, `gufo chat` and `gufo bench` run the
   model (chunked prefill 16.8 tok/s, decode 16.9 tok/s on this box). The same
   runner serves HTTP through Gufo's component cache and continuation path.
@@ -35,6 +36,19 @@ at the bottom.
   sentence as llama.cpp; the two agree for 53 characters before a near-tie
   (0.048 logit margin) sends them apart, and 1 of 4 pinned cases is
   token-identical end to end.
+- **Sampling through the host's sampler**: a request that
+  `SamplingConfig::can_use_unmodified_argmax` accepts (temperature 0, no penalty,
+  constraint or reasoning budget) takes the device argmax and never copies the
+  logit row, so greedy output is unchanged — `tools/check_http_restore.py`, which
+  pins temperature 0, still matches a cold server byte for byte. Anything else
+  (temperature above zero, top-k/top-p/min-p, repeat/frequency/presence
+  penalties, a grammar, a reasoning budget) is decided by Gufo's `SamplerState`
+  over the full logit row (`src/sampling_policy.hpp`), so the filters are the
+  host's, not a second implementation (`tests/sampling_test.cpp`). Live: one
+  prompt returns the greedy completion at temperature 0, and two different ones
+  at temperature 0.9 with seeds 1234 and 99, all HTTP 200. Token logprobs are
+  not collected, and speculation stays greedy-only, so a sampled request never
+  speculates.
 - **MTP speculative decoding in the serving path, opt-in**: block 42 drafts one
   token from the base model's final hidden state, one chunked pass verifies
   `{current, draft}`, and the runner re-feeds exactly the accepted prefix. Output is
@@ -118,7 +132,14 @@ buy about 1.3x.
   task, same meaning, different wording. The integer per-group dots already match
   llama.cpp's dot products (`tests/dot_vs_gufo_test.cpp`), so the residual is
   elsewhere.
-- **No sampler beyond greedy**, no reasoning markers, no tool-call dialect.
+- **Sampling is the host sampler on the full row, and nothing more**: token
+  logprobs are not collected (`logprobs` is null even when a request asks), and
+  MTP speculation is gated to unmodified argmax requests, so temperature above
+  zero never speculates. The reasoning markers are the 7-byte `<think` + `>` /
+  `</think` + `>` (not the Qwen-family `<think` + `ing>`), and tool calls render
+  as `<tool_call>` / `<arg_key>` / `<arg_value>`; `tests/chat_template_test.cpp`
+  asserts both, including that a rendered call reads back as the call it was
+  given.
 
 ## Quality
 
@@ -126,7 +147,8 @@ buy about 1.3x.
 Gufo's reference and llama.cpp, the per-stage numerical differences, the golden-set
 result (1 of 4 cases token-identical, the rest one token apart at a 0.048 logit
 margin), the verified vision tower with its parity numbers, the opt-in MTP
-speculation and its measured acceptance and cost, and the known gaps.
+speculation and its measured acceptance and cost, how token selection follows the
+host's sampler with greedy unchanged, and the known gaps.
 
 ## Layout
 

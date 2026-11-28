@@ -24,8 +24,10 @@ Reference implementation: **llama.cpp**, `src/models/bailingmoe3.cpp` (checkout
 | --- | --- |
 | tokenizer vs the checkpoint's `tokenizer.json` | byte-exact on **184 cases / 9,807 tokens**, including NFC, contractions, CJK, emoji, whitespace edge cases and special tokens |
 | chat template vs the model's own Jinja template | byte-identical on **18 cases**: plain, system, thinking on/off, preserved thinking, tool calls, tool responses, images with and without ids, other roles |
-| reasoning markers | the vocabulary's token is the 7-byte `<think` + `>` (`156903`), **not** the 8-character spelling other Qwen-family models use; the renderer and prompt builder both use the 7-byte form |
+| reasoning markers | the vocabulary's token is the 7-byte `<think` + `>` (`156903`), **not** the Qwen-family `<think` + `ing>`; the renderer and prompt builder both use the 7-byte form, and `tests/chat_template_test.cpp` asserts that form present (with the `detailed thinking on` preamble) and `<think` + `ing>` absent, so the absence check cannot pass vacuously |
+| tool-call dialect | a rendered call is `<tool_call>` + name + `<arg_key>`/`<arg_value>` pairs, read back into the same name and arguments by `tests/chat_template_test.cpp`; several calls in one turn and the `<tool_response>` framing they answer with are asserted too |
 | sampling defaults | temperature 1.0, top_k 20, top_p 0.95, parsed from `general.sampling.*` and asserted |
+| token selection | unmodified greedy requests keep the device argmax; everything else is decided by the host's `SamplerState` over the full logit row (`tests/sampling_test.cpp`, GPU-free) |
 
 ## 3. Forward pass
 
@@ -196,7 +198,39 @@ Enable with `LING3_SPEC_DRAFTS=1` in the server environment; leave it unset (or 
 plain decode. `tools/check_http_restore.py --dump DIR` writes every completion by prompt
 hash plus each server log, which is how spec-off/spec-on byte identity is checked.
 
-## 6. Known gaps
+## 6. Token selection is the host's sampler (2026-11-28)
+
+`SelectNext` asks `src/sampling_policy.hpp` which of two paths a step takes. A request that
+`SamplingConfig::can_use_unmodified_argmax` accepts (`src/core/sampling.hpp`: temperature 0,
+no penalties, no constraint, no reasoning budget) takes the engine's device argmax and never
+copies the logit row, so greedy output is byte-identical to the runner before sampling existed:
+`tools/check_http_restore.py` (which pins temperature 0) still prints all three OK lines,
+including the byte-for-byte match against a cold server. Anything that can move the argmax or
+needs a draw — temperature above zero (and then whatever top-k/top-p/min-p the request sets),
+repeat/frequency/presence penalties, a JSON/tool grammar, a reasoning budget — copies the full
+row (`Engine::ReadLogits`, `VocabSize()` floats) and calls `SamplerState::Sample`, so penalties,
+temperature, top-k, top-p, min-p and the constraint mask run in the host's fixed order rather
+than in a second implementation here. `TakesArgmax` also
+asks `SamplerState::CanSelectArgmax` for the two host states that already fix the answer (a
+forced reasoning-budget token, or a grammar that admits the argmax), mirroring what Gufo's own
+Qwen runner does. The host calls `SamplerState::Accept` on the returned token after `SelectNext`,
+so the policy never accepts.
+
+`tests/sampling_test.cpp` drives the policy with synthetic rows and real `SamplerState`s: greedy
+takes the argmax without a row fetch, temperature 1 samples the row's best token even when the
+passed argmax is a different token, top-k 1 samples rather than short-circuiting, a repeat
+penalty at temperature 0 goes through the sampler, and equal seeds with equal history reproduce
+the same token stream. Live on the served model, the same prompt returns the greedy completion at
+temperature 0 and two different completions at temperature 0.9 with seeds 1234 and 99, all
+HTTP 200.
+
+Limits, both host-contract shaped. Token logprobs are not collected: the runner never calls
+`sampling::CollectLogprobs`, so `logprobs` stays null in a `TextDecodeSelection` and a request
+asking for them receives none. MTP speculation stays gated on `can_use_unmodified_argmax`, so a
+sampled request never speculates — the verifier's speculative path assumes a plain argmax target
+(`src/core/speculative/speculative_verifier.cpp`).
+
+## 7. Known gaps
 
 | gap | status |
 | --- | --- |
@@ -204,4 +238,5 @@ hash plus each server log, which is how spec-off/spec-on byte identity is checke
 | MTP speculative decoding | **wired, opt-in behind `LING3_SPEC_DRAFTS=1` (default off); slower than plain decode** — K=1, greedy only. `VerifyDrafts` matches two `ForwardToken`s row for row, and the serving step reproduces plain greedy over 32 tokens with logits delta 0 (`tests/mtp_test.cpp`). Measured at HEAD: 8/182 drafts accepted (4.4 %) over three 64-token greedy requests (3/61, 1/62, 4/59), decode **7.10-7.33 tok/s** against 19.84-19.85 with speculation off (~2.7x slower); the restore suite's shorter 12-token prompts accepted 12/77 (15.6 %, per request 0-42.9 %). Spec-off and spec-on completions are byte-identical through restore, a two-turn continuation and two concurrent banks (`tools/check_http_restore.py --dump`, empty diffs). The older **58 % (18/31)** figure does not reproduce at HEAD: `LING3_MTP=1` in `tests/forward_test.cpp` measures 0-2 of 23-30 on the same prompts, so the 1.15x model is void and the measured cost is at least the modeled ~1.8x. |
 | Vision (mmproj) | **implemented and verified** at the engine level (numpy reference 3.2e-06, llama.cpp parity 0.04 %) and through `gufo prompt --image`: on the red-circle/blue-square/"ling" test image the CLI answers "A large red circle is centered on a light background with a smaller blue square inside it" (`--think off`), and names the "ling" text with thinking on. The first CLI run exposed a stride bug — `GenerateWithImages` walked the 2560-wide projected rows by the 576-row count, so the conditioning was lost — now fixed in `src/drivers.cpp` and guarded by a rows/markers/width check |
 | Token-for-token equality | **not met**; one-token deviation at a 0.048 margin, documented above |
+| Sampling | **implemented per the host contract** — greedy keeps the device argmax (byte-identical through `tools/check_http_restore.py`); temperature>0, top-k/top-p/min-p, penalties, grammar and reasoning budget are the host's `SamplerState` over the full row (`tests/sampling_test.cpp`). **Token logprobs are not collected** (`logprobs` stays null), and speculation is greedy-only, so a sampled request never speculates |
 | Roofline gates | decode **32-34 %** of 49.9 tok/s (16.2-17.0 tok/s at depth 0); prefill **0.37-0.38 %** of 6,277 tok/s (**23.4-23.8 tok/s** at pp2048, 32-token chunks); decode at depth 2048 is 15.72 tok/s (31.5 %) — both gates still far off |
