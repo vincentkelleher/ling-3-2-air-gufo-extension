@@ -132,3 +132,73 @@ Accept a run only if `cached_tokens` is 0, `prompt_n` equals `prompt_tokens`, an
 service log line for that request says `cache=miss cached_tokens=0 prefill_tokens=<rows>`.
 Cross-check the totals against `llamacpp:prompt_tokens_total` and
 `llamacpp:prompt_seconds_total` at `/metrics`.
+
+## 2.4 Cold harness baseline and full-row stage profile (2026-11-28, tree `d685191`)
+
+The serving container was stopped for this window (it was recreated afterwards), so the
+harness had the GPU to itself. Command shape, inside the Nix devshell container:
+
+```sh
+python3 tools/bench_report.py --engine /work/engine_wrap.sh \
+  --model /models/bartowski/Ling-3.2-air-GGUF/Ling-3.2-air-Q4_K_M/Ling-3.2-air-Q4_K_M-00001-of-00003.gguf \
+  --prompt-file /work/pp2048.txt --expect-prefill-rows 2420 --chunked-prefill 32 \
+  --runs 3 --no-roofline
+```
+
+Three depths, three runs each, 2 420 prefill rows of a 2 421-token prompt, cold and
+chunked at width 32:
+
+| depth | prefill tok/s (runs) | median | decode tok/s |
+| --- | --- | --- | --- |
+| 0 | 29.28 / 29.26 / 29.27 | **29.27** | 18.24 |
+| 512 | 29.27 / 29.25 / 28.90 | 29.25 | 17.96 |
+| 2 048 | 28.57 / 28.67 / 28.56 | 28.57 | 17.27 |
+
+This reproduces the documented ~29.5 tok/s (33.9 ms/row) on the current tree, and confirms
+that per-row cost rises a few percent by depth 2 048. Width 32 is the shipped default.
+
+**Stage profile**, `rocprofv3 --kernel-trace` around one 2 420-row pass at width 32 (one
+decode step included). Profiling inflates wall time (121.04 s of kernel time against 82.65 s
+unprofiled, 1.46x), so the shares are the content and the scaled milliseconds are indicative:
+
+| stage | kernels | share | scaled s / pass | ms / row |
+| --- | --- | --- | --- | --- |
+| routed MoE gather | `GemvExperts*` (all variants) + `MoeCombine` | **42.9 %** | 35.4 | 14.6 |
+| chunk GEMMs (dense + shared) | `GemvPreparedKernel<1>` | **26.9 %** | 22.3 | 9.2 |
+| dense/shared GEMV | `GemvKernel<0>`, `GemvKernel<1>` | 10.4 % | 8.6 | 3.6 |
+| KDA recurrence | `DeltaRule`, `Conv1dStep`, `KdaGate` | 6.0 % | 4.9 | 2.0 |
+| MLA attention | `Scores`, `Softmax`, `LatentSum`, `ValueAbsorb`, `AbsorbQ`, `MlaAppend`, `SplitQ`, `Rope` | 5.6 % | 4.6 | 1.9 |
+| router | `RouterKernel<false>` | 4.2 % | 3.5 | 1.4 |
+| epilogue + quantize | `Quantize*`, `Silu`, `Axpy`, `Mul*`, `Sigmoid` | 2.4 % | 2.0 | 0.8 |
+| norms | `RmsNorm`, `L2Norm` | 1.3 % | 1.1 | 0.4 |
+| argmax + other | `Argmax`, copies, embedding | 0.3 % | 0.2 | 0.1 |
+
+The shares sum to 100 %. The MoE gather still dominates, now with the dense/shared GEMM
+path second: at width 32 the chunked GEMM is 561 672 launches (one block per row-tile),
+so it amortises each weight read over at most 8 rows.
+
+**Budget to 1 ms/token** (`tools/prefill_budget.py --rows 2420 --target-ms 1.0`): the
+modelled floor is 0.471 ms/token = 2 124 tok/s; the 1 ms target is 2.12x it. Per-token
+budgets sum to 1 000 µs: attention 516, experts 401, shared 50, dense 20, router 11,
+head 1.6, norms/embedding ~0. The measured pass is 34.15 ms/row, so every stage is far
+outside its budget — the routed gather alone is 14.6 ms/row against a 401 µs budget.
+
+The bandwidth table is the binding constraint: at 237 GB/s, 1 ms/token allows 237 MB read
+per evaluated token. Distinct-expert reuse gives
+
+| chunk width | MB/token | cap tok/s |
+| --- | --- | --- |
+| 32 (shipped) | 1 017.4 | 233 |
+| 64 | 787.2 | 301 |
+| 128 | 529.2 | 448 |
+| 256 (engine buffer) | 298.8 | **793** |
+| one full pass | 32.3 | 7 331 |
+
+So **the combination that reaches ≥1 000 tok/s is: a chunk of at least 327 rows (the
+engine buffers 256 today), one device-side grouped expert gather that reads each selected
+expert once per chunk without a host loop, the dense/shared GEMM widened to that chunk,
+and the KDA/MLA stages inside their 1 ms shares.** At 256 rows the bandwidth bound alone
+caps the pass at 793 tok/s, so widening the buffer is a prerequisite, not an optimisation.
+This agrees with the earlier finding that the host-side grouped attempt (502 buckets,
+~6 launches each) lost 3.4x: the win requires the grouping to be one launch per matrix
+on the device, not a host loop over experts.

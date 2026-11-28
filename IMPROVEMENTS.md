@@ -1068,8 +1068,10 @@ reference (`llama-completion`, `-ngl 0`, same Q4_K_M shard, identical rendered p
 (`Tokenizer::Decode` skips control tokens unless `keep_control`), so the response parser never saw
 the close marker and glued the answer onto the reasoning. `Ling3Runner::Decode` and `SelectNext`'s
 per-token piece now decode with `keep_control=true`; the turn terminators are stopped before they
-reach the stream. The same omission was hiding the tool-call markers (`<tool_call>`, `<arg_key>`,
-`<arg_value>`, `</tool_call>` are control tokens too), so tool calls could never have parsed.
+reach the stream. The same omission would hide the tool-call markers (`<tool_call>`, `<arg_key>`,
+`<arg_value>`, `</tool_call>` are control tokens too), but tool requests are still refused by
+`RenderAndTokenize` (`request.tools` non-empty returns nullopt), so no tool-call path is served
+today and this change does not claim to make one work.
 
 After the fix, live thinking on: `content: "391"`, `reasoning_content: "17 * 23 = 17 * 20 + 17 * 3
 = 340 + 51 = 391."`, `finish_reason: stop`, 40 completion tokens (36 reasoning) — token for token
