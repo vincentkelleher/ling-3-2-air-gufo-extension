@@ -1083,7 +1083,9 @@ The same France request through the authenticated llama-swap front door on :8080
 `chat_template_kwargs` unchanged to the Gufo upstream. A longer thinking-off answer ("three primary colors of
 light") also ends `finish_reason: "stop"` after 14 tokens with no reasoning.
 
-Known limitation, unchanged here: client `stop` sequences are refused with "stop sequences require exact
-incremental token decoding" because the runner descriptor does not claim
-`capabilities.incremental_text_is_exact`. EOS stopping is unaffected (above); the field is forwarded by the
-front door and rejected by the host before the runner is entered.
+Client `stop` sequences: the host refused them ("stop sequences require exact incremental token
+decoding") because the runner descriptor did not claim `capabilities.incremental_text_is_exact`. With
+`keep_control` decoding every published piece is now exactly its token's text, so the runner declares
+the capability (all four built-in runners do). Live, `stop: ["5"]` on "Count from 1 to 9": content
+`"1 2 3 4 "`, `finish_reason: "stop"`, 9 completion tokens — the matched text is excluded, as the
+OpenAI contract says. Before the change the same request was a 400.

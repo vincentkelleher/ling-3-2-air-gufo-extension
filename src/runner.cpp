@@ -390,6 +390,11 @@ TextRunnerDescriptor Ling3Runner::Descriptor() const {
   descriptor.max_context = impl_->max_context;
   descriptor.capabilities.supports_vision = !impl_->vision_model_path.empty();
   descriptor.capabilities.incremental_prefill = false;
+  // Each published piece is exactly its token's text: `SelectNext`/`Decode` decode
+  // with keep_control, so the control markers are not silently dropped and the
+  // host can keep byte-exact piece offsets. That is what lets it accept client
+  // `stop` sequences (the host refuses them when this is false).
+  descriptor.capabilities.incremental_text_is_exact = true;
   // Decode steps may publish two tokens: one MTP draft verified by the trunk when
   // the gate in DecodeStep is open. The default is one token per step.
   descriptor.capabilities.multi_token_decode = true;
