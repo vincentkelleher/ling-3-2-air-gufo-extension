@@ -956,3 +956,70 @@ HEAD is **0.9 % lower** (29.515 vs 29.79 tok/s), below the 2 % threshold and ins
 reading is "no more than ~1 %, possibly systematic". Either way it is not material next
 to the correctness fix, and decode cannot change (`rows == 1` makes
 `row_weights == weights`). Kept; the small difference is recorded as ambient.
+
+### Prefill: chunk width buys nothing, and grouped MoE is slower where it should pay
+
+The open question after the router fixes was whether the batched prefill can be made to pay
+more by finishing the batched MoE/attention, or whether it is already at its ceiling. Three
+direct measurements at HEAD `882c363` answer it (all `pp2048.txt` = 2 421 prompt tokens /
+2 420 prefill rows, full model load per run).
+
+**Chunk width does not move prefill.** The harness's `LING3_PREFILL_CHUNK` path hard-coded 32
+tokens per pass, so `tools/bench_report.py --chunked-prefill N` (which sets `LING3_CHUNK_SIZE`)
+was always measuring 32; the prefill path now honours that knob (default 32 unchanged), which is
+what makes this sweep possible. 3 runs each:
+
+| pass width | pp2420 tok/s (runs) | median |
+| --- | --- | --- |
+| 32 | 29.47, 29.45, 29.49 | 29.47 |
+| 64 | 29.65, 29.65, 29.37 | 29.65 |
+| 128 | 29.36, 29.20, 29.30 | 29.30 |
+| 256 | 29.43, 29.43, 29.41 | 29.43 |
+
+The spread is **<1.6 % across an 8x change in batch**, and 32 vs 256 differ by 0.1 %, i.e. inside
+the ~5 % ambient drift. The batched projections are already fully amortised at 32 rows, so widening
+the chunk only enlarges the buffers, not the throughput. (The absolute level is 29.3-29.7 against the
+documented 29.8-30.7; that gap is ambient drift between sessions, not a regression from `8824370`,
+whose only effect is that the router now selects on `sigmoid(logit)+bias` and weights with the unbiased
+sigmoid.)
+
+**Grouped MoE is 3.4x slower at exactly the width where the arithmetic says it should pay.** The
+grouped schedule (bucket the chunk's `(row, expert)` pairs, run each expert once over its rows) was
+re-wired against the existing scaffolding (`LaunchBuildExpertLists`/`LaunchGatherRows`/`LaunchScatterAdd`,
+`notes/prefill-design.md`) behind `LING3_GROUPED_MOE`, using the same batched router output and the
+K-quant `LaunchGemm` already in the tree. At width 256 an expert collects `256*8/512 = 4` rows on
+average, the case the design note names as the payoff:
+
+| width | per-row MoE | grouped MoE | grouped / per-row |
+| --- | --- | --- | --- |
+| 32 | 29.45 tok/s | 7.66 tok/s | 0.26x |
+| 256 | 29.70 tok/s | **8.67 tok/s** | **0.29x** |
+
+Widening from 32 to 256 helps the grouped path only 13 % (7.66 -> 8.67), nowhere near enough to close
+a 3.4x gap: the cost is the host loop over `n_expert` and ~6 tiny kernel launches per non-empty bucket
+(~502 of 512 experts are touched at width 256), and a `GemmKernel<kQ4K>` over 4 rows is several times
+slower per launch than the tuned per-row GEMV. The 4x weight reuse it buys is a few hundred MB per
+chunk, which the earlier profile already showed is <1 % of the run. So grouping does not pay with this
+kernel shape, and the per-row path is kept. The branch was reverted rather than left behind a knob.
+
+**Attention has little headroom left either.** Per-token prefill cost against prompt length at width
+32 (one run each, same prompt prefix):
+
+| prompt tokens | tok/s | ms / prefill token |
+| --- | --- | --- |
+| 321 | 30.57 | 32.7 |
+| 621 | 30.53 | 32.8 |
+| 1 221 | 30.25 | 33.1 |
+| 2 421 | 28.73 (median 29.47) | 34.0-34.8 |
+
+Per-token cost rises only ~4-6 % over 7.6x the sequence. The per-row MLA scores are `O(position)` per
+row, so this is that term; it is a few percent of the pass at pp2048, not the bulk. Batching attention
+would recover those few percent at most, so it is not the lever the task expected.
+
+**Conclusion: prefill is measured-not-paying for this design at ~29.5 tok/s.** Widening the chunk does
+not help, grouping the routed MoE is slower even at 4 rows per expert, and the remaining per-row MLA
+term is ~5 %. The routed-MoE gather stays 57 % of the pass and is load-latency-bound in a way twelve
+earlier kernel variants could not move (above). What would pay is the device-side grouped kernel that
+rounds the per-expert loop into one launch per matrix — never made to work (`d7bd82f` faulted) — and it
+would have to beat a 3.4x deficit, not a 1.3x one. Until then the honest number is ~29.5 tok/s at pp2420,
+independent of chunk width.

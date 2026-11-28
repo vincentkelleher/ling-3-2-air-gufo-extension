@@ -90,7 +90,7 @@ at the bottom.
 | decode, short context | **19.87 tok/s** (median of 3 from `tools/bench_report.py`; 1.59x the reference, 39.9% of the 49.9 tok/s roofline) | llama.cpp CPU: 12.52 tok/s |
 | decode, tg128 | **19.85 tok/s** (39.8% of roofline, same bench run) | llama.cpp CPU: 12.52 tok/s |
 | prefill, 104-token prompt | 12.52 tok/s sequential, **16.13 tok/s chunked (1.29x)** | llama.cpp CPU prompt eval: 24.20 tok/s |
-| prefill, pp2048 | **30.7 tok/s** (median of 3 from `tools/bench_report.py --chunked-prefill 32`; 0.49 % of the 6,277 tok/s roofline) | llama.cpp prompt eval: 24.20 tok/s |
+| prefill, pp2048 | **29.5 tok/s** (median of 3 at HEAD `882c363`, 2 420 prefill rows; **independent of the pass width 32-256**, 0.47 % of the 6,277 tok/s roofline) | llama.cpp prompt eval: 24.20 tok/s |
 
 `docs/performance.md` is the readable account behind these rows: how the two rooflines are derived,
 where the time goes by kernel, and the hypotheses that were closed by measurement (locality, dot4,
@@ -111,8 +111,8 @@ harness (medians of 3 runs):
 
 Depth rows in that 2026-11-27 session: 16.2-17.0 / 16.2-17.0 tok/s at depth 0 / 512; later
 runs read 19.6-19.9 at depth 0 (19.63 with the batched router, `IMPROVEMENTS.md`; 19.85-19.87
-at short context in the table above), and prefill reached 29.8 tok/s once the router was
-batched (see the prefill bullet below). Medians of three runs move by up to ~5 % between
+at short context in the table above), and prefill reads 29.3-29.7 tok/s at HEAD (medians of 3;
+see the prefill bullet below). Medians of three runs move by up to ~5 % between
 invocations on this box (that session measured decode 16.18 and 17.02 tok/s, pp2048 21.36 and
 23.16 tok/s), so the numbers are quoted as ranges rather than single samples. `IMPROVEMENTS.md` records every change with before/after, including the ones that
 measured no gain.
@@ -123,20 +123,27 @@ measured no gain.
   every engine operation takes one lock, so the runner does not batch decode steps
   across requests. Two sessions isolate state but not throughput — an isolation
   result, not a throughput claim (`docs/quality.md` §7).
-- **Prefill: the routed expert gather is still per row.** Chunked prefill is the
-  default (`a8bf648`, +9 % at pp2048 and byte-identical to the per-token path on the
-  block math), and batching the router took pp2420 from 27.9 to **29.8 tok/s**
-  (+6.7 %, `IMPROVEMENTS.md`). It is bit-reproducible too: three identical in-process
-  passes give one logits hash (`LING3_PREFILL_REPEAT=1` in `tests/mtp_test.cpp`),
-  which is the probe that localised two chunked-router bugs — every row weighted with
-  the chunk's first row's experts, and every row's weights written into the first
-  row's slots — fixed in `063801c` and `7215325`. What remains is the routed MoE
-  gather, called once per row and **57 % of prefill time** (`IMPROVEMENTS.md`
-  profile). Grouping it was built and measured slower (6.5-7.7 tok/s against 16.2 on
-  the same 104-token prompt, `notes/prefill-design.md`), and the arithmetic says it
-  cannot pay at a 32-row chunk: 256 selections over 512 experts is **1.27 rows per
-  expert** (`83ead8a`). Prefill is therefore near its ceiling for this design at
-  ~30 tok/s.
+- **Prefill is measured-not-paying at ~29.5 tok/s.** Chunked prefill is the default
+  (`a8bf648`, +9 % at pp2048 and byte-identical to the per-token path on the block
+  math), batching the router took pp2420 from 27.9 to 29.8 tok/s (+6.7 %), and it is
+  bit-reproducible: three identical in-process passes give one logits hash
+  (`LING3_PREFILL_REPEAT=1` in `tests/mtp_test.cpp`), which is the probe that localised
+  two chunked-router bugs — every row weighted with the chunk's first row's experts,
+  and every row's weights written into the first row's slots — fixed in `063801c` and
+  `7215325`. Re-baselined at HEAD `882c363`, pp2420 is **29.3-29.7 tok/s (median 29.5)**
+  and is **flat in the pass width**: 32 / 64 / 128 / 256-token chunks measure
+  29.47 / 29.65 / 29.30 / 29.43 (medians of 3, <1.6 % spread), because the batched
+  projections are already amortised at 32 rows. The routed expert gather is still
+  called once per row and is **57 % of prefill time** (`IMPROVEMENTS.md` profile);
+  re-wiring the grouped MoE against the existing scaffolding measured **8.67 tok/s at
+  width 256 against 29.70 per-row** (0.29x, i.e. 3.4x slower) even at the 4 rows per
+  expert where grouping is supposed to pay — the host loop over 512 experts and the
+  K-quant GEMM cost far more than the 4x weight reuse saves. The remaining per-row
+  attention (MLA scores are `O(position)`) is only ~5 % of the pass: per-token cost
+  rises 32.7 -> 34.0 ms over 7.6x the sequence. So both batching levers have been
+  measured and neither pays; what would is the device-side grouped kernel that runs a
+  whole expert's tokens in one launch (never made to work, `d7bd82f` faulted), and it
+  would have to overturn that 3.4x deficit.
 - **Token-for-token over the measured window, not beyond it.** Measured with
   `tools/golden_set_ids.py` (24 greedy tokens per case, one id list fed to both
   sides): after the router fix of 2026-11-28 **4 of 4 cases are token-identical**,
