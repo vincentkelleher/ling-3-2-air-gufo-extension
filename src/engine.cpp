@@ -696,6 +696,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     }
     hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.attn_norm)), m.h, 1,
                        n_embd, eps, stream);
+    dump_lp("/work/anorm_%u_%u.bin", m.h, n_embd, il, position);
     if (il >= 30) {
       report_buf("post-norm h", m.h, n_embd);
     }
@@ -977,6 +978,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     hip::LaunchRmsNorm(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
                        m.ffn_h, 1, n_embd, eps, stream);
 
+    dump_lp("/work/ffnh_%u_%u.bin", m.ffn_h, n_embd, il, position);
     mark(il, 1);
     if (layer.dense) {
       hip::LaunchFfn(dev(layer.ffn_gate), Storage(layer.ffn_gate.type),
@@ -1014,6 +1016,10 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         for (std::size_t i = 0; i < used; ++i) std::fprintf(stderr, " %d", ids[i]);
         std::fprintf(stderr, " weight_sum %.4f\n", total);
       }
+      dump_lp("/work/moeids_%u_%u.bin", reinterpret_cast<const float*>(m.moe_ids),
+              c.n_expert_used, il, position);
+      dump_lp("/work/moew_%u_%u.bin", m.moe_weights, c.n_expert_used, il, position);
+      dump_lp("/work/moelogits_%u_%u.bin", m.moe_logits, c.n_expert, il, position);
       if (il == 2 || il == 40) {
         char path[64];
         std::snprintf(path, sizeof(path), "/work/moe_ids_%u.bin", il);
