@@ -10,11 +10,12 @@
 
 namespace gufo::ext::ling3_air::hip {
 
-/// Router for one token: `scores = sigmoid(logits + bias)`, group-limited
-/// top-k (each group's score is its two best experts, the best `group_used`
-/// groups are kept), then the best `top_k` experts inside them. The selected
-/// weights are normalised to sum 1 and multiplied by `scale`. Ties resolve to
-/// the lower expert index, as the reference does.
+/// Router for one token: the selection score is `sigmoid(logit) + bias` and the
+/// weight is the unbiased `sigmoid(logit)`; group-limited top-k (each group's
+/// score is its two best experts, the best `group_used` groups are kept), then
+/// the best `top_k` experts inside them. The selected weights are normalised to
+/// sum 1 and multiplied by `scale`. Ties resolve to the lower expert index, as
+/// the reference does.
 /// `ids` and `weights` hold `top_k` entries.
 void LaunchRouterSelect(const float* logits, const float* bias,
                         std::size_t n_expert, std::size_t n_group,

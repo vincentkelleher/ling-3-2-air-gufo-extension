@@ -86,10 +86,12 @@ template <bool BATCHED>
 __global__ void RouterKernel(const float* logits, const float* bias, int n_expert,
                             int n_group, int group_used, int top_k, float scale,
                             int* ids, float* weights, int rows, int logits_stride) {
+  // `scores` is the selection score, `unbiased` the weight: the reference selects on
+  // sigmoid(logit) + bias and weights with the unbiased sigmoid (llama-graph.cpp:
+  // probs = sigmoid(logits); selection_probs = probs + exp_probs_b; the weights are
+  // probs[selected]). The bias is a probability-space offset added after the sigmoid,
+  // not a logit offset: with logits near -5 a 0.01 bias is 150 % of the score.
   __shared__ float scores[kMaxExperts];
-  // The reference selects on sigmoid(logit) + bias but weights with the unbiased
-  // sigmoid (llama-graph.cpp: selection_probs = probs + exp_probs_b, weights come
-  // from probs). Folding the bias into the sigmoid changes every expert weight.
   __shared__ float unbiased[kMaxExperts];
   __shared__ unsigned char used[kMaxExperts];
   // One block per row, so a whole chunk is routed in one launch.
@@ -108,9 +110,9 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
     row_weights += static_cast<std::size_t>(row_index) * top_k;
   }
   for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-    scores[e] =
-        1.0f / (1.0f + expf(-(row_logits[e] + (bias == nullptr ? 0.0f : bias[e]))));
-    unbiased[e] = 1.0f / (1.0f + expf(-row_logits[e]));
+    const float probability = 1.0f / (1.0f + expf(-row_logits[e]));
+    unbiased[e] = probability;
+    scores[e] = probability + (bias == nullptr ? 0.0f : bias[e]);
   }
   __syncthreads();
   if (threadIdx.x != 0) {
@@ -191,11 +193,11 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
   // unaffected: there `row_ids == ids` and `row_weights == weights`.
   float sum = 0.0f;
   for (int i = 0; i < top_k; ++i) {
-    sum += scores[best_ids[i]];
+    sum += unbiased[best_ids[i]];
   }
   const float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
   for (int i = 0; i < top_k; ++i) {
-    row_weights[i] = scores[best_ids[i]] * inverse * scale;
+    row_weights[i] = unbiased[best_ids[i]] * inverse * scale;
   }
 }
 
