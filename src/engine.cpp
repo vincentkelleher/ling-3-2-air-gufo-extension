@@ -1496,9 +1496,12 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     hipEventCreate(&m.mla_stop);
   }
   // The chunk's dense projections, both FFNs and the router run through the wide GEMM
-  // (32 tokens per launch, each weight block read once per 32 rows) when asked; every
-  // row's value is bit-identical to the 8-row tile, so this is a pure throughput knob.
-  const bool gemm_wide = std::getenv("LING3_GEMM_WIDE") != nullptr;
+  // (32 tokens per launch, each weight block read once per 32 rows): every row's value is
+  // bit-identical to the 8-row tile (operator suite: 0 of 192 differ at M=32, 0 of 131 072
+  // on the 8/64/512/4096 ladder) and it is +36.7 % on pp2048. LING3_GEMM_WIDE=0 restores
+  // the 8-row tile.
+  const char* gemm_env = std::getenv("LING3_GEMM_WIDE");
+  const bool gemm_wide = !(gemm_env != nullptr && gemm_env[0] == '0');
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,

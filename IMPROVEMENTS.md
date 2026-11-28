@@ -1090,6 +1090,29 @@ the capability (all four built-in runners do). Live, `stop: ["5"]` on "Count fro
 `"1 2 3 4 "`, `finish_reason: "stop"`, 9 completion tokens — the matched text is excluded, as the
 OpenAI contract says. Before the change the same request was a 400.
 
+## Wide 32-token chunk GEMM: 48 -> 65.6 tok/s (2026-11-29)
+
+`GemvPreparedKernel` tiled at 8 rows, so each weight block was reused over eight activations and the
+chunk issued 561 672 GEMM launches. `LaunchGemmWide` reads each weight block once per 32 rows; every
+row's value is bit-identical to the 8-row tile (operator suite: 0 of 192 values differ at M=32, 0 of
+131 072 across the 8/64/512/4 096 ladder), and it is now the default (`LING3_GEMM_WIDE=0` restores
+the old tile).
+
+| check | result |
+| --- | --- |
+| pp2048, interleaved A/B, chunk 32 | narrow 47.87-48.01 tok/s -> wide **65.60-65.73** (+36.7 %); median of 3 alone **65.63** |
+| GEMM tile cost (4 096x2 560 Q8_0) | 0.0227 ms/token at 8 rows -> **0.0044** at 32 (5.2x) |
+| golden set, defaults on | **4/4** token-identical |
+| ctest -R '^ling3_air' | 12/12 |
+| live :8080, 2 414-token prompt, `cached_tokens=0` | `prompt_tokens_per_second` **66.44**; Paris -> `Paris` `stop` 1 token; 17*23 -> `391` `stop` |
+| deployed module | install digest `7984893aff05`, API 0.3.42 |
+
+With the GEMM down to ~12 % of the pass, the routed expert dot is now ~60-65 % of it (the grouped
+stage is 9.7 ms/row at chunk 32). That is the next lever: repacked/coalesced weight and int8
+activation loads in the prepared expert dot, not another schedule change. The bandwidth bound at the
+engine's 256-row buffer remains 793 tok/s (notes/prefill-serving-baseline.md 2.4), so reaching
+1 000 tok/s needs the expert dot itself to approach the bound as well.
+
 ## Prefill shipped at 48 tok/s: grouped experts and batched MLA on by default (2026-11-29)
 
 The serving path now runs the batched prefill by default: `LING3_GROUPED_MOE` and
