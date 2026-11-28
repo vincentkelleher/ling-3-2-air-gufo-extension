@@ -87,6 +87,12 @@
       ],
       "role": "test"
     },
+    "ling3_air_runner_prompt_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "ling3_air_sampling_test": {
       "requires": [
         "testing"

@@ -32,6 +32,11 @@ namespace {
 /// Set by the extension at registration: creates one engine per serving slot.
 Ling3Runner::EngineFactory g_engine_factory = nullptr;
 
+/// `<|endoftext|>`: the model's other end-of-sequence control token. The
+/// tokenizer's EOS is `<|role_end|>`; a runner that stops on neither lets a
+/// turn run to `max_tokens` past its answer.
+constexpr TextRunnerToken kEndOfText = 156892;
+
 /// Completion signal that is ready as soon as it is constructed: with no cache
 /// components there is never a transfer to wait for.
 class ReadySignal final : public cache::CompletionSignal {
@@ -460,6 +465,22 @@ std::optional<std::vector<TextRunnerToken>> Ling3Runner::RenderAndTokenize(
                                   /*parse_special=*/true);
 }
 
+ext::InitialOutputState Ling3Runner::InitialOutputState(
+    const ChatRequest& request) const {
+  return text::InitialOutputStateFor(request);
+}
+
+ext::ReasoningMarkup Ling3Runner::ReasoningDelimiters() const {
+  return text::ReasoningMarkupForModel();
+}
+
+ext::ReasoningTags Ling3Runner::ReasoningBudgetTags() const {
+  // The tags hold views: keep the markup in static storage so the returned
+  // views stay valid after this call.
+  static const ext::ReasoningMarkup markup = text::ReasoningMarkupForModel();
+  return {markup.open, markup.close, {markup.close}};
+}
+
 std::string Ling3Runner::Decode(std::span<const TextRunnerToken> tokens) const {
   if (impl_->tokenizer == nullptr) {
     return {};
@@ -772,6 +793,13 @@ TextDecodeSelection Ling3Runner::SelectNext(TextRunnerState& state,
                                       return std::span<const float>(logits);
                                     });
   const TextRunnerToken single = selection.token;
+  if (runner_state.stop_at_eos() && impl_->tokenizer != nullptr &&
+      (single == impl_->tokenizer->Eos() || single == kEndOfText)) {
+    // Report the stop with no piece: the terminating control token is not
+    // output, and the host maps this to `finish_reason: "stop"`.
+    selection.stop = true;
+    return selection;
+  }
   selection.piece = Decode(std::span<const TextRunnerToken>(&single, 1));
   return selection;
 }

@@ -1023,3 +1023,39 @@ earlier kernel variants could not move (above). What would pay is the device-sid
 rounds the per-expert loop into one launch per matrix — never made to work (`d7bd82f` faulted) — and it
 would have to beat a 3.4x deficit, not a 1.3x one. Until then the honest number is ~29.5 tok/s at pp2420,
 independent of chunk width.
+
+## Serving correctness: reasoning split, EOS stop, live "Paris" (2026-11-28)
+
+Three defects made the endpoint return reasoning-laden or unterminated answers.
+
+1. **Reasoning delimiters.** `TextModelRunner` defaults to Qwen's ` thinking` / `</think>`;
+   Ling writes `<think`+`>` / `</think`+`>`. The response parsers never saw the model's close
+   marker, so thoughts stayed in `content`. `Ling3Runner::ReasoningDelimiters()` and
+   `ReasoningBudgetTags()` now report the model's own framing, from the same source as the
+   template (`text::ReasoningMarkupForModel()`).
+2. **Initial state.** The rendered prompt leaves the model inside an open span with thinking on,
+   and after a closed one (the prompt writes open+close) with it off. `InitialOutputState()`
+   returns `kThought` / `kTextAfterThought`, so `reasoning_content` is split and the separator
+   after the prompt's own close is dropped.
+3. **EOS.** `SelectNext()` never set `stop`, so a turn ran to `max_tokens` past its answer. It
+   now stops on `Tokenizer::Eos()` (`<|role_end|>`, 156895) or `<|endoftext|>` (156892) when
+   `stop_at_eos()`, reporting the stop with no piece.
+
+Also: `extension.json` now declares `ling3_air_runner_prompt_test`. The CMake target existed
+since the framing change, but a fresh configure failed with "undeclared target
+ling3_air_runner_prompt_test" until the manifest listed it.
+
+Installed module (rebuilt from source by `gufo extension install`, digest `83f173ef9c4d`) into
+`runtime/ext`; server restarted. Live, temperature 0, on the deployed endpoint:
+
+| request | content | reasoning_content | finish_reason | completion tokens |
+| --- | --- | --- | --- | --- |
+| capital of France, thinking off | `Paris` | empty | stop | 1 |
+| capital of Japan, thinking off | `Tokyo` | empty | stop | 1 |
+| 17*23, thinking on | empty | 40 tokens, ends `= 391.391` | stop | 40 |
+
+Open: with thinking on the model never wrote a close marker; it answered inside the thought and
+emitted EOS, so `content` is empty. Whether the llama.cpp bailingmoe3 CPU reference does the same
+on the identical prompt is not yet measured. Prefill on these requests stayed at ~30 tok/s.
+
+Host tests: `ling3_air.runner_prompt` (14 checks) and `ling3_air.chat` pass in the CPU build tree.

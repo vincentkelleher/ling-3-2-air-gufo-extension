@@ -105,6 +105,17 @@ class Ling3Runner final : public TextModelRunner {
   /// in a prompt context. Without images this is the host's default behaviour.
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override;
+  /// The rendered prompt leaves the model inside a reasoning span when thinking
+  /// is on and after a closed one when it is off; the host's response parser
+  /// needs to know which so reasoning never lands in `content`.
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ChatRequest& request) const override;
+  /// The host's default reasoning delimiters are Qwen-style (`<think`+`>`);
+  /// this model writes its own framing, so report it for the response parsers.
+  [[nodiscard]] ext::ReasoningMarkup ReasoningDelimiters() const override;
+  /// Token-level budget enforcement: the same framing, one token each, so the
+  /// host can force the close when the budget runs out.
+  [[nodiscard]] ext::ReasoningTags ReasoningBudgetTags() const override;
   void SetPromptContext(TextRunnerState&,
                         std::shared_ptr<const TextPromptContext>) const override;
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>

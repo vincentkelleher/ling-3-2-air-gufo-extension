@@ -24,6 +24,18 @@ void AppendGenerationPrompt(const ChatRequest& request, std::string* text) {
   text->append(RenderGenerationPrompt(request.reasoning.enabled.value_or(true)));
 }
 
+ext::InitialOutputState InitialOutputStateFor(const ChatRequest& request) {
+  return request.reasoning.enabled.value_or(true)
+             ? ext::InitialOutputState::kThought
+             : ext::InitialOutputState::kTextAfterThought;
+}
+
+ext::ReasoningMarkup ReasoningMarkupForModel() {
+  // Same literals as `RenderGenerationPrompt`; split so the spelling stays
+  // readable next to the template's own constants.
+  return {std::string("<think" ">"), std::string("</think" ">")};
+}
+
 std::string RenderPromptText(const ChatRequest& request) {
   std::string text;
   for (const auto& message : request.messages) {

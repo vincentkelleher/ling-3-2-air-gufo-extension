@@ -115,6 +115,29 @@ int main() {
           rendered.compare(rendered.size() - generation_off.size(),
                            generation_off.size(), generation_off) == 0);
 
+  // The host splits reasoning from content by the state the prompt left the
+  // model in, so it has to follow the same switch as the suffix.
+  failures += CheckTrue("initial state, thinking unset opens reasoning",
+                        text::InitialOutputStateFor(request) ==
+                            gufo::ext::InitialOutputState::kThought);
+  failures += CheckTrue("initial state, thinking off is text after the close",
+                        text::InitialOutputStateFor(thinking_off) ==
+                            gufo::ext::InitialOutputState::kTextAfterThought);
+  gufo::ext::ChatRequest thinking_on = request;
+  thinking_on.reasoning.enabled = true;
+  failures += CheckTrue("initial state, thinking on opens reasoning",
+                        text::InitialOutputStateFor(thinking_on) ==
+                            gufo::ext::InitialOutputState::kThought);
+
+  // The host splits reasoning from content by these delimiters. Its default
+  // Qwen-style pair never occurs in this model's output, so reasoning used to
+  // land in `content`.
+  const gufo::ext::ReasoningMarkup markup = text::ReasoningMarkupForModel();
+  failures += CheckTrue("reasoning open marker is the template's open marker",
+                        markup.open == think_open);
+  failures += CheckTrue("reasoning close marker is the template's close marker",
+                        markup.close == think_close);
+
   if (failures == 0) {
     std::printf("runner prompt: thinking on/off framing matches\n");
   } else {
