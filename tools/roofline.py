@@ -87,7 +87,7 @@ class Reader:
                 count *= d
             per_block, elements = BLOCK.get(tensor_type, (4, 1))
             n_bytes = count // elements * per_block
-            self.tensors.append(name, n_bytes, tensor_type)
+            self.tensors.append(name, n_bytes, tensor_type, count)
 
     def _string(self):
         n = struct.unpack("<Q", self._f.read(8))[0]
@@ -122,22 +122,24 @@ class Reader:
 
 
 class _Tensors(list):
-    def append(self, name, n_bytes, tensor_type):
+    def append(self, name, n_bytes, tensor_type, n_elements):
         class T:
             pass
 
         tensor = T()
         tensor.name = name
         tensor.n_bytes = n_bytes
+        tensor.n_elements = n_elements
         tensor.tensor_type = type("T", (), {"name": str(tensor_type)})()
         super().append(tensor)
 
 
 def tensor_bytes(reader):
-    """{name: (bytes, type)} for every tensor of the model."""
+    """{name: (bytes, elements, type)} for every tensor of the model."""
     out = {}
     for tensor in reader.tensors:
-        out[tensor.name] = (int(tensor.n_bytes), tensor.tensor_type.name)
+        out[tensor.name] = (int(tensor.n_bytes), int(tensor.n_elements),
+                            tensor.tensor_type.name)
     return out
 
 
@@ -170,6 +172,109 @@ def field_value(fields, key, default=None):
         return default
 
 
+def model_shape(fields):
+    """The bailingmoe3 hyperparameters the roofline and the stage budget need."""
+    n_layer = int(field_value(fields, "bailingmoe3.block_count", 43))
+    n_nextn = int(field_value(fields, "bailingmoe3.nextn_predict_layers", 1))
+    kv_lora = int(field_value(fields, "bailingmoe3.attention.kv_lora_rank", 512))
+    n_rot = int(field_value(fields, "bailingmoe3.rope.dimension_count", 64))
+    head_kv = field_value(fields, "bailingmoe3.attention.head_count_kv", [])
+    if not isinstance(head_kv, list) or len(head_kv) < n_layer:
+        sys.exit("cannot read attention.head_count_kv")
+    return {
+        "n_layer": n_layer,
+        "n_trunk": n_layer - n_nextn,
+        "n_embd": int(field_value(fields, "bailingmoe3.embedding_length", 2560)),
+        "n_expert": int(field_value(fields, "bailingmoe3.expert_count", 512)),
+        "top_k": int(field_value(fields, "bailingmoe3.expert_used_count", 8)),
+        "kv_lora": kv_lora,
+        "n_rot": n_rot,
+        "n_dense": int(field_value(fields, "bailingmoe3.leading_dense_block_count", 2)),
+        # A block with no KV head is a KDA (recurrent) block; the rest are MLA.
+        "is_kda": [int(value) == 0 for value in head_kv[:n_layer]],
+    }
+
+
+def stage_totals(tensors, shape, distinct_experts, depth, dense_ffn_stage="experts"):
+    """Bytes and MACs per stage for one step that reads each weight matrix once.
+
+    `macs` counts one multiply-accumulate per weight element the step touches, i.e. the
+    arithmetic of *one* row. A prefill pass over N rows performs that arithmetic N times
+    while the bytes stay those of one pass, so a caller budgets a prefill by keeping the
+    bytes and multiplying the MACs by the row count. The LM head and the embedding are
+    per-step reads (one row in, one row out) and are counted as such here.
+
+    The two dense-FFN blocks are charged inside `experts` by default, because they are
+    the FFN matrices a dense model would read. `dense_ffn_stage` moves them to a stage of
+    their own for a prefill budget, where the routed part and the dense part cannot share
+    one scale factor (only the routed part is 8 of 512 experts).
+
+    Returns ({stage: bytes}, {stage: macs}).
+    """
+    n_expert = shape["n_expert"]
+    n_embd = shape["n_embd"]
+    is_kda = shape["is_kda"]
+
+    def size(name):
+        entry = tensors.get(name)
+        return (0, 0) if entry is None else entry[:2]
+
+    def expert_size(name, count):
+        n_bytes, n_elements = size(name)
+        return (int(n_bytes * count / n_expert), int(n_elements * count / n_expert))
+
+    buckets = {"experts": 0, "shared": 0, "attention": 0, "router": 0,
+               "norms": 0, "embedding": 0, "head": 0, "kv_cache": 0}
+    buckets.setdefault(dense_ffn_stage, 0)
+    macs = dict.fromkeys(buckets, 0)
+
+    def charge(stage, name):
+        n_bytes, n_elements = size(name)
+        buckets[stage] += n_bytes
+        macs[stage] += n_elements
+
+    for layer in range(shape["n_trunk"]):
+        base = f"blk.{layer}."
+        charge("norms", base + "attn_norm.weight")
+        charge("norms", base + "ffn_norm.weight")
+        if is_kda[layer]:
+            for name in ("attn_q.weight", "attn_k.weight", "attn_v.weight",
+                         "ssm_f_a.weight", "ssm_g_a.weight", "attn_output.weight",
+                         "ssm_conv1d_q.weight", "ssm_conv1d_k.weight",
+                         "ssm_conv1d_v.weight", "ssm_beta.weight", "ssm_a",
+                         "ssm_dt.bias", "ssm_norm.weight"):
+                charge("attention", base + name)
+        else:
+            for name in ("attn_q.weight", "attn_kv_a_mqa.weight",
+                         "attn_kv_a_norm.weight", "attn_k_b.weight",
+                         "attn_v_b.weight", "attn_gate.weight",
+                         "attn_output.weight"):
+                charge("attention", base + name)
+            # The MLA latent cache grows with the context.
+            buckets["kv_cache"] += (shape["kv_lora"] + shape["n_rot"]) * 4 * depth
+        if layer < shape["n_dense"]:
+            for name in ("ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"):
+                charge(dense_ffn_stage, base + name)
+        else:
+            for name in ("ffn_gate_exps.weight", "ffn_up_exps.weight",
+                         "ffn_down_exps.weight"):
+                n_bytes, n_elements = expert_size(base + name, distinct_experts)
+                buckets["experts"] += n_bytes
+                macs["experts"] += n_elements
+            for name in ("ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                         "ffn_down_shexp.weight"):
+                charge("shared", base + name)
+            for name in ("ffn_gate_inp.weight", "exp_probs_b.bias"):
+                charge("router", base + name)
+
+    # One embedding row is gathered per step and costs no MACs; the head runs once.
+    buckets["embedding"] += n_embd * BYTES_PER_WEIGHT["Q8_0"]
+    buckets["head"] += size("output.weight")[0]
+    macs["head"] += size("output.weight")[1]
+    charge("norms", "output_norm.weight")
+    return buckets, macs
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--gguf", default=DEFAULT_GGUF)
@@ -190,87 +295,28 @@ def main():
     if not os.path.exists(args.gguf):
         sys.exit(f"missing {args.gguf}")
     tensors, fields = load_all_shards(args.gguf)
+    shape = model_shape(fields)
 
-    n_layer = int(field_value(fields, "bailingmoe3.block_count", 43))
-    n_nextn = int(field_value(fields, "bailingmoe3.nextn_predict_layers", 1))
-    n_trunk = n_layer - n_nextn
-    n_embd = int(field_value(fields, "bailingmoe3.embedding_length", 2560))
-    n_ff_exp = int(field_value(fields, "bailingmoe3.expert_feed_forward_length", 768))
-    n_expert = int(field_value(fields, "bailingmoe3.expert_count", 512))
-    top_k = int(field_value(fields, "bailingmoe3.expert_used_count", 8))
-    kv_lora = int(field_value(fields, "bailingmoe3.attention.kv_lora_rank", 512))
-    n_rot = int(field_value(fields, "bailingmoe3.rope.dimension_count", 64))
-    n_dense = int(field_value(fields, "bailingmoe3.leading_dense_block_count", 2))
-    head_kv = field_value(fields, "bailingmoe3.attention.head_count_kv", [])
-    if not isinstance(head_kv, list) or len(head_kv) < n_layer:
-        sys.exit("cannot read attention.head_count_kv")
-    is_kda = [int(value) == 0 for value in head_kv[:n_layer]]
-
-    distinct = args.routing if args.routing else float(top_k)
-    expert_fraction = distinct / n_expert
-
-    def bytes_of(name):
-        entry = tensors.get(name)
-        if entry is None:
-            return 0
-        return entry[0]
-
-    def dense_weight(name):
-        return bytes_of(name)
-
-    def expert_weight(name, count):
-        return int(bytes_of(name) * count / n_expert)
-
-    buckets = {"experts": 0, "shared": 0, "attention": 0, "router": 0,
-               "norms": 0, "embedding": 0, "head": 0, "kv_cache": 0}
-
-    for layer in range(n_trunk):
-        base = f"blk.{layer}."
-        buckets["norms"] += dense_weight(base + "attn_norm.weight")
-        buckets["norms"] += dense_weight(base + "ffn_norm.weight")
-        if is_kda[layer]:
-            for name in ("attn_q.weight", "attn_k.weight", "attn_v.weight",
-                         "ssm_f_a.weight", "ssm_g_a.weight", "attn_output.weight",
-                         "ssm_conv1d_q.weight", "ssm_conv1d_k.weight",
-                         "ssm_conv1d_v.weight", "ssm_beta.weight", "ssm_a",
-                         "ssm_dt.bias", "ssm_norm.weight"):
-                buckets["attention"] += dense_weight(base + name)
-        else:
-            for name in ("attn_q.weight", "attn_kv_a_mqa.weight",
-                         "attn_kv_a_norm.weight", "attn_k_b.weight",
-                         "attn_v_b.weight", "attn_gate.weight",
-                         "attn_output.weight"):
-                buckets["attention"] += dense_weight(base + name)
-            # The MLA latent cache grows with the context.
-            buckets["kv_cache"] += (kv_lora + n_rot) * 4 * args.depth
-        if layer < n_dense:
-            for name in ("ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"):
-                buckets["experts"] += dense_weight(base + name)
-        else:
-            for name in ("ffn_gate_exps.weight", "ffn_up_exps.weight",
-                         "ffn_down_exps.weight"):
-                buckets["experts"] += expert_weight(base + name, distinct)
-            for name in ("ffn_gate_shexp.weight", "ffn_up_shexp.weight",
-                         "ffn_down_shexp.weight"):
-                buckets["shared"] += dense_weight(base + name)
-            buckets["router"] += dense_weight(base + "ffn_gate_inp.weight")
-            buckets["router"] += dense_weight(base + "exp_probs_b.bias")
-
-    buckets["embedding"] += n_embd * BYTES_PER_WEIGHT["Q8_0"]
-    buckets["head"] += bytes_of("output.weight")
-    buckets["norms"] += bytes_of("output_norm.weight")
+    distinct = args.routing if args.routing else float(shape["top_k"])
+    buckets, _macs = stage_totals(tensors, shape, distinct, args.depth)
 
     total = sum(buckets.values())
     roofline = args.bandwidth * 1e9 / total
 
+    def bytes_of(name):
+        entry = tensors.get(name)
+        return 0 if entry is None else entry[0]
+
     # Prefill: one pass over the prompt reads the blocks' weights once for the
     # expert set the whole prompt touches; at 2048 tokens that is every expert.
+    # This charges the attention and FFN matrices only (the published gate's
+    # denominator); tools/prefill_budget.py charges every stage.
     prefill_bytes = 0
-    for layer in range(n_trunk):
+    for layer in range(shape["n_trunk"]):
         base = f"blk.{layer}."
         prefill_bytes += bytes_of(base + "attn_norm.weight")
         prefill_bytes += bytes_of(base + "ffn_norm.weight")
-        if is_kda[layer]:
+        if shape["is_kda"][layer]:
             for name in ("attn_q.weight", "attn_k.weight", "attn_v.weight",
                          "ssm_f_a.weight", "ssm_g_a.weight", "attn_output.weight"):
                 prefill_bytes += bytes_of(base + name)
@@ -279,7 +325,7 @@ def main():
                          "attn_k_b.weight", "attn_v_b.weight",
                          "attn_gate.weight", "attn_output.weight"):
                 prefill_bytes += bytes_of(base + name)
-        if layer < n_dense:
+        if layer < shape["n_dense"]:
             for name in ("ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"):
                 prefill_bytes += bytes_of(base + name)
         else:
