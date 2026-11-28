@@ -90,7 +90,7 @@ at the bottom.
 | decode, short context | **19.87 tok/s** (median of 3 from `tools/bench_report.py`; 1.59x the reference, 39.9% of the 49.9 tok/s roofline) | llama.cpp CPU: 12.52 tok/s |
 | decode, tg128 | **19.85 tok/s** (39.8% of roofline, same bench run) | llama.cpp CPU: 12.52 tok/s |
 | prefill, 104-token prompt | 12.52 tok/s sequential, **16.13 tok/s chunked (1.29x)** | llama.cpp CPU prompt eval: 24.20 tok/s |
-| prefill, pp2048 | **29.5 tok/s** (median of 3 at HEAD `882c363`, 2 420 prefill rows; **independent of the pass width 32-256**, 0.47 % of the 6,277 tok/s roofline) | llama.cpp prompt eval: 24.20 tok/s |
+| prefill, pp2048 | **48.0 tok/s** (median of 3, 2 420 prefill rows, chunk 32; device-side grouped MoE and batched MLA on by default, 0.76 % of the 6,277 tok/s roofline; the earlier per-row 29.5 tok/s and why it was flat are in `IMPROVEMENTS.md`) | llama.cpp prompt eval: 24.20 tok/s |
 
 `docs/performance.md` is the readable account behind these rows: how the two rooflines are derived,
 where the time goes by kernel, and the hypotheses that were closed by measurement (locality, dot4,

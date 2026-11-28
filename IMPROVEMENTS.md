@@ -1089,3 +1089,32 @@ decoding") because the runner descriptor did not claim `capabilities.incremental
 the capability (all four built-in runners do). Live, `stop: ["5"]` on "Count from 1 to 9": content
 `"1 2 3 4 "`, `finish_reason: "stop"`, 9 completion tokens — the matched text is excluded, as the
 OpenAI contract says. Before the change the same request was a 400.
+
+## Prefill shipped at 48 tok/s: grouped experts and batched MLA on by default (2026-11-29)
+
+The serving path now runs the batched prefill by default: `LING3_GROUPED_MOE` and
+`LING3_MLA_BATCH` default to on (the chunked KDA recurrence already did; `LING3_KDA_ROW=1` opts
+out). Each is bit-identical to its per-row path, which is what allowed flipping the default.
+
+| check | result |
+| --- | --- |
+| operator GPU suite | grouped MoE matches per-row **0**; MLA chunk attention **0**; MLA absorb rows **0**; delta chunk vs step **0** (state and out) |
+| golden set, defaults on | **4/4** token-identical, 24 tokens |
+| golden set, both knobs off | **4/4** token-identical |
+| pp2048 (2 420 rows, median of 3) | **47.99 tok/s** at chunk 32, **47.95** at 256 (was 29.3-29.5) |
+| live :8080, 2 414-token prompt, `cached_tokens=0` | `prompt_tokens_per_second` **48.18** |
+| live :8080 | Paris -> `"Paris"`, `stop`, 1 token; 17*23 -> content `"391"`, reasoning ends `= 391.`, `stop`; `stop: ["5"]` -> `"1 2 3 4 "` |
+| deployed module | `ling3_air` 0.1.0, API 0.3.42, install digest `862a63639ae4` |
+
+Two measurement traps, both hit above: the forward harness needs `LING3_PREFILL_CHUNK` set
+(`tools/bench_report.py` does it); without it prefill runs one token per pass (~19 tok/s) and every
+knob looks flat. And a run taken immediately after heavy GPU work measures ~19 until the clocks
+recover, for both paths, so only interleaved A/B pairs are trustworthy in that state.
+
+**Gap to 1 000 tok/s: 20.8x.** The remaining time is 42 % routed-expert dot (grouping already took
+it 21.5 -> 9.7 ms/row; it is load-latency-bound, and the measured cause is in
+`notes/prefill-design.md`), 27 % dense/shared chunk GEMM (`GemvPreparedKernel`, one block per row
+tile, so each weight read is reused over at most 8 rows), then 10 % dense GEMV, 6 % KDA, 4 % router.
+The bandwidth bound at the engine's 256-row buffer is 793 tok/s, so the next lever is a wider GEMM
+tile (32+ rows per weight read) and a repacked expert dot; the 1 ms/token budget and its roofline
+split are in `notes/prefill-serving-baseline.md` 2.4.

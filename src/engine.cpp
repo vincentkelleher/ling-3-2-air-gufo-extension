@@ -1576,7 +1576,11 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     // instead of twelve per row, with the causal mask carried by each row's own position.
     // Every stage keeps the per-row path's arithmetic and reduction order, including the
     // softmax tree (`LaunchMlaChunkAttend`), so the result is expected to be identical.
-    const bool mla_batched = !kda && M > 1 && std::getenv("LING3_MLA_BATCH") != nullptr;
+    // Batched by default: bit-identical to the per-row attention (operator suite
+    // "mla chunk attention/absorb rows bit-identical 0"), golden 4/4, and 1.79x on
+    // the stage. LING3_MLA_BATCH=0 restores the per-row path.
+    const char* mla_env = std::getenv("LING3_MLA_BATCH");
+    const bool mla_batched = !kda && M > 1 && !(mla_env != nullptr && mla_env[0] == '0');
     if (mla_timing && !kda) {
       hipEventRecord(m.mla_start, stream);
     }
@@ -1767,7 +1771,12 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       if (moe_timing) {
         hipEventRecord(m.moe_start, stream);
       }
-      bool grouped = std::getenv("LING3_GROUPED_MOE") != nullptr && M > 1;
+      // Grouped by default: bit-identical to the per-row gather (operator suite worst
+      // diff 0), golden 4/4 with and without the knob, 1.53x on pp2048.
+      // LING3_GROUPED_MOE=0 restores the per-row loop.
+      const char* grouped_env = std::getenv("LING3_GROUPED_MOE");
+      bool grouped =
+          M > 1 && !(grouped_env != nullptr && grouped_env[0] == '0');
       if (grouped) {
         const hip::MoeGroupedWorkspace work{
             m.bcounts,       m.bcursor,        m.boffsets,
