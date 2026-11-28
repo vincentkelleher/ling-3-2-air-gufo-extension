@@ -11,19 +11,21 @@ needs to judge the numbers.
 | --- | --- | --- |
 | decode, short context | **19.63-19.87 tok/s** (39-40 % of the memory roofline) | llama.cpp CPU: 12.52 tok/s (1.57x) |
 | decode, tg128 | **19.85 tok/s** (39.8 %) | 12.52 tok/s |
-| prefill, pp2048, chunked | **30.7 tok/s** (0.49 % of the compute roofline) | llama.cpp prompt eval: 24.20 tok/s |
+| prefill, pp2048, chunked | **30.7 tok/s** (0.49 % of the one-pass roofline) | llama.cpp prompt eval: 24.20 tok/s |
 | load | ~1.2 s for 74.87 GiB (zero-copy mapping) | — |
 
 The two references measure different ceilings, so both are quoted: decode is bounded by **memory
-bandwidth**, prefill by **arithmetic**.
+bandwidth**, and prefill's quoted ceiling applies the same byte model to one pass over all rows.
 
 ## How the rooflines are derived
 
 - Decode must read every weight the token touches: `tools/bytes_per_token.py` computes **4.753 GB** per
   token from the GGUF layout and the routing (8 of 512 experts), and the bandwidth probe measures
   **237 GB/s**, so the ceiling is **49.9 tok/s**. The engine is at 39-40 % of it.
-- Prefill reads each weight once per chunk but does the same arithmetic per token, so its ceiling is
-  arithmetic: **6,277 tok/s** for 2048 tokens. The engine is at 0.49 %.
+- Prefill reads each weight once per pass, so the byte model gives **6,277 tok/s** at 2 048 rows
+  (0.159 ms/token). That is a memory ceiling: at the device's recorded ALU peak the arithmetic binds
+  instead and costs 3.4x the memory, and the per-stage budget for a 1 ms/token pass is in
+  `notes/prefill-baseline.md`. The engine is at 0.49 %.
 
 ## Where the time goes
 
