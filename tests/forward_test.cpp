@@ -281,11 +281,20 @@ int main(int argc, char** argv) {
   const auto start_time = std::chrono::steady_clock::now();
   if (use_prompt && std::getenv("LING3_PREFILL_CHUNK") != nullptr) {
     // Ingest the prompt through the chunked path; decode then continues normally.
+    // The pass width defaults to the serving path's 32 and can be widened with
+    // LING3_CHUNK_SIZE to measure how the chunk width scales (the engine's buffers
+    // hold 256 rows).
+    std::size_t chunk_width = 32;
+    if (const char* env = std::getenv("LING3_CHUNK_SIZE")) {
+      const long value = std::atol(env);
+      if (value > 0) chunk_width = static_cast<std::size_t>(value);
+    }
     const auto chunk_prefill_start = std::chrono::steady_clock::now();
     std::vector<std::int32_t> ids(prompt_tokens.begin(), prompt_tokens.end() - 1);
     std::size_t consumed = 0;
     while (consumed < ids.size()) {
-      const std::size_t chunk = ids.size() - consumed < 32 ? ids.size() - consumed : 32;
+      const std::size_t chunk = ids.size() - consumed < chunk_width ? ids.size() - consumed
+                                                                   : chunk_width;
       if (!engine->PrefillChunk(ids.data() + consumed, chunk,
                                 static_cast<std::uint32_t>(consumed), -1, &error)) {
         std::fprintf(stderr, "chunk prefill: %s\n", error.c_str());
