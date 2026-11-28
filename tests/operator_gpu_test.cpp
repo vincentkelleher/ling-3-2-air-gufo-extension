@@ -687,7 +687,8 @@ int main() {
     HIP_CHECK(hipMalloc(&dw, top_k * sizeof(float)));
     HIP_CHECK(hipMemcpy(dl, logits.data(), n_expert * sizeof(float), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(db, bias.data(), n_expert * sizeof(float), hipMemcpyHostToDevice));
-    hipk::LaunchRouterSelect(dl, db, n_expert, n_group, group_used, top_k, scale, di, dw, 0);
+    hipk::LaunchRouterSelect(dl, db, n_expert, n_group, group_used, top_k, scale, di, dw,
+                             /*rows=*/1, /*logits_stride=*/n_expert, 0);
     HIP_CHECK(hipDeviceSynchronize());
     std::vector<std::int32_t> got_ids(top_k);
     std::vector<float> got_weights(top_k);
@@ -747,9 +748,11 @@ int main() {
     HIP_CHECK(hipMemcpy(di, ids.data(), 2 * sizeof(std::int32_t), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(dw, weights.data(), 2 * sizeof(float), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemset(dout, 0, n_embd * sizeof(float)));
+    // The prepared-activation scratch is unused by the F32 path (cols < 256 means the
+    // quantisers return before writing), so it can be null in this shape.
     hipk::LaunchMoeGather(dg, hipk::kF32, du, hipk::kF32, dd, hipk::kF32, n_embd, n_ff,
                           dx, di, dw, 2, dout, scratch, scratch + n_ff,
-                          scratch + 2 * n_ff, 0);
+                          scratch + 2 * n_ff, nullptr, nullptr, nullptr, 0);
     HIP_CHECK(hipDeviceSynchronize());
     std::vector<float> actual(n_embd);
     HIP_CHECK(hipMemcpy(actual.data(), dout, n_embd * sizeof(float), hipMemcpyDeviceToHost));
@@ -1132,6 +1135,154 @@ int main() {
     Check(ok, "gather/scatter rows", ok ? 0.0 : 1.0, 0.0);
     HIP_CHECK(hipFree(ds)); HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(dsc));
     HIP_CHECK(hipFree(di)); HIP_CHECK(hipFree(dw));
+  }
+
+  // Grouped expert MoE over a chunk: one launch per weight matrix, buckets built
+  // on the device, must reproduce the per-row LaunchMoeGather exactly. This is
+  // the whole gate/up/down/combine pipeline, not just the dot.
+  {
+    const int rows = 6, n_embd = 256, n_ff = 256, experts = 4, top_k = 2;
+    const std::size_t q4_row = static_cast<std::size_t>(n_embd) / 256 * sizeof(BlockQ4K);
+    const std::size_t q6_row = static_cast<std::size_t>(n_ff) / 256 * sizeof(BlockQ6K);
+    std::vector<std::uint8_t> gate(experts * n_ff * q4_row);
+    std::vector<std::uint8_t> up(experts * n_ff * q4_row);
+    std::vector<std::uint8_t> down(experts * n_embd * q6_row);
+    auto seed_scales = [&](std::vector<std::uint8_t>& w, std::size_t row_bytes,
+                           int row_count) {
+      for (int row = 0; row < row_count; ++row) {
+        std::uint8_t* base = w.data() + row * row_bytes;
+        if (row_bytes == sizeof(BlockQ4K)) {
+          auto* block = reinterpret_cast<BlockQ4K*>(base);
+          block->d = FloatToHalf(0.02f + 0.001f * static_cast<float>(row % 7));
+          block->dmin = FloatToHalf(0.01f);
+          for (int i = 0; i < 12; ++i) block->scales[i] = static_cast<std::uint8_t>(3 + i);
+        } else {
+          auto* block = reinterpret_cast<BlockQ6K*>(base);
+          block->d = FloatToHalf(0.02f + 0.001f * static_cast<float>(row % 7));
+          for (int i = 0; i < 16; ++i) block->scales[i] = static_cast<std::int8_t>(-6 + i);
+        }
+      }
+    };
+    for (auto& value : gate) value = static_cast<std::uint8_t>(byte(rng));
+    for (auto& value : up) value = static_cast<std::uint8_t>(byte(rng));
+    for (auto& value : down) value = static_cast<std::uint8_t>(byte(rng));
+    seed_scales(gate, q4_row, experts * n_ff);
+    seed_scales(up, q4_row, experts * n_ff);
+    seed_scales(down, q6_row, experts * n_embd);
+    std::vector<float> x(rows * n_embd);
+    for (auto& value : x) value = dist(rng);
+    std::vector<std::int32_t> ids(rows * top_k);
+    std::vector<float> router_w(rows * top_k);
+    for (int r = 0; r < rows; ++r) {
+      for (int k = 0; k < top_k; ++k) {
+        ids[r * top_k + k] = static_cast<std::int32_t>(byte(rng) % experts);
+        router_w[r * top_k + k] = 0.1f + 0.1f * static_cast<float>(byte(rng) % 8);
+      }
+    }
+
+    void* dgate = nullptr;
+    void* dup = nullptr;
+    void* ddown = nullptr;
+    float* dx = nullptr;
+    float* dout_row = nullptr;
+    float* dout_grouped = nullptr;
+    std::int32_t* dids = nullptr;
+    float* drouter = nullptr;
+    HIP_CHECK(hipMalloc(&dgate, gate.size()));
+    HIP_CHECK(hipMalloc(&dup, up.size()));
+    HIP_CHECK(hipMalloc(&ddown, down.size()));
+    HIP_CHECK(hipMalloc(&dx, x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dout_row, x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dout_grouped, x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dids, ids.size() * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&drouter, router_w.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dgate, gate.data(), gate.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dup, up.data(), up.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ddown, down.data(), down.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dids, ids.data(), ids.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(drouter, router_w.data(), router_w.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemset(dout_row, 0, x.size() * sizeof(float)));
+    HIP_CHECK(hipMemset(dout_grouped, 0, x.size() * sizeof(float)));
+
+    // Per-row path: the reference the grouped schedule has to match.
+    float* row_gate = nullptr;
+    float* row_up = nullptr;
+    float* row_down = nullptr;
+    signed char* row_q8 = nullptr;
+    float* row_scale = nullptr;
+    int* row_sums = nullptr;
+    HIP_CHECK(hipMalloc(&row_gate, top_k * n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_up, top_k * n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_down, top_k * n_embd * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_q8, std::max(n_embd, top_k * n_ff)));
+    HIP_CHECK(hipMalloc(&row_scale, std::max(n_embd, top_k * n_ff) / 256 * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_sums, std::max(n_embd, top_k * n_ff) / 256 * 8 * sizeof(int)));
+    for (int r = 0; r < rows; ++r) {
+      hipk::LaunchMoeGather(dgate, hipk::kQ4K, dup, hipk::kQ4K, ddown, hipk::kQ6K,
+                            n_embd, n_ff, dx + static_cast<std::size_t>(r) * n_embd,
+                            dids + static_cast<std::size_t>(r) * top_k,
+                            drouter + static_cast<std::size_t>(r) * top_k, top_k,
+                            dout_row + static_cast<std::size_t>(r) * n_embd, row_gate,
+                            row_up, row_down, row_q8, row_scale, row_sums, 0);
+    }
+
+    // Grouped path: the same chunk, one launch per matrix.
+    const std::size_t pairs = static_cast<std::size_t>(rows) * top_k;
+    std::int32_t* counts = nullptr;
+    std::int32_t* cursor = nullptr;
+    std::int32_t* offsets = nullptr;
+    std::int32_t* slots = nullptr;
+    float* pair_gate = nullptr;
+    float* pair_up = nullptr;
+    float* pair_down = nullptr;
+    signed char* act_x = nullptr;
+    float* act_x_scale = nullptr;
+    int* act_x_sums = nullptr;
+    signed char* act_pair = nullptr;
+    float* act_pair_scale = nullptr;
+    int* act_pair_sums = nullptr;
+    HIP_CHECK(hipMalloc(&counts, experts * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&cursor, experts * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&offsets, experts * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&slots, pairs * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&pair_gate, pairs * n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&pair_up, pairs * n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&pair_down, pairs * n_embd * sizeof(float)));
+    HIP_CHECK(hipMalloc(&act_x, rows * n_embd));
+    HIP_CHECK(hipMalloc(&act_x_scale, rows * (n_embd / 256) * sizeof(float)));
+    HIP_CHECK(hipMalloc(&act_x_sums, rows * (n_embd / 256) * 8 * sizeof(int)));
+    HIP_CHECK(hipMalloc(&act_pair, pairs * n_ff));
+    HIP_CHECK(hipMalloc(&act_pair_scale, pairs * (n_ff / 256) * sizeof(float)));
+    HIP_CHECK(hipMalloc(&act_pair_sums, pairs * (n_ff / 256) * 8 * sizeof(int)));
+    const hipk::MoeGroupedWorkspace work{counts,   cursor,          offsets,
+                                         slots,    pair_gate,       pair_up,
+                                         pair_down, act_x,          act_x_scale,
+                                         act_x_sums, act_pair,      act_pair_scale,
+                                         act_pair_sums};
+    const bool launched = hipk::LaunchMoeGatherGrouped(
+        dgate, hipk::kQ4K, dup, hipk::kQ4K, ddown, hipk::kQ6K, n_embd, n_ff, dx, rows,
+        top_k, dids, drouter, experts, work, dout_grouped, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> row_out(x.size()), grouped_out(x.size());
+    HIP_CHECK(hipMemcpy(row_out.data(), dout_row, x.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(grouped_out.data(), dout_grouped, x.size() * sizeof(float), hipMemcpyDeviceToHost));
+    double worst = 0.0;
+    for (std::size_t i = 0; i < row_out.size(); ++i) {
+      worst = std::max(worst, std::fabs(static_cast<double>(row_out[i]) - grouped_out[i]));
+    }
+    Check(launched, "grouped moe launched", launched ? 0.0 : 1.0, 0.0);
+    Check(worst == 0.0, "grouped moe matches per-row", worst, 0.0);
+    HIP_CHECK(hipFree(dgate)); HIP_CHECK(hipFree(dup)); HIP_CHECK(hipFree(ddown));
+    HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dout_row)); HIP_CHECK(hipFree(dout_grouped));
+    HIP_CHECK(hipFree(dids)); HIP_CHECK(hipFree(drouter));
+    HIP_CHECK(hipFree(row_gate)); HIP_CHECK(hipFree(row_up)); HIP_CHECK(hipFree(row_down));
+    HIP_CHECK(hipFree(row_q8)); HIP_CHECK(hipFree(row_scale)); HIP_CHECK(hipFree(row_sums));
+    HIP_CHECK(hipFree(counts)); HIP_CHECK(hipFree(cursor)); HIP_CHECK(hipFree(offsets));
+    HIP_CHECK(hipFree(slots)); HIP_CHECK(hipFree(pair_gate)); HIP_CHECK(hipFree(pair_up));
+    HIP_CHECK(hipFree(pair_down)); HIP_CHECK(hipFree(act_x)); HIP_CHECK(hipFree(act_x_scale));
+    HIP_CHECK(hipFree(act_x_sums)); HIP_CHECK(hipFree(act_pair));
+    HIP_CHECK(hipFree(act_pair_scale)); HIP_CHECK(hipFree(act_pair_sums));
   }
 
   std::printf("operators: %d failures\n", Failures);

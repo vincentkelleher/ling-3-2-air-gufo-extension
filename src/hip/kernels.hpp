@@ -92,6 +92,27 @@ void LaunchGemvExperts(const void* weights, StorageType type,
 
 /// Batched dot: `y[m][row] = dot(weights[row], x[m])` for up to 8 tokens.
 /// Supports F32, Q8_0 and Q4_K; the batch is the prefill dimension.
+/// Grouped expert GEMV: one launch for a whole bucket schedule. `counts`,
+/// `offsets` and `pair_slots` are the device-side expert buckets built from the
+/// chunk's selections (`LaunchBuildExpertBuckets`); the grid is
+/// (weight-table expert, row tile), so every id is checked against `experts` on
+/// the device. Each pair is `token * top_k + k`; `divisor` maps a pair to its
+/// activation row (`top_k` for the gate/up matmuls, 1 for the per-pair down
+/// matmul). `activation` holds `int8` rows of `cols` at `divisor`-separated
+/// indices with one `scales` entry per 256-value block and one `sums` entry per
+/// group. Results are written to `y[pair * out_stride + row]`. Q4_K and Q6_K use
+/// the prepared integer dot; every other storage uses the same float `DotRow`
+/// the per-row path falls back to (`x` is the chunk's float activation and each
+/// pair reads `x + (pair / divisor) * cols`). Returns false when `cols` is not a
+/// whole number of 256-value blocks.
+[[nodiscard]] bool LaunchGroupedExpertGemv(
+    const void* weights, StorageType type, std::size_t experts,
+    std::size_t rows_per_expert, std::size_t cols, const std::int32_t* counts,
+    const std::int32_t* offsets, const std::int32_t* pair_slots,
+    std::size_t pairs, std::size_t divisor, const std::int8_t* activation,
+    const float* scales, const int* sums, const float* x, float* y,
+    std::size_t out_stride, hipStream_t stream);
+
 void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
                 std::size_t cols, const float* x, std::size_t batch,
                 std::size_t x_stride, float* y, std::size_t y_stride,

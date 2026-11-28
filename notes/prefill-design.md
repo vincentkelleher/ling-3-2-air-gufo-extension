@@ -506,3 +506,75 @@ it would move pp2048 from ~24 tok/s to the same order as the batched GEMM half, 
 faster, still far from the 4,400 tok/s the 70 % gate asks for. That gap is the honest headline for
 `prefill-opt`.
 
+
+## Device-side grouped expert GEMM: 2.2x on the MoE stage, 1.5x on prefill (2026-11-29)
+
+The grouped schedule is back, in the shape the earlier attempts did not have: **one launch per
+weight matrix per chunk**, no host loop over experts, no per-bucket launches and no host readback.
+
+What was built (`LaunchMoeGatherGrouped`, `LaunchBuildExpertBuckets`, `LaunchGroupedExpertGemv`):
+
+- `LaunchBuildExpertBuckets` builds counts, the exclusive offsets and the pair slots entirely on the
+  device (count kernel, one-thread ordered prefix sum, scatter kernel). Unlike
+  `LaunchBuildExpertLists` it does not copy counts to the host or synchronise the stream, so a chunk
+  costs no host round trip.
+- The gate/up/down matmuls are each a grid of `(weight-table expert, 8-row tile)` blocks. A warp owns
+  one output row of one expert and walks that expert's bucket, reading counts/offsets/pair slots from
+  device memory. Every expert index is checked against `experts` (the count the weight tensor was
+  mapped with, 512) and every pair against `pairs` inside the kernel, not against a hard-coded 512
+  (the cause suspected for `d7bd82f`'s fault).
+- Q4_K and Q6_K use the prepared integer dot with up to four bucket pairs sharing each packed weight
+  value (`DotRowPreGroupQ4K`/`Q6K`), and the per-pair float arithmetic follows the same order as
+  `DotRowQ4KPreWide`/`DotRow<kQ6K>`, so the output is **bit-identical** to the per-row path. The
+  remaining expert storages in this model (Q5_K on blocks 31/32, Q8_0 on block 41) use the same
+  integer `DotRow<TYPE>` the per-row path falls back to, one pair at a time, so their layers also get
+  the single-launch schedule.
+- The combine is one block per chunk row, adding the slots in the same order `MoeCombineKernel` used.
+- It stays opt-in (`LING3_GROUPED_MOE=1`); the per-row loop is still the default, so decode and the
+  golden set are untouched.
+
+Validation and measurement (pp2048 fixture, 2 420 prefill rows, cold, inside the pinned devshell):
+
+| check | result |
+| --- | --- |
+| operator GPU test: grouped MoE vs per-row `LaunchMoeGather` over the whole gate/up/down/combine pipeline | **exact, worst diff 0** |
+| full-model greedy, 8 tokens, chunk 32 and 256 | grouped and per-row emit `678 2838 723 123401 268 282 780 1109` — identical |
+| `ctest -R '^ling3_air'` | 12/12 passed |
+| golden set (default path) | 4/4 token-identical, 24 tokens |
+
+pp2048 prefill, `tools/bench_report.py --chunked-prefill {32,256} --runs 3` (warm, median of 3):
+
+| chunk | per-row | grouped | grouped / per-row |
+| --- | --- | --- | --- |
+| 32 | 28.99 tok/s | **44.37 tok/s** | 1.53x |
+| 256 | 29.56 tok/s | **46.03 tok/s** | 1.56x |
+
+Routed-MoE stage alone, measured with HIP events around the stage in `Engine::PrefillChunk`
+(`LING3_MOE_TIMING=1`, so the numbers include the host launch gaps the rocprof kernel trace hides):
+
+| chunk | per-row ms/row | grouped ms/row | speedup |
+| --- | --- | --- | --- |
+| 32 | 21.52 | **9.71** | **2.22x** |
+| 256 | 21.50 | **9.34** | **2.30x** |
+
+**The 3x bar was not reached.** The cause is measured, not guessed: the stage is not bound by expert
+weight traffic. A 256-row chunk reads each selected expert's matrices about four times less often
+than a 32-row chunk (502 distinct experts once per 256 rows against 202 per 32 rows), yet the grouped
+stage is only 4 % faster at 256 (9.71 -> 9.34 ms/row), and the per-row stage is equally width-flat
+(21.52 -> 21.50). So the surviving cost is the per-`(row, pair)` activation/integer-dot work — the
+byte-granular weight-code and int8 activation loads and the 80 items each warp processes — plus the
+launch gaps, which is exactly the latency-bound shape the PMC trace in `IMPROVEMENTS.md` describes
+(~1 % ALU utilisation, 0.007 waves/cycle). Grouping removes the ~28x launch count and consolidates the
+expert reads; that is the 2.2-2.3x. Getting past 3x needs the dot itself rewritten (coalesced/repacked
+weight loads, or several output rows sharing one activation), not a different schedule.
+
+Also worth recording: the standalone `tests/operator_gpu_test.cpp` had two call sites that no longer
+matched the headers (`LaunchRouterSelect` missing `rows`/`logits_stride`, `LaunchMoeGather` missing
+the prepared-activation pointers), so it did not compile at HEAD. Those were fixed to run the check
+above. Six of its older checks still fail against expectations that predate the router-selection,
+delta-rule and Q8_0-GEMM changes; they are unrelated to this work and were failing before it.
+
+Decision: keep the grouped path behind `LING3_GROUPED_MOE=1` and the per-row default. The 1.5x
+prefill win is real and reproducible, but the 3x lever the task was looking for does not exist in
+this schedule; the next attempt should be the repacked/coalesced dot, and the honest pp2420 number
+with the grouped path is **~44-46 tok/s**, up from ~29.5.

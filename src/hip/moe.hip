@@ -36,6 +36,27 @@ __global__ void BuildExpertListsKernel(const std::int32_t* ids, int pairs,
   }
 }
 
+/// Exclusive prefix sum of `counts` into `offsets`; `cursor` is the scatter
+/// write head and starts at zero because the scatter adds `offsets[expert]`
+/// itself. One thread because the table is 512 entries and an ordered scan keeps
+/// the bucket order deterministic; the point is that it runs entirely on device.
+__global__ void OffsetExpertsKernel(const std::int32_t* counts,
+                                    std::int32_t* offsets, std::int32_t* cursor,
+                                    int n_expert) {
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e < n_expert) {
+    cursor[e] = 0;
+  }
+  if (blockIdx.x != 0 || threadIdx.x != 0) {
+    return;
+  }
+  std::int32_t running = 0;
+  for (int i = 0; i < n_expert; ++i) {
+    offsets[i] = running;
+    running += counts[i];
+  }
+}
+
 __global__ void GatherRowsKernel(const float* src, const std::int32_t* indices,
                                 int count, int width, float* dst, int divisor) {
   const int row = blockIdx.y;
@@ -296,6 +317,27 @@ void LaunchScatterAdd(float* dst, const std::int32_t* indices,
       src, static_cast<int>(divisor));
 }
 
+/// The grouped gather writes each pair's down result into its own slot, so the
+/// combine is one block per chunk row reading all `experts` slots in order.
+__global__ void MoeCombineGroupedKernel(const float* down, const float* weights,
+                                        int rows, int experts, int width,
+                                        float* out) {
+  const int token = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (token >= rows || i >= width) {
+    return;
+  }
+  const float* token_down =
+      down + static_cast<std::size_t>(token) * experts * width;
+  const float* token_weights = weights + static_cast<std::size_t>(token) * experts;
+  float sum = out[static_cast<std::size_t>(token) * width + i];
+  for (int slot = 0; slot < experts; ++slot) {
+    sum += token_weights[slot] *
+           token_down[static_cast<std::size_t>(slot) * width + i];
+  }
+  out[static_cast<std::size_t>(token) * width + i] = sum;
+}
+
 /// out[i] += sum over slots of weights[slot] * down[slot][i]: the combine step of
 /// the routed MoE, in the same slot order the host loop used.
 __global__ void MoeCombineKernel(const float* down, const float* weights, int experts,
@@ -346,6 +388,68 @@ void LaunchMoeGather(const void* gate_exps, StorageType gate_type,
   const int blocks = static_cast<int>((n_embd + kThreads - 1) / kThreads);
   MoeCombineKernel<<<blocks, kThreads, 0, stream>>>(
       expert_down, weights, static_cast<int>(n_selected), static_cast<int>(n_embd), out);
+}
+
+void LaunchBuildExpertBuckets(const std::int32_t* ids, std::size_t tokens,
+                              std::size_t top_k, std::size_t n_expert,
+                              std::int32_t* counts, std::int32_t* cursor,
+                              std::int32_t* offsets, std::int32_t* slots,
+                              hipStream_t stream) {
+  const int pairs = static_cast<int>(tokens * top_k);
+  const int blocks = (pairs + kThreads - 1) / kThreads;
+  hipMemsetAsync(counts, 0, n_expert * sizeof(std::int32_t), stream);
+  BuildExpertListsKernel<<<blocks, kThreads, 0, stream>>>(
+      ids, pairs, static_cast<int>(top_k), static_cast<int>(n_expert), counts, cursor,
+      offsets, slots, /*scatter=*/0);
+  OffsetExpertsKernel<<<(static_cast<int>(n_expert) + kThreads - 1) / kThreads, kThreads,
+                        0, stream>>>(counts, offsets, cursor,
+                                     static_cast<int>(n_expert));
+  BuildExpertListsKernel<<<blocks, kThreads, 0, stream>>>(
+      ids, pairs, static_cast<int>(top_k), static_cast<int>(n_expert), counts, cursor,
+      offsets, slots, /*scatter=*/1);
+}
+
+bool LaunchMoeGatherGrouped(const void* gate_exps, StorageType gate_type,
+                            const void* up_exps, StorageType up_type,
+                            const void* down_exps, StorageType down_type,
+                            std::size_t n_embd, std::size_t n_ff, const float* x,
+                            std::size_t rows, std::size_t top_k,
+                            const std::int32_t* ids, const float* weights,
+                            std::size_t n_expert, const MoeGroupedWorkspace& work,
+                            float* out, hipStream_t stream) {
+  if (rows == 0 || top_k == 0) {
+    return true;
+  }
+  const std::size_t pairs = rows * top_k;
+  LaunchBuildExpertBuckets(ids, rows, top_k, n_expert, work.counts, work.cursor,
+                           work.offsets, work.slots, stream);
+  // One quantisation of the chunk's activations: every gate/up dot of a token
+  // shares it, and the prepared integer dot is what the per-row path uses too.
+  LaunchQuantizeActivationBatch(x, n_embd, rows, work.act_x, work.act_x_scale,
+                                work.act_x_sums, stream);
+  LaunchGroupedExpertGemv(gate_exps, gate_type, n_expert, n_ff, n_embd, work.counts,
+                          work.offsets, work.slots, pairs, top_k, work.act_x,
+                          work.act_x_scale, work.act_x_sums, x, work.pair_gate, n_ff,
+                          stream);
+  LaunchGroupedExpertGemv(up_exps, up_type, n_expert, n_ff, n_embd, work.counts,
+                          work.offsets, work.slots, pairs, top_k, work.act_x,
+                          work.act_x_scale, work.act_x_sums, x, work.pair_up, n_ff,
+                          stream);
+  LaunchSilu(work.pair_gate, work.pair_gate, pairs * n_ff, stream);
+  LaunchMulInto(work.pair_gate, work.pair_up, work.pair_gate, pairs * n_ff, stream);
+  LaunchQuantizeActivationBatch(work.pair_gate, n_ff, pairs, work.act_pair,
+                                work.act_pair_scale, work.act_pair_sums, stream);
+  // The down matmul's activation is per pair, so the slot index is the pair itself.
+  LaunchGroupedExpertGemv(down_exps, down_type, n_expert, n_embd, n_ff, work.counts,
+                          work.offsets, work.slots, pairs, /*divisor=*/1, work.act_pair,
+                          work.act_pair_scale, work.act_pair_sums, work.pair_gate,
+                          work.pair_down, n_embd, stream);
+  const dim3 grid(static_cast<unsigned>((n_embd + kThreads - 1) / kThreads),
+                  static_cast<unsigned>(rows));
+  MoeCombineGroupedKernel<<<grid, kThreads, 0, stream>>>(
+      work.pair_down, weights, static_cast<int>(rows), static_cast<int>(top_k),
+      static_cast<int>(n_embd), out);
+  return true;
 }
 
 }  // namespace gufo::ext::ling3_air::hip

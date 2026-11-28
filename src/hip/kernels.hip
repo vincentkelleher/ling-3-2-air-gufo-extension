@@ -643,6 +643,248 @@ __global__ void GemvExpertsKernel(const std::uint8_t* weights,
   }
 }
 
+// Grouped expert GEMV. The bucket list (counts/offsets/pair_slots) is read from
+// device memory inside the kernel, so one launch covers every selected expert
+// and there is no host loop and no per-bucket launch. A warp owns one output row
+// of one expert and iterates the bucket, which lets a packed weight value be
+// loaded once and applied to several activations -- the reuse a bucket buys.
+constexpr int kGroupedPairs = 4;
+
+// Q4_K prepared dot against `Pairs` activations at once. Per pair the float
+// arithmetic follows DotRowQ4KPreWide's item order, so a grouped result equals
+// the per-row dot exactly while each packed nibble is fetched once for all pairs.
+template <int Pairs>
+__device__ __forceinline__ void DotRowPreGroupQ4K(const std::uint8_t* row,
+                                                  const std::int8_t* const* q,
+                                                  const float* const* scales,
+                                                  const int* const* sums, int cols,
+                                                  float* out) {
+  const auto* blocks = reinterpret_cast<const BlockQ4K*>(row);
+  const int count = cols / 256;
+  const int items = count * 8;
+  const int lane = threadIdx.x & 31;
+  float local[Pairs];
+#pragma unroll
+  for (int p = 0; p < Pairs; ++p) local[p] = 0.0f;
+  for (int item = lane; item < items; item += 32) {
+    const int b = item >> 3;
+    const int g = item & 7;
+    const float d = HalfToFloat(blocks[b].d);
+    const float dmin = HalfToFloat(blocks[b].dmin);
+    float sc = 0.0f;
+    float m = 0.0f;
+    Q4ScaleMin(g, blocks[b].scales, sc, m);
+    const std::int8_t* q_group[Pairs];
+#pragma unroll
+    for (int p = 0; p < Pairs; ++p) q_group[p] = q[p] + b * 256 + g * 32;
+    int sum_qa[Pairs];
+#pragma unroll
+    for (int p = 0; p < Pairs; ++p) sum_qa[p] = 0;
+    for (int i = 0; i < 32; ++i) {
+      const int code = Q4Code(blocks[b], g * 32 + i);
+#pragma unroll
+      for (int p = 0; p < Pairs; ++p) {
+        sum_qa[p] += code * static_cast<int>(q_group[p][i]);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < Pairs; ++p) {
+      local[p] += (d * sc * static_cast<float>(sum_qa[p]) -
+                   dmin * m * static_cast<float>(sums[p][b * 8 + g])) *
+                  scales[p][b];
+    }
+  }
+#pragma unroll
+  for (int p = 0; p < Pairs; ++p) out[p] = WarpSum(local[p]);
+}
+
+// Q6_K prepared dot against `Pairs` activations. The accumulation order matches
+// DotRow<kQ6K> (one 256-block per lane, groups in order), so results are exact.
+template <int Pairs>
+__device__ __forceinline__ void DotRowPreGroupQ6K(const std::uint8_t* row,
+                                                  const std::int8_t* const* q,
+                                                  const float* const* scales,
+                                                  int cols, float* out) {
+  const auto* blocks = reinterpret_cast<const BlockQ6K*>(row);
+  const int count = cols / 256;
+  float local[Pairs];
+#pragma unroll
+  for (int p = 0; p < Pairs; ++p) local[p] = 0.0f;
+  for (int b = threadIdx.x & 31; b < count; b += 32) {
+    const float d = HalfToFloat(blocks[b].d);
+    float inner[Pairs];
+#pragma unroll
+    for (int p = 0; p < Pairs; ++p) inner[p] = 0.0f;
+    for (int g = 0; g < 16; ++g) {
+      const int half = g / 8;
+      const int segment = (g % 8) / 2;
+      const int lane_base = (g * 16) % 32;
+      const std::uint8_t* ql = blocks[b].ql + half * 64 + (segment % 2) * 32;
+      const int ql_shift = (segment / 2) * 4;
+      const int qh_shift = segment * 2;
+      int total[Pairs];
+#pragma unroll
+      for (int p = 0; p < Pairs; ++p) total[p] = 0;
+      for (int i = 0; i < 16; ++i) {
+        const int lane = lane_base + i;
+        const int low = (ql[lane] >> ql_shift) & 0x0F;
+        const int high = (blocks[b].qh[half * 32 + lane] >> qh_shift) & 0x03;
+        const int code = ((high << 4) | low) - 32;
+#pragma unroll
+        for (int p = 0; p < Pairs; ++p) {
+          total[p] += code * static_cast<int>(q[p][b * 256 + g * 16 + i]);
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < Pairs; ++p) {
+        inner[p] += d * static_cast<float>(blocks[b].scales[g]) * scales[p][b] *
+                    static_cast<float>(total[p]);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < Pairs; ++p) local[p] += inner[p];
+  }
+#pragma unroll
+  for (int p = 0; p < Pairs; ++p) out[p] = WarpSum(local[p]);
+}
+
+template <int TYPE, int Pairs>
+__device__ __forceinline__ void DotRowPreGroup(const std::uint8_t* row,
+                                               const std::int8_t* const* q,
+                                               const float* const* scales,
+                                               const int* const* sums, int cols,
+                                               float* out) {
+  if constexpr (TYPE == kQ4K) {
+    DotRowPreGroupQ4K<Pairs>(row, q, scales, sums, cols, out);
+  } else if constexpr (TYPE == kQ6K) {
+    DotRowPreGroupQ6K<Pairs>(row, q, scales, cols, out);
+  }
+}
+
+template <int TYPE>
+__device__ __forceinline__ float DotRowPreSingle(const std::uint8_t* row,
+                                                 const std::int8_t* q,
+                                                 const float* scale,
+                                                 const int* sums, int cols) {
+  const std::int8_t* q_one[1] = {q};
+  const float* scale_one[1] = {scale};
+  const int* sums_one[1] = {sums};
+  float out[1] = {0.0f};
+  DotRowPreGroup<TYPE, 1>(row, q_one, scale_one, sums_one, cols, out);
+  return out[0];
+}
+
+template <int TYPE, int Pairs>
+__device__ __forceinline__ void GroupedExpertRows(
+    const std::uint8_t* row, const std::int8_t* q, const float* scales,
+    const int* sums, int cols, int blocks, const std::int32_t* pair_slots,
+    int base, int first, int count, int divisor, int pairs, float* y,
+    int y_stride, int row_in_expert) {
+  const std::int8_t* q_group[Pairs];
+  const float* scale_group[Pairs];
+  const int* sums_group[Pairs];
+  int out_index[Pairs];
+#pragma unroll
+  for (int p = 0; p < Pairs; ++p) {
+    const int slot = first + p;
+    const int pair = slot < count ? pair_slots[base + slot] : -1;
+    if (pair < 0 || pair >= pairs) {
+      return;
+    }
+    const int index = pair / divisor;
+    q_group[p] = q + static_cast<std::size_t>(index) * cols;
+    scale_group[p] = scales + static_cast<std::size_t>(index) * blocks;
+    sums_group[p] = sums + static_cast<std::size_t>(index) * blocks * 8;
+    out_index[p] = pair;
+  }
+  float values[Pairs];
+  DotRowPreGroup<TYPE, Pairs>(row, q_group, scale_group, sums_group, cols, values);
+  if ((threadIdx.x & 31) == 0) {
+#pragma unroll
+    for (int p = 0; p < Pairs; ++p) {
+      y[static_cast<std::size_t>(out_index[p]) * y_stride + row_in_expert] = values[p];
+    }
+  }
+}
+
+template <int TYPE>
+__global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
+                                        const std::int32_t* counts,
+                                        const std::int32_t* offsets,
+                                        const std::int32_t* pair_slots, int experts,
+                                        int rows_per_expert, int cols, int row_bytes,
+                                        int pairs, int divisor, const std::int8_t* q,
+                                        const float* scales, const int* sums,
+                                        const float* float_activation, float* y,
+                                        int y_stride) {
+  constexpr int kWarps = 8;  // kThreads / 32
+  const int expert = blockIdx.x;
+  const int row_in_expert = blockIdx.y * kWarps + (threadIdx.x >> 5);
+  // Both indices come from the bucket table and the weight layout, never from a
+  // hard-coded expert count.
+  if (expert >= experts || row_in_expert >= rows_per_expert) {
+    return;
+  }
+  const int count = counts[expert];
+  if (count <= 0) {
+    return;
+  }
+  const int base = offsets[expert];
+  // Guard a malformed bucket against reading a slot list or weight table out of bounds.
+  if (base < 0 || count > pairs - base) {
+    return;
+  }
+  const std::uint8_t* row =
+      weights + (static_cast<std::size_t>(expert) * rows_per_expert + row_in_expert) *
+                    row_bytes;
+  const int blocks = cols / 256;
+  if constexpr (TYPE == kQ4K || TYPE == kQ6K) {
+    int i = 0;
+    for (; i + kGroupedPairs <= count; i += kGroupedPairs) {
+      GroupedExpertRows<TYPE, kGroupedPairs>(row, q, scales, sums, cols, blocks,
+                                             pair_slots, base, i, count, divisor, pairs,
+                                             y, y_stride, row_in_expert);
+    }
+    if (i + 2 <= count) {
+      GroupedExpertRows<TYPE, 2>(row, q, scales, sums, cols, blocks, pair_slots, base,
+                                 i, count, divisor, pairs, y, y_stride,
+                                 row_in_expert);
+      i += 2;
+    }
+    for (; i < count; ++i) {
+      const int pair = pair_slots[base + i];
+      if (pair < 0 || pair >= pairs) {
+        continue;
+      }
+      const int index = pair / divisor;
+      const float value =
+          DotRowPreSingle<TYPE>(row, q + static_cast<std::size_t>(index) * cols,
+                                scales + static_cast<std::size_t>(index) * blocks,
+                                sums + static_cast<std::size_t>(index) * blocks * 8,
+                                cols);
+      if ((threadIdx.x & 31) == 0) {
+        y[static_cast<std::size_t>(pair) * y_stride + row_in_expert] = value;
+      }
+    }
+  } else {
+    // Non-K-quant matrices keep the exact float dot the per-row path falls back to;
+    // the win here is the single launch and the bucket read, not weight reuse.
+    for (int i = 0; i < count; ++i) {
+      const int pair = pair_slots[base + i];
+      if (pair < 0 || pair >= pairs) {
+        continue;
+      }
+      const int index = pair / divisor;
+      const float value =
+          DotRow<TYPE>(row, float_activation + static_cast<std::size_t>(index) * cols,
+                       cols);
+      if ((threadIdx.x & 31) == 0) {
+        y[static_cast<std::size_t>(pair) * y_stride + row_in_expert] = value;
+      }
+    }
+  }
+}
+
 /// Batched form of the quantized dot: `out[m][row] = dot(W[row], X[m])` for up
 /// to `kMaxBatch` tokens. One block per row, so each weight block is read once
 /// and reused across the batch -- that is what makes prefill pay, because the
@@ -1184,6 +1426,66 @@ void LaunchGemvExperts(const void* weights, StorageType type,
           data, ids, x, y, rows_int, cols_int, row_bytes, experts_int, batch_int, out_int);
       break;
   }
+}
+
+bool LaunchGroupedExpertGemv(const void* weights, StorageType type,
+                             std::size_t experts, std::size_t rows_per_expert,
+                             std::size_t cols, const std::int32_t* counts,
+                             const std::int32_t* offsets,
+                             const std::int32_t* pair_slots, std::size_t pairs,
+                             std::size_t divisor, const std::int8_t* activation,
+                             const float* scales, const int* sums,
+                             const float* x, float* y, std::size_t out_stride,
+                             hipStream_t stream) {
+  if (cols == 0 || ((type == kQ4K || type == kQ6K) && cols % 256 != 0)) {
+    return false;
+  }
+  if (experts == 0 || rows_per_expert == 0 || pairs == 0) {
+    return true;
+  }
+  const int row_bytes = static_cast<int>(RowBytes(type, cols));
+  const dim3 grid(static_cast<unsigned>(experts),
+                  static_cast<unsigned>((rows_per_expert + 7) / 8));
+  const auto* data = static_cast<const std::uint8_t*>(weights);
+  const int experts_int = static_cast<int>(experts);
+  const int rows_int = static_cast<int>(rows_per_expert);
+  const int cols_int = static_cast<int>(cols);
+  const int pairs_int = static_cast<int>(pairs);
+  const int divisor_int = static_cast<int>(divisor);
+  const int out_int = static_cast<int>(out_stride);
+  switch (type) {
+    case kF32:
+      GroupedExpertGemvKernel<kF32><<<grid, kThreads, 0, stream>>>(
+          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+      break;
+    case kQ8_0:
+      GroupedExpertGemvKernel<kQ8_0><<<grid, kThreads, 0, stream>>>(
+          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+      break;
+    case kQ4K:
+      GroupedExpertGemvKernel<kQ4K><<<grid, kThreads, 0, stream>>>(
+          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+      break;
+    case kQ6K:
+      GroupedExpertGemvKernel<kQ6K><<<grid, kThreads, 0, stream>>>(
+          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+      break;
+    case kQ5K:
+      GroupedExpertGemvKernel<kQ5K><<<grid, kThreads, 0, stream>>>(
+          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+      break;
+    case kQ4_0:
+      GroupedExpertGemvKernel<kQ4_0><<<grid, kThreads, 0, stream>>>(
+          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+      break;
+  }
+  return true;
 }
 
 void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
