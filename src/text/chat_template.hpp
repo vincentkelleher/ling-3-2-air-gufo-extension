@@ -47,6 +47,11 @@ struct ChatTemplateOptions {
   std::vector<std::string> tool_definitions;
 };
 
+/// The assistant generation prompt through the opening reasoning marker. With
+/// thinking disabled the reasoning span is closed, so the model starts its answer
+/// rather than an unrequested thought.
+[[nodiscard]] std::string RenderGenerationPrompt(bool enable_thinking);
+
 /// Renders the prompt through the assistant generation marker.
 [[nodiscard]] std::string RenderChat(const std::vector<ChatTurn>& turns,
                                     const ChatTemplateOptions& options);

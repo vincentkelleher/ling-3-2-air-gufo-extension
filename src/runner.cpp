@@ -21,6 +21,7 @@
 #include "src/engine.hpp"
 #include "src/preprocess.hpp"
 #include "src/sampling_policy.hpp"
+#include "src/text/chat_prompt.hpp"
 #include "src/vision.hpp"
 
 #include <gufo/ext/image.hpp>
@@ -43,23 +44,6 @@ class ReadySignal final : public cache::CompletionSignal {
  private:
   bool ok_;
 };
-
-/// The chat template spells roles in upper case.
-[[nodiscard]] const char* RoleName(ChatRole role) {
-  switch (role) {
-    case ChatRole::kSystem:
-      return "SYSTEM";
-    case ChatRole::kDeveloper:
-      return "SYSTEM";
-    case ChatRole::kUser:
-      return "HUMAN";
-    case ChatRole::kAssistant:
-      return "ASSISTANT";
-    case ChatRole::kTool:
-      return "TOOL";
-  }
-  return "HUMAN";
-}
 
 bool Trace() {
   static const bool enabled = std::getenv("LING3_RUNNER_TRACE") != nullptr;
@@ -467,19 +451,13 @@ std::optional<std::vector<TextRunnerToken>> Ling3Runner::RenderAndTokenize(
   if (!request.tools.empty()) {
     return std::nullopt;
   }
-  std::string text;
   for (const auto& message : request.messages) {
     if (!message.images.empty()) {
       return std::nullopt;
     }
-    text += "<role>";
-    text += RoleName(message.role);
-    text += "</role>";
-    text += message.content;
-    text += "<|role_end|>";
   }
-  text += "<role>ASSISTANT</role>\n<think" ">";
-  return impl_->tokenizer->Encode(text, /*parse_special=*/true);
+  return impl_->tokenizer->Encode(text::RenderPromptText(request),
+                                  /*parse_special=*/true);
 }
 
 std::string Ling3Runner::Decode(std::span<const TextRunnerToken> tokens) const {
@@ -623,7 +601,7 @@ std::optional<TextPreparedPrompt> Ling3Runner::PreparePrompt(
   std::string text;
   for (const auto& message : request.messages) {
     text += "<role>";
-    text += RoleName(message.role);
+    text += text::RoleName(message.role);
     text += "</role>";
     for (const auto& part : message.images) {
       if (!part.bytes || part.bytes->empty()) {
@@ -657,7 +635,7 @@ std::optional<TextPreparedPrompt> Ling3Runner::PreparePrompt(
     text += message.content;
     text += "<|role_end|>";
   }
-  text += "<role>ASSISTANT</role>\n<think" ">";
+  text::AppendGenerationPrompt(request, &text);
   flush(text);
   if (prepared.empty() || context->row_width == 0) {
     return std::nullopt;

@@ -13,6 +13,7 @@ gufo_extension_target(
     src/text/pretokenizer.cpp
     src/text/tokenizer.cpp
     src/text/chat_template.cpp
+    src/text/chat_prompt.cpp
     src/config.cpp
     src/weights.cpp
     src/preprocess.cpp
@@ -134,6 +135,21 @@ if(TARGET ling3_air_chat_test)
   target_compile_definitions(ling3_air_chat_test PRIVATE
     LING3_FIXTURES_DIR="${GUFO_EXTENSION_BUILD_ROOT}/fixtures")
   add_test(NAME ling3_air.chat COMMAND ling3_air_chat_test)
+endif()
+
+# Runner prompt framing: thinking off must change only the generation suffix, so
+# the before-suffix prompt stays byte-identical and cache-comparable.
+gufo_extension_target(
+  NAME ling3_air_runner_prompt_test
+  SOURCES
+    tests/runner_prompt_test.cpp
+  LINK_LIBRARIES
+    gufo_ling3_air
+    gufo_ext_runtime
+    gufo_ext_core
+)
+if(TARGET ling3_air_runner_prompt_test)
+  add_test(NAME ling3_air.runner_prompt COMMAND ling3_air_runner_prompt_test)
 endif()
 
 # Vision encoder against the numpy reference from tools/make_vision_fixture.py.

@@ -238,15 +238,20 @@ std::string RenderChatWithoutGeneration(const std::vector<ChatTurn>& turns,
   return out;
 }
 
+std::string RenderGenerationPrompt(bool enable_thinking) {
+  std::string out = "<role>ASSISTANT</role>";
+  out += '\n';
+  out.append(kThinkOpen);
+  if (!enable_thinking) {
+    out.append(kThinkClose);
+  }
+  return out;
+}
+
 std::string RenderChat(const std::vector<ChatTurn>& turns,
                        const ChatTemplateOptions& options) {
   std::string out = RenderChatWithoutGeneration(turns, options);
-  out.append("<role>ASSISTANT</role>");
-  out += '\n';
-  out.append(kThinkOpen);
-  if (!options.enable_thinking) {
-    out.append(kThinkClose);
-  }
+  out.append(RenderGenerationPrompt(options.enable_thinking));
   return out;
 }
 
