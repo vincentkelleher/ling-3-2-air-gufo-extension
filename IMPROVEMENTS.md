@@ -1076,3 +1076,8 @@ today and this change does not claim to make one work.
 After the fix, live thinking on: `content: "391"`, `reasoning_content: "17 * 23 = 17 * 20 + 17 * 3
 = 340 + 51 = 391."`, `finish_reason: stop`, 40 completion tokens (36 reasoning) — token for token
 the reference output. Thinking-off stays `Paris` / `Tokyo`, `stop`, one token.
+
+The same France request through the authenticated llama-swap front door on :8080
+(`Authorization: Bearer $AI_BOX_API_KEY`, model `ling-3.2-air`) returns `content: "Paris"`, no
+`reasoning_content`, `finish_reason: "stop"`, one completion token: llama-swap forwards
+`chat_template_kwargs` unchanged to the Gufo upstream.
