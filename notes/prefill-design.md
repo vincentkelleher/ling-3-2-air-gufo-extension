@@ -704,3 +704,63 @@ Left opt-in (`LING3_MLA_BATCH=1`) for that reason: exact, 1.79x on its stage, an
 drift end to end. The next pass on this path should be the two stages that still dominate
 (`notes/prefill-serving-baseline.md` 2.4: routed MoE 42.9 %, chunk GEMMs 26.9 %), where the
 same 1.8x would be worth 20 %+ instead of 3 %.
+
+## Wide chunk GEMM tile (32 tokens), behind `LING3_GEMM_WIDE`, 2026-11-29
+
+`LaunchGemm` tiles at most 8 tokens (`kMaxGemmBatch`), so a 32-token chunk issues four
+launches per matrix and each launch re-reads the whole matrix from HBM: 561 672 launches
+and 26.9 % of the pass at width 32 (`notes/prefill-serving-baseline.md` 2.4).
+`LaunchGemmWide` (`src/hip/kernels.hip`) keeps the same per-row arithmetic but reads each
+weight block once per 32-token tile:
+
+- **Q8_0** (every dense projection, both FFNs, the router and the shared expert in the
+  Q4_K_M file are Q8_0): `GemmWideQ8_0Kernel` runs four warps per output row, eight tokens
+  per warp, against activations prepared once per tile by
+  `QuantizeGemmActivations32Kernel` -- the same per-32-value rounding `DotRow<kQ8_0>`
+  does inline, so the prepared dot is the per-row dot. Each token keeps DotRow's chain:
+  lane-strided blocks, `d * scale * total`, the same shuffle tree.
+- **Q4_K/Q6_K**: `GemmKernel` is instantiated at `BATCH=32` with the prepared 256-block
+  activations it already uses, quantised once for the tile instead of once per 8-row
+  slice. A thread owns one weight block for the tile's 32 tokens, so nothing about a
+  row's dot changes.
+- `PrefillChunk` sends all its chunk GEMMs through one dispatcher; the token path and
+  batches that are not a multiple of 32 stay on `LaunchGemm` for the tail.
+
+Exactness, measured:
+
+| check | result |
+| --- | --- |
+| operator: wide M=32 vs four 8-row `LaunchGemm` slices, Q8_0/Q4_K/Q6_K (6 rows x 2560 cols) | **0 of 192 values differ, worst abs diff 0** per type |
+| operator: Q8_0 ladder rows 8/64/512/4096 | **0 of 131 072 values differ** at each row count |
+| golden set 4/4 (plain, arithmetic, tool-call, thinking-on), 24 greedy tokens, chunked at width 32, narrow and wide | **4/4 both** |
+| `ctest -R '^ling3_air'` | **12/12** |
+
+The operator suite's six older failures (delta rule x2, router x2, MoE gather, and the
+`gemm Q8_0` host-reference expectation, which compares a quantised dot against a float
+reference) are unchanged by this work.
+
+GEMM tile cost, operator bench of one 4096x2560 Q8_0 matrix (11 MB), HIP events over five
+reps:
+
+| tile | ms/call | ms/token |
+| --- | --- | --- |
+| 1 token | 0.034 | 0.034 |
+| 8 tokens (narrow) | 0.181 | 0.0227 |
+| 32 tokens (wide) | 0.141 | **0.0044** |
+
+pp2048 interleaved A/B at width 32, one 2 420-row pass, same binary, alternating runs so
+clock drift cannot be read as the flag's effect:
+
+| pass | run 1 | run 2 | run 3 | median |
+| --- | --- | --- | --- | --- |
+| narrow | 50.402 s / 48.01 tok/s | 50.413 s / 48.00 | 50.452 s / 47.97 | **48.00 tok/s** |
+| wide | 36.835 s / 65.70 tok/s | 36.885 s / 65.61 | 36.868 s / 65.64 | **65.64 tok/s** |
+
+**+36.7 %** on the pass (13.57 s), and all three wide runs are ahead of every narrow one.
+The saving is 27 % of the 50.4 s narrow pass, essentially the 26.9 % share the profile
+attributed to the chunk GEMMs. The operator bench alone (5.2x per token) predicts ~11 s;
+the chunk gets the rest because it also stops re-fetching each matrix once per 8-token
+slice, which the bench's single-call timing cannot see. Left opt-in as asked
+(`LING3_GEMM_WIDE=1`); this is the evidence a follow-up needs to make it the default, and
+the same 32-row tile is what the 256-row prefill plan in
+`notes/prefill-serving-baseline.md` 2.4 assumes.

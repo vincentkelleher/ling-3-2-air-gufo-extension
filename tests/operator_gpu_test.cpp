@@ -1071,7 +1071,7 @@ int main() {
   // size of one attention projection) at batch 1 and batch 8. The prefill plan
   // assumes the weight read amortises; this measures it.
   {
-    const int rows = 4096, cols = 2560, batch = 8;
+    const int rows = 4096, cols = 2560, batch = 32;
     const std::size_t row_bytes = static_cast<std::size_t>(cols) / 32 * 34;
     void* dw = nullptr;
     std::vector<float> x(batch * cols, 0.5f), y(static_cast<std::size_t>(batch) * rows, 0.0f);
@@ -1082,15 +1082,22 @@ int main() {
     HIP_CHECK(hipMalloc(&dx, x.size() * sizeof(float)));
     HIP_CHECK(hipMalloc(&dy, y.size() * sizeof(float)));
     HIP_CHECK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
-    for (const int m : {1, 8}) {
+    for (const int m : {1, 8, 32}) {
       hipEvent_t a, b;
       hipEventCreate(&a);
       hipEventCreate(&b);
-      hipk::LaunchGemm(dw, hipk::kQ8_0, rows, cols, dx, m, cols, dy, rows, 0);
+      auto launch = [&] {
+        if (m == 32) {
+          hipk::LaunchGemmWide(dw, hipk::kQ8_0, rows, cols, dx, m, cols, dy, rows, 0);
+        } else {
+          hipk::LaunchGemm(dw, hipk::kQ8_0, rows, cols, dx, m, cols, dy, rows, 0);
+        }
+      };
+      launch();
       HIP_CHECK(hipDeviceSynchronize());
       hipEventRecord(a);
       for (int r = 0; r < 5; ++r) {
-        hipk::LaunchGemm(dw, hipk::kQ8_0, rows, cols, dx, m, cols, dy, rows, 0);
+        launch();
       }
       hipEventRecord(b);
       HIP_CHECK(hipEventSynchronize(b));
@@ -1098,9 +1105,11 @@ int main() {
       hipEventElapsedTime(&ms, a, b);
       const double per_call = ms / 5.0;
       const double gbs = (row_bytes * rows) / (per_call / 1000.0) / 1e9;
-      std::printf("gemm bench: batch %d -> %.3f ms/call, %.1f GB/s of weights (%s)\n",
-                  m, per_call, gbs,
-                  m == 1 ? "one token" : "amortised over 8 tokens");
+      std::printf("gemm bench: batch %d -> %.3f ms/call, %.3f ms/token, %.1f GB/s of "
+                  "weights (%s)\n",
+                  m, per_call, per_call / m, gbs,
+                  m == 32 ? "wide tile, weights read once per 32 rows"
+                          : "narrow tile, one weight read per call");
       hipEventDestroy(a);
       hipEventDestroy(b);
     }
@@ -1209,6 +1218,84 @@ int main() {
     Check(worst <= 1e-5, label, worst, 1e-5);
     HIP_CHECK(hipFree(dw)); HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dy_row));
     HIP_CHECK(hipFree(dy_prep)); HIP_CHECK(hipFree(dv)); HIP_CHECK(hipFree(ds));
+  }
+
+  // Wide chunk GEMM: one 32-token launch must equal four 8-token `LaunchGemm` slices
+  // bit for bit on every row, because the wide tile only changes how many tokens share
+  // a weight block, not any row's dot order.
+  for (const auto type : {hipk::kQ8_0, hipk::kQ4K, hipk::kQ6K}) {
+    const int wcols = 2560, wrows = 6, wbatch = 32;
+    const std::size_t row_bytes = hipk::RowBytes(type, wcols);
+    std::vector<std::uint8_t> weights(row_bytes * wrows);
+    for (auto& value : weights) value = static_cast<std::uint8_t>(byte(rng));
+    for (int row = 0; row < wrows; ++row) {
+      std::uint8_t* base = weights.data() + row * row_bytes;
+      if (type == hipk::kQ4K) {
+        auto* blocks = reinterpret_cast<BlockQ4K*>(base);
+        for (int b = 0; b < wcols / 256; ++b) {
+          const float d = 0.01f + 0.001f * static_cast<float>(b);
+          blocks[b].d = FloatToHalf(d);
+          blocks[b].dmin = FloatToHalf(d * 0.5f);
+          for (int i = 0; i < 12; ++i) {
+            blocks[b].scales[i] = static_cast<std::uint8_t>(3 + i);
+          }
+        }
+      } else if (type == hipk::kQ6K) {
+        auto* blocks = reinterpret_cast<BlockQ6K*>(base);
+        for (int b = 0; b < wcols / 256; ++b) {
+          blocks[b].d = FloatToHalf(0.01f + 0.001f * static_cast<float>(b));
+          for (int i = 0; i < 16; ++i) {
+            blocks[b].scales[i] = static_cast<std::int8_t>(-6 + i);
+          }
+        }
+      } else {
+        auto* blocks = reinterpret_cast<BlockQ8_0*>(base);
+        for (int b = 0; b < wcols / 32; ++b) {
+          blocks[b].d = FloatToHalf(0.01f + 0.001f * static_cast<float>(b));
+        }
+      }
+    }
+    std::vector<float> wx(wbatch * wcols);
+    for (auto& value : wx) value = dist(rng);
+    void* dw = nullptr;
+    float* dx = nullptr;
+    float* dy_sliced = nullptr;
+    float* dy_wide = nullptr;
+    const std::size_t out_count = static_cast<std::size_t>(wbatch) * wrows;
+    HIP_CHECK(hipMalloc(&dw, weights.size()));
+    HIP_CHECK(hipMalloc(&dx, wx.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_sliced, out_count * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_wide, out_count * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dw, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dx, wx.data(), wx.size() * sizeof(float), hipMemcpyHostToDevice));
+    for (int slice = 0; slice < wbatch; slice += 8) {
+      hipk::LaunchGemm(dw, type, wrows, wcols, dx + static_cast<std::size_t>(slice) * wcols,
+                       8, wcols, dy_sliced + static_cast<std::size_t>(slice) * wrows, wrows,
+                       0);
+    }
+    hipk::LaunchGemmWide(dw, type, wrows, wcols, dx, wbatch, wcols, dy_wide, wrows, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> sliced(out_count), wide(out_count);
+    HIP_CHECK(hipMemcpy(sliced.data(), dy_sliced, out_count * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(wide.data(), dy_wide, out_count * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    int bit_mismatches = 0;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < out_count; ++i) {
+      if (std::memcmp(&sliced[i], &wide[i], sizeof(float)) != 0) ++bit_mismatches;
+      worst = std::max(worst, std::fabs(static_cast<double>(sliced[i]) - wide[i]));
+    }
+    char label[64];
+    std::snprintf(label, sizeof(label), "wide gemm vs 8-row slices %s",
+                  type == hipk::kQ8_0 ? "Q8_0" : (type == hipk::kQ4K ? "Q4_K" : "Q6_K"));
+    std::printf("     %s: %d of %zu values differ, worst abs %.9g\n", label,
+                bit_mismatches, out_count, worst);
+    Check(bit_mismatches == 0, label, bit_mismatches, 0);
+    HIP_CHECK(hipFree(dw));
+    HIP_CHECK(hipFree(dx));
+    HIP_CHECK(hipFree(dy_sliced));
+    HIP_CHECK(hipFree(dy_wide));
   }
 
   // Q4_0 against an independent reference (tools/make_q40_fixture.py).

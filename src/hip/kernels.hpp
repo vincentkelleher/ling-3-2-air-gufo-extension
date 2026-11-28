@@ -118,6 +118,15 @@ void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
                 std::size_t x_stride, float* y, std::size_t y_stride,
                 hipStream_t stream);
 
+/// `LaunchGemm` with a 32-token tile: same per-row result bit for bit (same dot order),
+/// but each weight block is read once per 32 tokens instead of once per 8. Batches are
+/// processed in 32-token slices with the narrow `LaunchGemm` for the tail, and storage
+/// types or widths the wide tile does not cover fall back to `LaunchGemm` whole.
+void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
+                    std::size_t cols, const float* x, std::size_t batch,
+                    std::size_t x_stride, float* y, std::size_t y_stride,
+                    hipStream_t stream);
+
 /// Quantizes `cols` activations in 256-wide blocks into `values` (cols int8s)
 /// and `scales` (cols/256 floats). Powers the prepared-activation GEMV path.
 void LaunchQuantizeActivations(const float* x, std::size_t cols,

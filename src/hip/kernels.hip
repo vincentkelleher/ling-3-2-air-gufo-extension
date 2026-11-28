@@ -891,10 +891,19 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
 /// weights stop being read once per token.
 constexpr int kMaxGemmBatch = 8;
 
+// Wide form of the same tile: 32 tokens per launch, so a weight block loaded once
+// serves the whole tile. The narrow tile keeps the same prepared-activation stride,
+// so both share the buffers below and a row's value does not depend on the width.
+constexpr int kGemmWideBatch = 32;
+constexpr int kPreparedCols = 8192;
+
 // Prepared activations for the batched K-quant GEMM: one int8 value and one
-// 256-block scale per token. Quantizing inside the weight loop cost 5x.
-__device__ signed char g_gemm_q[8 * 8192];
-__device__ float g_gemm_s[8 * 32];
+// 256-block scale per token. Quantizing inside the weight loop cost 5x. The Q8_0
+// tile adds one scale per 32 values; kPreparedCols is the widest `cols` the wide
+// tile handles, and `LaunchGemmWide` falls back to the narrow tile above it.
+__device__ signed char g_gemm_q[kGemmWideBatch * kPreparedCols];
+__device__ float g_gemm_s[kGemmWideBatch * (kPreparedCols / 256)];
+__device__ float g_gemm_s32[kGemmWideBatch * (kPreparedCols / 32)];
 
 __global__ void QuantizeGemmActivationsKernel(const float* x, int batch, int cols,
                                               int x_stride) {
@@ -911,11 +920,35 @@ __global__ void QuantizeGemmActivationsKernel(const float* x, int batch, int col
   }
   const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
   const float inverse = 1.0f / scale;
-  g_gemm_s[m * 32 + b] = scale;
+  g_gemm_s[m * (kPreparedCols / 256) + b] = scale;
   for (int j = 0; j < 256; ++j) {
     int a = __float2int_rn(row[j] * inverse);
     a = a > 127 ? 127 : (a < -127 ? -127 : a);
-    g_gemm_q[m * 8192 + b * 256 + j] = static_cast<signed char>(a);
+    g_gemm_q[m * kPreparedCols + b * 256 + j] = static_cast<signed char>(a);
+  }
+}
+
+// The Q8_0 activation granularity (one scale per 32 values) over a token tile.
+__global__ void QuantizeGemmActivations32Kernel(const float* x, int batch, int cols,
+                                                int x_stride) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;  // 32-block index
+  const int m = blockIdx.y;
+  if (m >= batch || b >= cols / 32) {
+    return;
+  }
+  const float* row = x + static_cast<std::size_t>(m) * x_stride + b * 32;
+  float amax = 0.0f;
+  for (int j = 0; j < 32; ++j) {
+    amax = fmaxf(amax, fabsf(row[j]));
+  }
+  const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+  const float inverse = 1.0f / scale;
+  g_gemm_s32[m * (kPreparedCols / 32) + b] = scale;
+  signed char* dst = g_gemm_q + static_cast<std::size_t>(m) * kPreparedCols + b * 32;
+  for (int j = 0; j < 32; ++j) {
+    int a = __float2int_rn(row[j] * inverse);
+    a = a > 127 ? 127 : (a < -127 ? -127 : a);
+    dst[j] = static_cast<signed char>(a);
   }
 }
 
@@ -932,7 +965,7 @@ __global__ void GemmDotRowKernel(const std::uint8_t* weights, const float* x, fl
   }
 }
 
-template <int TYPE>
+template <int TYPE, int BATCH>
 __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y,
                            int rows, int cols, int row_bytes, int batch,
                            int x_stride, int y_stride) {
@@ -942,8 +975,9 @@ __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y
   }
   const std::uint8_t* weight_row =
       weights + static_cast<std::size_t>(row) * row_bytes;
-  float accumulator[kMaxGemmBatch];
-  for (int m = 0; m < batch; ++m) {
+  float accumulator[BATCH];
+#pragma unroll
+  for (int m = 0; m < BATCH; ++m) {
     accumulator[m] = 0.0f;
   }
   if constexpr (TYPE == kQ4K) {
@@ -963,14 +997,16 @@ __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y
           const int j = b * 256 + g * 32 + i;
           const int code = Q4Code(blocks[b], g * 32 + i);
           const float weight = weight_scale * static_cast<float>(code) - weight_min;
-          for (int m = 0; m < batch; ++m) {
-            accumulator[m] += weight *
-                static_cast<float>(static_cast<int>(g_gemm_q[m * 8192 + j]));
+#pragma unroll
+          for (int m = 0; m < BATCH; ++m) {
+            accumulator[m] += weight * static_cast<float>(
+                static_cast<int>(g_gemm_q[m * kPreparedCols + j]));
           }
         }
       }
-      for (int m = 0; m < batch; ++m) {
-        accumulator[m] *= g_gemm_s[m * 32 + b];
+#pragma unroll
+      for (int m = 0; m < BATCH; ++m) {
+        accumulator[m] *= g_gemm_s[m * (kPreparedCols / 256) + b];
       }
     }
   } else if constexpr (TYPE == kQ6K) {
@@ -992,14 +1028,16 @@ __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y
           const int high = (blocks[b].qh[half * 32 + lane] >> qh_shift) & 0x03;
           const int code = ((high << 4) | low) - 32;
           const float weight = group_scale * static_cast<float>(code);
-          for (int m = 0; m < batch; ++m) {
-            accumulator[m] += weight *
-                static_cast<float>(static_cast<int>(g_gemm_q[m * 8192 + j]));
+#pragma unroll
+          for (int m = 0; m < BATCH; ++m) {
+            accumulator[m] += weight * static_cast<float>(
+                static_cast<int>(g_gemm_q[m * kPreparedCols + j]));
           }
         }
       }
-      for (int m = 0; m < batch; ++m) {
-        accumulator[m] *= g_gemm_s[m * 32 + b];
+#pragma unroll
+      for (int m = 0; m < BATCH; ++m) {
+        accumulator[m] *= g_gemm_s[m * (kPreparedCols / 256) + b];
       }
     }
   } else {
@@ -1023,8 +1061,9 @@ __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y
   }
   // Deterministic reduction: per-warp partials, then a fixed-order sum by lane 0
   // of each warp, which writes its own token's result.
-  __shared__ float warp_sums[kMaxGemmBatch][8];
-  for (int m = 0; m < batch; ++m) {
+  __shared__ float warp_sums[BATCH][8];
+#pragma unroll
+  for (int m = 0; m < BATCH; ++m) {
     float value = accumulator[m];
     for (int offset = 16; offset > 0; offset >>= 1) {
       value += __shfl_down(value, offset);
@@ -1041,6 +1080,61 @@ __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y
         total += warp_sums[m][w];
       }
       y[m * y_stride + row] = total;
+    }
+  }
+}
+
+/// Wide Q8_0 tile: 32 tokens per launch, four warps per output row so the row's
+/// weight blocks are fetched once per tile and each warp applies them to eight
+/// tokens. Every token
+/// keeps `DotRow<kQ8_0>`'s chain exactly -- lane-strided blocks, the prepared
+/// per-32-value activation, `d * scale * total`, then the same shuffle tree -- so a
+/// row's value does not depend on how many tokens share the launch.
+constexpr int kGemmWideRowsPerBlock = 2;      // 8 warps / 4 warps per row
+constexpr int kGemmWideTokensPerWarp = 8;     // 4 warps x 8 = 32 tokens per row
+
+__global__ void GemmWideQ8_0Kernel(const std::uint8_t* weights, float* y, int rows,
+                                   int cols, int row_bytes, int batch, int y_stride) {
+  const int row = blockIdx.x * kGemmWideRowsPerBlock + (threadIdx.x >> 7);
+  if (row >= rows) {
+    return;
+  }
+  const int group = (threadIdx.x >> 5) & 3;
+  const int lane = threadIdx.x & 31;
+  const auto* blocks = reinterpret_cast<const BlockQ8_0*>(
+      weights + static_cast<std::size_t>(row) * row_bytes);
+  float accumulator[kGemmWideTokensPerWarp];
+#pragma unroll
+  for (int g = 0; g < kGemmWideTokensPerWarp; ++g) {
+    accumulator[g] = 0.0f;
+  }
+  const int count = cols / 32;
+  for (int b = lane; b < count; b += 32) {
+    const float d = HalfToFloat(blocks[b].d);
+    const std::int8_t* q = blocks[b].qs;
+#pragma unroll
+    for (int g = 0; g < kGemmWideTokensPerWarp; ++g) {
+      const int m = group * kGemmWideTokensPerWarp + g;
+      const signed char* a =
+          g_gemm_q + static_cast<std::size_t>(m) * kPreparedCols + b * 32;
+      int total = 0;
+#pragma unroll
+      for (int j = 0; j < 32; ++j) {
+        total += static_cast<int>(q[j]) * static_cast<int>(a[j]);
+      }
+      accumulator[g] += d * g_gemm_s32[m * (kPreparedCols / 32) + b] *
+                        static_cast<float>(total);
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < kGemmWideTokensPerWarp; ++g) {
+    const int m = group * kGemmWideTokensPerWarp + g;
+    float value = accumulator[g];
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      value += __shfl_down(value, offset);
+    }
+    if (lane == 0 && m < batch) {
+      y[m * y_stride + row] = value;
     }
   }
 }
@@ -1527,11 +1621,11 @@ void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
           data, x, y, cols_int, row_bytes, x_int, y_int);
       break;
     case kQ4K:
-      GemmKernel<kQ4K><<<rows_int, kThreads, 0, stream>>>(
+      GemmKernel<kQ4K, kMaxGemmBatch><<<rows_int, kThreads, 0, stream>>>(
           data, x, y, rows_int, cols_int, row_bytes, batch_int, x_int, y_int);
       break;
     case kQ6K:
-      GemmKernel<kQ6K><<<rows_int, kThreads, 0, stream>>>(
+      GemmKernel<kQ6K, kMaxGemmBatch><<<rows_int, kThreads, 0, stream>>>(
           data, x, y, rows_int, cols_int, row_bytes, batch_int, x_int, y_int);
       break;
     default:
@@ -1544,6 +1638,59 @@ void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
       }
       break;
   }
+  }
+}
+
+void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
+                    std::size_t cols, const float* x_block, std::size_t batch,
+                    std::size_t x_stride, float* y_block, std::size_t y_stride,
+                    hipStream_t stream) {
+  const bool wide_type = type == kQ4K || type == kQ6K || type == kQ8_0;
+  if (!wide_type || cols > static_cast<std::size_t>(kPreparedCols) ||
+      cols % 256 != 0) {
+    LaunchGemm(weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride,
+               stream);
+    return;
+  }
+  const int row_bytes = static_cast<int>(RowBytes(type, cols));
+  const auto* data = static_cast<const std::uint8_t*>(weights);
+  const int rows_int = static_cast<int>(rows);
+  const int cols_int = static_cast<int>(cols);
+  const int x_int = static_cast<int>(x_stride);
+  const int y_int = static_cast<int>(y_stride);
+  std::size_t offset = 0;
+  for (; offset + kGemmWideBatch <= batch; offset += kGemmWideBatch) {
+    const float* x = x_block + offset * x_stride;
+    float* y = y_block + offset * y_stride;
+    if (type == kQ8_0) {
+      // Quantize the tile immediately before its GEMM: same-stream ordering makes the
+      // dependency hold without a synchronisation.
+      const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
+                      static_cast<unsigned>(kGemmWideBatch));
+      QuantizeGemmActivations32Kernel<<<grid, 32, 0, stream>>>(
+          x, kGemmWideBatch, cols_int, x_int);
+      const int blocks =
+          (rows_int + kGemmWideRowsPerBlock - 1) / kGemmWideRowsPerBlock;
+      GemmWideQ8_0Kernel<<<blocks, kThreads, 0, stream>>>(
+          data, y, rows_int, cols_int, row_bytes, kGemmWideBatch, y_int);
+    } else {
+      const dim3 grid(static_cast<unsigned>((cols / 256 + 31) / 32),
+                      static_cast<unsigned>(kGemmWideBatch));
+      QuantizeGemmActivationsKernel<<<grid, 32, 0, stream>>>(
+          x, kGemmWideBatch, cols_int, x_int);
+      if (type == kQ4K) {
+        GemmKernel<kQ4K, kGemmWideBatch><<<rows_int, kThreads, 0, stream>>>(
+            data, x, y, rows_int, cols_int, row_bytes, kGemmWideBatch, x_int, y_int);
+      } else {
+        GemmKernel<kQ6K, kGemmWideBatch><<<rows_int, kThreads, 0, stream>>>(
+            data, x, y, rows_int, cols_int, row_bytes, kGemmWideBatch, x_int, y_int);
+      }
+    }
+  }
+  if (offset < batch) {
+    // The wide tile's rows are independent of its width, so the tail can stay narrow.
+    LaunchGemm(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
+               x_stride, y_block + offset * y_stride, y_stride, stream);
   }
 }
 
