@@ -99,6 +99,31 @@ __global__ void RopeKernel(float* x, int heads, int head_dim, int n_rot,
   }
 }
 
+/// The same rotation for `rows` consecutive positions of a prefill chunk: `x` is
+/// `[rows][heads][head_dim]` and row `r` is rotated for position `position0 + r`.
+__global__ void RopeRowsKernel(float* x, int heads, int head_dim, int n_rot, int position0,
+                               float freq_base, int neox) {
+  const int head = blockIdx.x % heads;
+  const int row = blockIdx.x / heads;
+  const int pair = threadIdx.x;
+  const int pairs = n_rot / 2;
+  if (pair >= pairs) {
+    return;
+  }
+  float* base = x + static_cast<std::size_t>(blockIdx.x) * head_dim;
+  const int position = position0 + row;
+  // Same frequency layout as `RopeKernel`; the arithmetic is unchanged, only the position
+  // differs between rows.
+  const float inv_freq = powf(freq_base, -2.0f * static_cast<float>(pair) /
+                                               static_cast<float>(n_rot));
+  const float angle = static_cast<float>(position) * inv_freq;
+  if (neox != 0) {
+    RotatePair(base, pair, pair + pairs, angle);
+  } else {
+    RotatePair(base, 2 * pair, 2 * pair + 1, angle);
+  }
+}
+
 /// One block per head; thread `j` owns row `j` of the transposed state, so no
 /// two threads touch the same floats.
 __global__ void DeltaRuleKernel(const float* q, const float* k, const float* v,
@@ -291,6 +316,15 @@ void LaunchRope(float* x, std::size_t heads, std::size_t head_dim,
       x, static_cast<int>(heads), static_cast<int>(head_dim),
       static_cast<int>(n_rot), static_cast<int>(position), freq_base,
       neox ? 1 : 0);
+}
+
+void LaunchRopeRows(float* x, std::size_t rows, std::size_t heads,
+                    std::size_t head_dim, std::size_t n_rot, std::size_t position0,
+                    float freq_base, bool neox, hipStream_t stream) {
+  const int pairs = static_cast<int>(n_rot / 2);
+  RopeRowsKernel<<<static_cast<int>(rows * heads), pairs, 0, stream>>>(
+      x, static_cast<int>(heads), static_cast<int>(head_dim), static_cast<int>(n_rot),
+      static_cast<int>(position0), freq_base, neox ? 1 : 0);
 }
 
 void LaunchDeltaRuleStep(const float* q, const float* k, const float* v,

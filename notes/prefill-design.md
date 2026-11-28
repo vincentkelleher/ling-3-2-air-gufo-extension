@@ -643,3 +643,64 @@ Two caveats that matter for anyone comparing these numbers later:
   and it says "no measurable difference".
 - Depths 512 and 2048 were not re-run: the KDA stage is per-row work, so its share does
   not grow with depth, and the timebox did not allow a second three-depth sweep.
+
+## MLA attention batched across the chunk, behind `LING3_MLA_BATCH`, 2026-11-28
+
+`PrefillChunk` ran MLA attention per row: `SplitQ` -> `RmsNorm` -> two `Rope` -> `MlaAppend`
+-> `mla_gate` GEMV -> `AbsorbQ` -> `Scores` -> `Softmax` -> `LatentSum` -> `ValueAbsorb`,
+twelve launches per row per MLA layer (16 940 each at pp2048, 5.6 % of the pass per
+`notes/prefill-serving-baseline.md` 2.4).
+
+The chunk now does one launch per stage for the whole chunk, with the causal mask inside
+the chunk carried by each row's own position instead of an explicit mask:
+
+- `LaunchSplitQRows`, `LaunchRopeRows`, `LaunchMlaAppendRows`, `LaunchMlaAbsorbQRows` are
+  the per-row kernels with a row block dimension. `LaunchRmsNormRows` normalises the 512
+  latent values of every 576-wide `kv_a` row in place, then the rope dims of the same rows
+  are rotated for their own positions, then all rows append: cache rows are independent, so
+  one launch in row order is all the ordering the append needs.
+- `LaunchMlaChunkAttend` is the fused kernel: one block per (row, head), row `r` attends to
+  cache positions `0 .. position0 + r`. It keeps the per-row arithmetic and even the
+  per-row reduction tree -- the softmax runs on the first 128 threads with
+  `SoftmaxKernel`'s stride and shuffle order while the block's other threads wait for the
+  latent sum, which uses one thread per latent value like `LatentSumKernel`. It writes the
+  layer's `bgated` rows directly, so the `mla_out` copy is gone. Scores and the head's
+  latent vector live in dynamic shared memory (18.4 KB at context 4096).
+- The `mla_gate` projection becomes a chunk GEMM over `[rows][heads]`; for F32/Q8_0 storage
+  `LaunchGemm` runs the GEMV's own dot, so its values are unchanged.
+
+Exactness, measured:
+
+| check | result |
+| --- | --- |
+| operator suite: `mla chunk attention bit-identical` (4 rows, 2 heads, positions 0-3) | **0** (bit-identical to the five per-row kernels) |
+| operator suite: `mla absorb rows bit-identical` | **0** |
+| golden set 4/4 (plain, arithmetic, tool-call, thinking-on), 32 greedy tokens, chunked vs per-token MLA | **4/4 identical id streams**; also identical top-5 logits on the 44-row probe |
+
+MLA stage GPU time, `LING3_MLA_TIMING=1`, one 2 420-row pass at width 32 (one event pair
+per layer, so neither path pays a per-row sync):
+
+| MLA attention | stage ms / pass | ms / row |
+| --- | --- | --- |
+| per-row | 5 647.98 | 2.334 |
+| batched | 3 156.86 | **1.304** |
+
+**1.79x on the stage**, 2.49 s of an 82 s pass. Interleaved A/B at pp2048 (same binary,
+alternating runs so drift cannot be read as the flag's effect):
+
+| pass | run 1 | run 2 | run 3 | tok/s |
+| --- | --- | --- | --- | --- |
+| per-row | 81.80 s | 82.11 s | 82.64 s | 29.28-29.58 |
+| batched | 79.37 s | 80.30 s | 80.87 s | **29.92-30.49** |
+
+Batched wins all three pairs, **2.2 % of the pass** (median 82.11 -> 80.30 s). That is the
+stage share's ceiling, not a disappointment: MLA was 5.6 % of the pass, so a 1.79x on it
+can only be worth ~3 %. A separate non-interleaved `bench_report.py` sweep in the same
+session measured the opposite (30.57 vs 30.22 tok/s median of 3) because it ran the two
+configurations minutes apart in a session whose own baseline moved 3 % between phases;
+only the interleaved numbers are usable, the same caveat as the KDA note above.
+
+Left opt-in (`LING3_MLA_BATCH=1`) for that reason: exact, 1.79x on its stage, and inside the
+drift end to end. The next pass on this path should be the two stages that still dominate
+(`notes/prefill-serving-baseline.md` 2.4: routed MoE 42.9 %, chunk GEMMs 26.9 %), where the
+same 1.8x would be worth 20 %+ instead of 3 %.

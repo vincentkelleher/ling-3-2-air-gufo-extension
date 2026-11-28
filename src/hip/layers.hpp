@@ -33,6 +33,12 @@ void LaunchRope(float* x, std::size_t heads, std::size_t head_dim,
                 std::size_t n_rot, std::size_t position, float freq_base,
                 bool neox, hipStream_t stream);
 
+/// `LaunchRope` for `rows` consecutive positions: `x` is `[rows][heads][head_dim]` and row
+/// `r` rotates for position `position0 + r`.
+void LaunchRopeRows(float* x, std::size_t rows, std::size_t heads,
+                    std::size_t head_dim, std::size_t n_rot, std::size_t position0,
+                    float freq_base, bool neox, hipStream_t stream);
+
 /// One KDA (gated delta rule) step for every head, exactly as ggml's
 /// GGML_OP_GATED_DELTA_NET does it: the state is `[heads][head_dim][head_dim]`
 /// stored transposed (`state[h][j * head_dim + i] == S[i][j]`), and per token

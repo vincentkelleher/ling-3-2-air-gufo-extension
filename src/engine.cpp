@@ -136,6 +136,12 @@ struct Engine::Impl {
   float* scores{nullptr};
   float* latent{nullptr};
   float* mla_out{nullptr};
+  /// MLA chunk attention (`LING3_MLA_BATCH`): per-row query views, absorbed queries and the
+  /// layer's gate, laid out `[row][head][...]` so a layer's attention is one launch per stage.
+  float* bq_nope{nullptr};
+  float* bq_rope{nullptr};
+  float* bq_abs{nullptr};
+  float* bmla_gate{nullptr};
   float* kvq{nullptr};
   float* moe_logits{nullptr};
   /// Router logits for a whole prefill chunk: one GEMM instead of a GEMV per token.
@@ -203,6 +209,10 @@ struct Engine::Impl {
   /// Measurement only: LING3_MOE_TIMING wraps the routed-MoE stage in events.
   hipEvent_t moe_start{nullptr};
   hipEvent_t moe_stop{nullptr};
+  /// Events for the MLA stage's GPU time per chunk (`LING3_MLA_TIMING`), the A/B that says
+  /// whether batching the attention actually helped.
+  hipEvent_t mla_start{nullptr};
+  hipEvent_t mla_stop{nullptr};
   float* blogits{nullptr};
   float* snapshot{nullptr};
   std::size_t snapshot_floats{0};
@@ -475,6 +485,10 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
       alloc(&m.kchg_beta, Impl::kMaxChunk * heads) &&
       alloc(&m.kchg_ga, Impl::kMaxChunk * kda_inner) &&
       alloc(&m.bgated, Impl::kMaxChunk * q_dim) &&
+      alloc(&m.bq_nope, Impl::kMaxChunk * heads * config.NopeDim()) &&
+      alloc(&m.bq_rope, Impl::kMaxChunk * heads * config.n_rot) &&
+      alloc(&m.bq_abs, Impl::kMaxChunk * heads * latent) &&
+      alloc(&m.bmla_gate, Impl::kMaxChunk * heads) &&
       alloc(&m.battn, Impl::kMaxChunk * n_embd) && alloc(&m.bffnh, Impl::kMaxChunk * n_embd) &&
       alloc(&m.bffa, Impl::kMaxChunk * config.n_ff) && alloc(&m.bffb, Impl::kMaxChunk * config.n_ff) &&
       alloc(&m.bffout, Impl::kMaxChunk * n_embd) &&
@@ -1473,6 +1487,14 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     hipEventCreate(&m.moe_start);
     hipEventCreate(&m.moe_stop);
   }
+  // Measurement knob: GPU time of the MLA attention stage per chunk, one event pair per
+  // layer so neither path pays a per-row synchronisation.
+  const bool mla_timing = std::getenv("LING3_MLA_TIMING") != nullptr;
+  double chunk_mla_ms = 0.0;
+  if (mla_timing && m.mla_start == nullptr) {
+    hipEventCreate(&m.mla_start);
+    hipEventCreate(&m.mla_stop);
+  }
 
   for (int i = 0; i < M; ++i) {
     hip::LaunchEmbeddingRow(dev(weights.token_embd),
@@ -1550,10 +1572,47 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                             stream);
     }
 
+    // Batched MLA attention (`LING3_MLA_BATCH=1`): one launch per stage for the whole chunk
+    // instead of twelve per row, with the causal mask carried by each row's own position.
+    // Every stage keeps the per-row path's arithmetic and reduction order, including the
+    // softmax tree (`LaunchMlaChunkAttend`), so the result is expected to be identical.
+    const bool mla_batched = !kda && M > 1 && std::getenv("LING3_MLA_BATCH") != nullptr;
+    if (mla_timing && !kda) {
+      hipEventRecord(m.mla_start, stream);
+    }
+    if (mla_batched) {
+      const std::size_t rows = static_cast<std::size_t>(M);
+      // Normalise the 512 latent values of every kv_a row in place (the rows are 576 wide
+      // because the rope dims follow them), rotate those rope dims for the row's own
+      // position, then append all rows: the cache rows are independent, so one ordered
+      // launch is all the ordering the append needs.
+      hip::LaunchRmsNormRows(m.bk, kv_row,
+                             static_cast<const float*>(dev(layer.mla_kv_a_norm)), m.bk,
+                             kv_row, rows, latent, eps, stream);
+      hip::LaunchSplitQRows(m.bq, m.bq_nope, m.bq_rope, rows, heads, c.NopeDim(), c.n_rot,
+                            q_dim, stream);
+      hip::LaunchRopeRows(m.bq_rope, rows, heads, c.n_rot, c.n_rot, start_position,
+                          c.rope_freq_base, m.rope_neox, stream);
+      hip::LaunchRopeRows(m.bk + latent, rows, 1, kv_row, c.n_rot, start_position,
+                          c.rope_freq_base, m.rope_neox, stream);
+      hip::LaunchMlaAppendRows(m.bk, kv_row, m.bk + latent, kv_row, m.mla_cache[il],
+                               start_position, rows, latent, c.n_rot, stream);
+      // The gate is a projection like the others, so it is a chunk GEMM: for F32 and Q8_0
+      // storage `LaunchGemm` runs the GEMV's own dot, so its values match the per-row path.
+      hip::LaunchGemm(dev(layer.mla_gate), Storage(layer.mla_gate.type), heads, n_embd,
+                      m.bh, M, n_embd, m.bmla_gate, heads, stream);
+      hip::LaunchMlaAbsorbQRows(m.bq_nope, m.k_absorb[il], m.bq_abs, rows, heads, stream);
+      // Writes the layer's `bgated` rows directly, which is where the per-row path's
+      // `mla_out` copy put them.
+      hip::LaunchMlaChunkAttend(m.bq_abs, m.bq_rope, m.mla_cache[il], m.v_absorb[il],
+                                m.bmla_gate, rows, heads, start_position, m.bgated, v_dim,
+                                heads, stream);
+    }
+
     for (int i = 0; i < M; ++i) {
       const std::size_t row = static_cast<std::size_t>(i) * n_embd;
       const std::uint32_t position = start_position + static_cast<std::uint32_t>(i);
-      if (kda_batched) {
+      if (kda_batched || mla_batched) {
         continue;
       }
       if (kda) {
@@ -1639,6 +1698,14 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         hipMemcpyAsync(m.bgated + static_cast<std::size_t>(i) * v_dim, m.mla_out,
                        v_dim * sizeof(float), hipMemcpyDeviceToDevice, stream);
       }
+    }
+
+    if (mla_timing && !kda) {
+      hipEventRecord(m.mla_stop, stream);
+      hipEventSynchronize(m.mla_stop);
+      float elapsed = 0.0f;
+      hipEventElapsedTime(&elapsed, m.mla_start, m.mla_stop);
+      chunk_mla_ms += elapsed;
     }
 
     const Tensor& out_weight = kda ? layer.kda_out : layer.mla_out;
@@ -1810,6 +1877,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   }
   if (moe_timing) {
     std::fprintf(stderr, "[moe] rows %d moe_ms %.3f\n", M, chunk_moe_ms);
+  }
+  if (mla_timing) {
+    std::fprintf(stderr, "[mla] rows %d mla_ms %.3f\n", M, chunk_mla_ms);
   }
   return true;
 }

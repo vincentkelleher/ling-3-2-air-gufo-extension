@@ -53,6 +53,42 @@ __global__ void SplitQKernel(const float* q, float* q_nope, float* q_pe,
   }
 }
 
+/// One block per (row, head) of the chunk: `blockIdx.x / heads` is the row.
+__global__ void SplitQRowsKernel(const float* q, float* q_nope, float* q_pe, int heads,
+                                 int nope, int rope, std::size_t q_stride) {
+  const int block = blockIdx.x;
+  const int head = block % heads;
+  const int d = threadIdx.x;
+  const float* row = q + static_cast<std::size_t>(block / heads) * q_stride +
+                     static_cast<std::size_t>(head) * (nope + rope);
+  const std::size_t slot = static_cast<std::size_t>(block) * nope;
+  const std::size_t rope_slot = static_cast<std::size_t>(block) * rope;
+  if (d < nope) {
+    q_nope[slot + d] = row[d];
+  }
+  if (d < rope) {
+    q_pe[rope_slot + d] = row[nope + d];
+  }
+}
+
+__global__ void MlaAppendRowsKernel(const float* latent, std::size_t latent_stride,
+                                    const float* k_pe, std::size_t k_pe_stride,
+                                    float* cache, std::size_t position0,
+                                    int latent_count, int rope) {
+  const int row = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float* target = cache + (position0 + static_cast<std::size_t>(row)) *
+                              static_cast<std::size_t>(latent_count + rope);
+  const float* latent_row = latent + static_cast<std::size_t>(row) * latent_stride;
+  const float* rope_row = k_pe + static_cast<std::size_t>(row) * k_pe_stride;
+  if (i < latent_count) {
+    target[i] = latent_row[i];
+  }
+  if (i < rope) {
+    target[latent_count + i] = rope_row[i];
+  }
+}
+
 __global__ void MlaAppendKernel(const float* latent, const float* k_pe,
                                 float* cache, std::size_t position,
                                 int latent_count, int rope) {
@@ -158,6 +194,27 @@ void LaunchMlaAppend(const float* latent, const float* k_pe, float* cache,
   MlaAppendKernel<<<blocks, kThreads, 0, stream>>>(
       latent, k_pe, cache, position, static_cast<int>(latent_count),
       static_cast<int>(rope));
+}
+
+void LaunchSplitQRows(const float* q, float* q_nope, float* q_pe, std::size_t rows,
+                      std::size_t heads, std::size_t nope, std::size_t rope,
+                      std::size_t q_stride, hipStream_t stream) {
+  SplitQRowsKernel<<<static_cast<int>(rows * heads), 192, 0, stream>>>(
+      q, q_nope, q_pe, static_cast<int>(heads), static_cast<int>(nope),
+      static_cast<int>(rope), q_stride);
+}
+
+void LaunchMlaAppendRows(const float* latent, std::size_t latent_stride,
+                         const float* k_pe, std::size_t k_pe_stride, float* cache,
+                         std::size_t position0, std::size_t rows,
+                         std::size_t latent_count, std::size_t rope,
+                         hipStream_t stream) {
+  const std::size_t count = latent_count > rope ? latent_count : rope;
+  const int blocks = static_cast<int>((count + kThreads - 1) / kThreads);
+  const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(rows));
+  MlaAppendRowsKernel<<<grid, kThreads, 0, stream>>>(
+      latent, latent_stride, k_pe, k_pe_stride, cache, position0,
+      static_cast<int>(latent_count), static_cast<int>(rope));
 }
 
 void LaunchEmbeddingRow(const void* weights, int type, std::size_t vocab,

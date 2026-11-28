@@ -31,6 +31,21 @@ void LaunchMlaAppend(const float* latent, const float* k_pe, float* cache,
                      std::size_t position, std::size_t latent_count,
                      std::size_t rope, hipStream_t stream);
 
+/// The same split for `rows` queries of a prefill chunk: `q` is `[rows][heads][nope +
+/// rope]` with `q_stride` per row, the outputs are `[rows][heads][...]`.
+void LaunchSplitQRows(const float* q, float* q_nope, float* q_pe, std::size_t rows,
+                      std::size_t heads, std::size_t nope, std::size_t rope,
+                      std::size_t q_stride, hipStream_t stream);
+
+/// Cache append for `rows` consecutive positions, `position0 + r` for row `r`. Rows are
+/// written in order by one launch, which is all "ordered" means for a cache whose rows are
+/// independent (each attention row reads the rows at or below its own position).
+void LaunchMlaAppendRows(const float* latent, std::size_t latent_stride,
+                         const float* k_pe, std::size_t k_pe_stride, float* cache,
+                         std::size_t position0, std::size_t rows,
+                         std::size_t latent_count, std::size_t rope,
+                         hipStream_t stream);
+
 /// Dequantizes one vocabulary row of the token embedding into `out`
 /// (`cols` floats): the model's first step.
 void LaunchEmbeddingRow(const void* weights, int type, std::size_t vocab,

@@ -1150,14 +1150,15 @@ __global__ void GemvPreparedKernel(const std::uint8_t* weights,
   }
 }
 
-__global__ void RmsNormKernel(const float* x, const float* weight, float* y,
-                              int rows, int cols, float eps) {
+__global__ void RmsNormKernel(const float* x, std::size_t x_stride, const float* weight,
+                              float* y, std::size_t y_stride, int rows, int cols,
+                              float eps) {
   const int row = blockIdx.x;
   if (row >= rows) {
     return;
   }
-  const float* source = x + static_cast<std::size_t>(row) * cols;
-  float* target = y + static_cast<std::size_t>(row) * cols;
+  const float* source = x + static_cast<std::size_t>(row) * x_stride;
+  float* target = y + static_cast<std::size_t>(row) * y_stride;
   // Deterministic reduction: per-warp sums in shared memory, then a fixed-order
   // sum by thread 0. atomicAdd made the result depend on warp arrival order,
   // which flipped tokens at 0.02 logit margins (see notes/engine-plan.md).
@@ -1614,7 +1615,15 @@ void LaunchRmsNorm(const float* x, const float* weight, float* y,
                    std::size_t rows, std::size_t cols, float eps,
                    hipStream_t stream) {
   RmsNormKernel<<<static_cast<int>(rows), kThreads, 0, stream>>>(
-      x, weight, y, static_cast<int>(rows), static_cast<int>(cols), eps);
+      x, cols, weight, y, cols, static_cast<int>(rows), static_cast<int>(cols), eps);
+}
+
+void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight, float* y,
+                       std::size_t y_stride, std::size_t rows, std::size_t cols,
+                       float eps, hipStream_t stream) {
+  RmsNormKernel<<<static_cast<int>(rows), kThreads, 0, stream>>>(
+      x, x_stride, weight, y, y_stride, static_cast<int>(rows), static_cast<int>(cols),
+      eps);
 }
 
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream) {

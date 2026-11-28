@@ -139,6 +139,12 @@ void LaunchRmsNorm(const float* x, const float* weight, float* y,
                    std::size_t rows, std::size_t cols, float eps,
                    hipStream_t stream);
 
+/// The same normalisation when the source and destination rows have different strides
+/// (the MLA chunk path norms the 512 latent values of a 576-wide `kv_a` row in place).
+void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight, float* y,
+                       std::size_t y_stride, std::size_t rows, std::size_t cols,
+                       float eps, hipStream_t stream);
+
 /// y = x * sigmoid(x)
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream);
 

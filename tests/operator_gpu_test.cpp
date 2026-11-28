@@ -743,6 +743,98 @@ int main() {
     HIP_CHECK(hipFree(dout));
   }
 
+  // MLA chunk attention: the fused per-chunk kernel must reproduce the per-row pipeline
+  // exactly (same dots, same softmax tree, same latent accumulation order). Row r sits at
+  // position position0 + r and so attends to r + 1 cached tokens.
+  {
+    const int heads = 2, rows = 4, position0 = 0;
+    const int len_max = position0 + rows;
+    const std::size_t latent = hipk::kMlaLatent, rope = hipk::kMlaRope,
+                      nope = hipk::kMlaNope, vdim = hipk::kMlaV;
+    const std::size_t slots = static_cast<std::size_t>(rows) * heads;
+    std::vector<float> q_nope(slots * nope), q_pe(slots * rope),
+        wk_b(heads * latent * nope), wv_b(heads * vdim * latent),
+        gate(slots), cache(len_max * hipk::kMlaCacheStride);
+    for (auto& x : q_nope) x = dist(rng);
+    for (auto& x : q_pe) x = dist(rng);
+    for (auto& x : wk_b) x = 0.1f * dist(rng);
+    for (auto& x : wv_b) x = 0.1f * dist(rng);
+    for (auto& x : gate) x = dist(rng);
+    for (auto& x : cache) x = dist(rng);
+
+    // One row of the layer's output is `heads * vdim` wide, exactly as `bgated` is.
+    const std::size_t row_out_len = static_cast<std::size_t>(heads) * vdim;
+    const std::size_t out_len = static_cast<std::size_t>(rows) * row_out_len;
+    std::vector<float> expected(out_len), chunk_out(out_len, 0.0f);
+    std::vector<float> row_abs(static_cast<std::size_t>(heads) * latent);
+
+    float *dq, *dqr, *dwk, *dwv, *dg, *dcache, *dqa, *dout, *dqa_rows;
+    HIP_CHECK(hipMalloc(&dq, q_nope.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dqr, q_pe.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dwk, wk_b.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dwv, wv_b.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dg, gate.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dcache, cache.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dqa, static_cast<std::size_t>(heads) * latent * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dqa_rows, slots * latent * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dout, out_len * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dq, q_nope.data(), q_nope.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dqr, q_pe.data(), q_pe.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dwk, wk_b.data(), wk_b.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dwv, wv_b.data(), wv_b.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dg, gate.data(), gate.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dcache, cache.data(), cache.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    // Reference: the five per-row kernels, one query at a time.
+    for (int r = 0; r < rows; ++r) {
+      const int len = position0 + r + 1;
+      const std::size_t slot = static_cast<std::size_t>(r) * heads;
+      hipk::LaunchMlaAbsorbQ(dq + slot * nope, dwk, dqa, heads, 0);
+      hipk::LaunchMlaScores(dqa, dqr + slot * rope, dcache, heads, len, dout, 0);
+      hipk::LaunchMlaSoftmax(dout, heads, len, 0);
+      hipk::LaunchMlaLatentSum(dout, dcache, heads, len, dqa, 0);
+      hipk::LaunchMlaValueAbsorb(dqa, dwv, dg + slot, dout, heads, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(expected.data() + static_cast<std::size_t>(r) * row_out_len, dout,
+                          row_out_len * sizeof(float), hipMemcpyDeviceToHost));
+    }
+
+    // The chunk path: batched absorb, then the fused attention kernel.
+    hipk::LaunchMlaAbsorbQRows(dq, dwk, dqa_rows, rows, heads, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(row_abs.data(), dqa_rows,
+                        static_cast<std::size_t>(heads) * latent * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double absorb_worst = 0.0;
+    {
+      std::vector<float> single(static_cast<std::size_t>(heads) * latent);
+      hipk::LaunchMlaAbsorbQ(dq, dwk, dqa, heads, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(single.data(), dqa,
+                          static_cast<std::size_t>(heads) * latent * sizeof(float),
+                          hipMemcpyDeviceToHost));
+      for (std::size_t i = 0; i < single.size(); ++i) {
+        absorb_worst = std::max(absorb_worst,
+                                std::fabs(static_cast<double>(row_abs[i]) - single[i]));
+      }
+    }
+    Check(absorb_worst == 0.0, "mla absorb rows bit-identical", absorb_worst, 0.0);
+
+    hipk::LaunchMlaChunkAttend(dqa_rows, dqr, dcache, dwv, dg, rows, heads, position0,
+                               dout, row_out_len, heads, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(chunk_out.data(), dout, out_len * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double worst = 0.0;
+    for (std::size_t i = 0; i < out_len; ++i) {
+      worst = std::max(worst, std::fabs(static_cast<double>(chunk_out[i]) - expected[i]));
+    }
+    Check(worst == 0.0, "mla chunk attention bit-identical", worst, 0.0);
+    HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dqr)); HIP_CHECK(hipFree(dwk));
+    HIP_CHECK(hipFree(dwv)); HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(dcache));
+    HIP_CHECK(hipFree(dqa)); HIP_CHECK(hipFree(dqa_rows)); HIP_CHECK(hipFree(dout));
+  }
+
   // Router: group-limited top-k on the model's real shape.
   {
     const int n_expert = 512, n_group = 8, group_used = 4, top_k = 8, per_group = 64;

@@ -25,6 +25,11 @@ inline constexpr float kMlaScoreScale = 1.0f / 13.856406460551018f;
 void LaunchMlaAbsorbQ(const float* q_nope, const float* wk_b, float* q_abs,
                       std::size_t heads, hipStream_t stream);
 
+/// The same absorb for `rows` queries of one prefill chunk: `q_nope` and `q_abs` are
+/// `[rows][heads][...]`, so a layer scores its whole chunk in one launch.
+void LaunchMlaAbsorbQRows(const float* q_nope, const float* wk_b, float* q_abs,
+                          std::size_t rows, std::size_t heads, hipStream_t stream);
+
 /// Scores of one query against `cache_len` cached tokens, scaled by
 /// `kMlaScoreScale`; `scores` holds `heads * cache_len` floats.
 void LaunchMlaScores(const float* q_abs, const float* q_pe, const float* cache,
@@ -44,6 +49,22 @@ void LaunchMlaLatentSum(const float* probs, const float* cache,
 /// (`wv_b` is `[heads][kMlaV][kMlaLatent]`).
 void LaunchMlaValueAbsorb(const float* latent, const float* wv_b,
                           const float* gate, float* out, std::size_t heads,
+                          hipStream_t stream);
+
+/// Flash-style attention for the whole prefill chunk: `rows` queries of one layer score
+/// against the cache in one launch, one block per (row, head). Row `r` sits at position
+/// `position0 + r` and therefore attends to cache positions `0 .. position0 + r` -- the
+/// causal mask inside the chunk is the position limit, so no separate mask is applied.
+/// Per (row, head) the block runs the same five stages as the per-row helpers
+/// (`Scores` -> `Softmax` -> `LatentSum` -> `ValueAbsorb`) with the same accumulation
+/// order, and writes `out[row][head][o]` (stride `out_stride` per row) directly, which is
+/// the layer's `bgated` row: the per-row path's copy into it disappears.
+/// `q_abs` is `[rows][heads][kMlaLatent]`, `q_pe` `[rows][heads][kMlaRope]`, `gate`
+/// `[rows][gate_stride]` (the per-row `mla_gate` projection).
+void LaunchMlaChunkAttend(const float* q_abs, const float* q_pe, const float* cache,
+                          const float* wv_b, const float* gate, std::size_t rows,
+                          std::size_t heads, std::size_t position0, float* out,
+                          std::size_t out_stride, std::size_t gate_stride,
                           hipStream_t stream);
 
 }  // namespace gufo::ext::ling3_air::hip
