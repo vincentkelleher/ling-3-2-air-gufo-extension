@@ -146,6 +146,41 @@ int main(int argc, char** argv) {
     }
   }
 
+  // The generated piece stream must carry the model's markup. The reasoning
+  // close marker is a control token: `Decode` drops it unless `keep_control`,
+  // which left a thinking-on answer glued to its reasoning ("= 391.391") until
+  // the runner asked for the control text. Pin both halves here.
+  const std::string think_open = "<think" ">";
+  const std::string think_close = "</think" ">";
+  const auto open_ids = tokenizer->Encode(think_open, /*parse_special=*/true);
+  ++checked;
+  if (open_ids.size() != 1 ||
+      tokenizer->Decode(open_ids, /*keep_control=*/true) != think_open) {
+    ++failures;
+    std::printf("MISMATCH reasoning open marker: %zu ids, keep_control '%s'\n",
+                open_ids.size(),
+                Escape(tokenizer->Decode(open_ids, true)).c_str());
+  }
+  const auto close_ids = tokenizer->Encode(think_close, /*parse_special=*/true);
+  ++checked;
+  if (close_ids.size() != 1 ||
+      tokenizer->Decode(close_ids, /*keep_control=*/true) != think_close ||
+      !tokenizer->Decode(close_ids).empty()) {
+    ++failures;
+    std::printf(
+        "MISMATCH reasoning close marker: %zu ids, keep_control '%s', default '%s'\n",
+        close_ids.size(), Escape(tokenizer->Decode(close_ids, true)).c_str(),
+        Escape(tokenizer->Decode(close_ids)).c_str());
+  }
+  // The turn terminator must stay out of the piece stream; the runner stops on
+  // it before decoding a piece.
+  ++checked;
+  if (!tokenizer->Decode({tokenizer->Eos()}).empty()) {
+    ++failures;
+    std::printf("MISMATCH EOS %u decodes to '%s'\n", tokenizer->Eos(),
+                Escape(tokenizer->Decode({tokenizer->Eos()})).c_str());
+  }
+
   std::printf("tokenizer: %zu cases, %zu tokens, %zu failures\n", checked,
               tokens, failures);
   return failures == 0 ? 0 : 1;
