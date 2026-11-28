@@ -29,9 +29,14 @@ at the bottom.
   selection: the device argmax for a greedy request, Gufo's own sampler otherwise.
   Weights are registered zero-copy from the reader's mapping, so an 80 GiB model
   loads in ~2 s warm.
-- **Usable from the CLI**: `gufo prompt`, `gufo chat` and `gufo bench` run the
-  model (chunked prefill 16.8 tok/s, decode 16.9 tok/s on this box). The same
-  runner serves HTTP through Gufo's component cache and continuation path.
+- **Usable from the CLI and over HTTP**: `gufo prompt`, `gufo chat` and `gufo bench`
+  run the model (chunked prefill is the default; throughput is in the performance
+  table below), and `gufo serve llm` serves it through Gufo's component cache,
+  continuation and streaming path (`f6b37a5`, `6379e58`, `f14bc17`).
+  `tools/check_http_restore.py` prints all three OK lines on five consecutive runs
+  (2026-11-28): a restored continuation matches a cold server byte for byte, a closed
+  SSE stream is recorded as cancelled, and two concurrent sessions on `--sessions 2`
+  stay isolated on one engine.
 - **Coherent output**: `The capital of France is` continues with the same
   sentence as llama.cpp; the two agree for 53 characters before a near-tie
   (0.048 logit margin) sends them apart, and 1 of 4 pinned cases is
@@ -94,44 +99,51 @@ tiling, load width, occupancy, and fewer bytes per token).
 Machine ceilings measured in-repo (`tools/bandwidth_probe.hip`,
 `tools/roofline.py`): **237 GB/s** read bandwidth, one decode step reads
 **4,753 MB**, so the roofline is **49.9 tok/s** decode and ~**6,277 tok/s**
-prefill at 2,048 tokens. The engine is at **32-34 %** of the decode roofline, ahead of
-llama.cpp's CPU path on the same machine (25 %). Reproduce decode with the committed
+prefill at 2,048 tokens. The engine is at **39.8-39.9 %** of the decode roofline
+(19.85-19.87 tok/s; `IMPROVEMENTS.md` records the same 39.8 %), ahead of llama.cpp's CPU
+path on the same machine (12.52 tok/s, 25 %). Reproduce decode with the committed
 harness (medians of 3 runs):
 
     tools/bench_report.py --engine <forward_test> --model <first shard> \
                           --chunked-prefill 32 \
         --depths 0 512 --steps 8 --runs 3
 
-Depth rows: 16.2-17.0 / 16.2-17.0 tok/s at depth 0 / 512. Medians of three runs move by up to
-~5 % between invocations on this box (measured: decode 16.18 and 17.02 tok/s, pp2048 21.36 and
-23.16 tok/s), so the numbers are quoted as ranges rather than single samples. `IMPROVEMENTS.md` records every
-change with before/after, including the ones that measured no gain.
+Depth rows in that 2026-11-27 session: 16.2-17.0 / 16.2-17.0 tok/s at depth 0 / 512; later
+runs read 19.6-19.9 at depth 0 (19.63 with the batched router, `IMPROVEMENTS.md`; 19.85-19.87
+at short context in the table above), and prefill reached 29.8 tok/s once the router was
+batched (see the prefill bullet below). Medians of three runs move by up to ~5 % between
+invocations on this box (that session measured decode 16.18 and 17.02 tok/s, pp2048 21.36 and
+23.16 tok/s), so the numbers are quoted as ranges rather than single samples. `IMPROVEMENTS.md` records every change with before/after, including the ones that
+measured no gain.
 
 ## What does not work yet
 
-- **No HTTP serving**: `gufo prompt/chat/bench` work through the provider's
-  drivers, but `gufo serve llm --model ling-3.2-air` still cannot use it: the
-  `TextModelRunner` contract (component cache, continuation, streaming) is not
-  implemented. `notes/runner-plan.md` is the plan.
-- **Prefill is only partly batched**: `PrefillChunk` batches the projections, the
-  out projection, the dense FFN and the shared expert over a chunk, which gives
-  **16.13 tok/s against 12.52 sequential (1.29x)** on a 104-token prompt. The
-  routed MoE and the attention state are still per token; a correct grouped-MoE
-  schedule exists but is opt-in because it needs an efficient K-quant GEMM before
-  it pays (`notes/prefill-design.md`). Chunked ingestion is also opt-in: it sums the
-  same products in a different order, which perturbs greedy output at the 0.01-0.05
-  margins measured here, so any token-for-token claim has to name its prefill path. `notes/prefill-design.md` quantifies why: with top-8 of 512 experts a batch of M
-tokens gives M/64 tokens per expert, so prefill must be **chunked** (M around
-256-512) for the expert weights to amortise; batching only the dense stages would
-buy about 1.3x.
+- **Decode is single-request**: `DecodeBatch` is the host's per-request loop and
+  every engine operation takes one lock, so the runner does not batch decode steps
+  across requests. Two sessions isolate state but not throughput — an isolation
+  result, not a throughput claim (`docs/quality.md` §7).
+- **Prefill: the routed expert gather is still per row.** Chunked prefill is the
+  default (`a8bf648`, +9 % at pp2048 and byte-identical to the per-token path on the
+  block math), and batching the router took pp2420 from 27.9 to **29.8 tok/s**
+  (+6.7 %, `IMPROVEMENTS.md`). It is bit-reproducible too: three identical in-process
+  passes give one logits hash (`LING3_PREFILL_REPEAT=1` in `tests/mtp_test.cpp`),
+  which is the probe that localised two chunked-router bugs — every row weighted with
+  the chunk's first row's experts, and every row's weights written into the first
+  row's slots — fixed in `063801c` and `7215325`. What remains is the routed MoE
+  gather, called once per row and **57 % of prefill time** (`IMPROVEMENTS.md`
+  profile). Grouping it was built and measured slower (6.5-7.7 tok/s against 16.2 on
+  the same 104-token prompt, `notes/prefill-design.md`), and the arithmetic says it
+  cannot pay at a 32-row chunk: 256 selections over 512 experts is **1.27 rows per
+  expert** (`83ead8a`). Prefill is therefore near its ceiling for this design at
+  ~30 tok/s.
 - **Not token-for-token with llama.cpp except on simple arithmetic.** Measured
   with `tools/golden_set.py` (24 greedy tokens per case, identical prompts): the
-  arithmetic case matches end to end (30/30 characters), the others agree for
-  the opening of a sentence (53, 27 and 19 characters) and then split where the
-  top-2 logit margin is 0.01-0.02 — a 0.1 % difference deciding the token. Same
-  task, same meaning, different wording. The integer per-group dots already match
-  llama.cpp's dot products (`tests/dot_vs_gufo_test.cpp`), so the residual is
-  elsewhere.
+  arithmetic case matches end to end (30/30 characters), 1 of the 4 cases is
+  token-identical, and the others agree for the opening of a sentence (53, 27 and 19
+  characters) and then split at a top-2 logit margin of **0.048** on logits of order
+  20 (0.24 %). Same task, same meaning, different wording. The integer per-group dots
+  already match llama.cpp's dot products (`tests/dot_vs_gufo_test.cpp`), so the
+  residual is elsewhere; `docs/quality.md` §4 carries the table.
 - **Sampling is the host sampler on the full row, and nothing more**: token
   logprobs are not collected (`logprobs` is null even when a request asks), and
   MTP speculation is gated to unmodified argmax requests, so temperature above
@@ -146,9 +158,11 @@ buy about 1.3x.
 [docs/quality.md](docs/quality.md) is the quality report: what is proven against
 Gufo's reference and llama.cpp, the per-stage numerical differences, the golden-set
 result (1 of 4 cases token-identical, the rest one token apart at a 0.048 logit
-margin), the verified vision tower with its parity numbers, the opt-in MTP
-speculation and its measured acceptance and cost, how token selection follows the
-host's sampler with greedy unchanged, and the known gaps.
+margin), the verified vision tower with its parity numbers and the `gufo prompt
+--image` run, the opt-in MTP speculation with its measured acceptance (8/182 overall,
+1.6-6.8 % per request) and ~2.7x cost, how token selection follows the host's sampler
+with greedy unchanged, and the known gaps. `ctest -R '^ling3_air'` covers it: 11
+tests, all passing (2026-11-28).
 
 ## Layout
 
@@ -173,12 +187,15 @@ notes/               engine-plan (status + verification log), benchmarks, prefil
 See [notes/build.md](notes/build.md) for the exact commands (Nix devshell in a container
 with the GPU, a Gufo 0.36.0 checkout, the module build, install and `diagnose`).
 
-`ctest -R '^ling3_air\.'` runs nine tests and all pass: probe, config/weights mapping,
-tokenizer, chat template, dequantization against Gufo, dot versus Gufo, image
-preprocessing, the vision encoder against a numpy reference, and end-to-end image
-conditioning. The last two need `LING3_MMPROJ` plus a fixture from `tools/` and skip
-themselves otherwise, as do the end-to-end forward and vision tests without `LING3_GGUF`.
-The GPU operator suite (`tests/operator_gpu_test.cpp`, 31 checks) runs outside ctest.
+`ctest -R '^ling3_air'` runs 11 tests and all pass: probe, config/weights mapping,
+tokenizer, chat template, dequantization/dot against Gufo's reference, image
+preprocessing, the vision encoder against a numpy reference, end-to-end image
+conditioning, the end-to-end forward, MTP (state restore plus the speculative step
+shape) and the sampling policy. Tests that need the model (`LING3_GGUF`), the
+projector, or a fixture (`LING3_MMPROJ`, `LING3_VISION_FIXTURE`,
+`LING3_PREPROCESS_FIXTURE`) skip themselves by returning 77 when those are unset; the
+sampling policy and the chat-template assertions need no model and always run. The GPU
+operator suite (`tests/operator_gpu_test.cpp`, 31 checks) runs outside ctest.
 
 Measurements come from committed scripts rather than pasted numbers:
 `tools/bench_report.py` (bandwidth, both rooflines, % of roofline, medians of N),
