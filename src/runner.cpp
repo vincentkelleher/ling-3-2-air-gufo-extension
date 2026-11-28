@@ -20,6 +20,7 @@
 
 #include "src/engine.hpp"
 #include "src/preprocess.hpp"
+#include "src/sampling_policy.hpp"
 #include "src/vision.hpp"
 
 #include <gufo/ext/image.hpp>
@@ -775,11 +776,23 @@ TextPrefillStep Ling3Runner::Prefill(TextRunnerState& state,
 }
 
 TextDecodeSelection Ling3Runner::SelectNext(TextRunnerState& state,
-                                            sampling::SamplerState&) const {
+                                            sampling::SamplerState& sampler) const {
   TextDecodeSelection selection;
   auto& runner_state = static_cast<Ling3RunnerState&>(state);
   auto lock = runner_state.LockEngine();
-  selection.token = runner_state.engine().Argmax();
+  Engine& engine = runner_state.engine();
+  // The host accepts the selection into `sampler` after this returns, so this only
+  // reads the sampler's state; accepting here would count a token twice.
+  std::vector<float> logits;
+  selection.token = SelectStepToken(sampler, static_cast<sampling::TokenId>(engine.Argmax()),
+                                    [&] {
+                                      // One row per sampled token: the buffer is local so
+                                      // two slots selecting at the same time on one runner
+                                      // cannot share it. A greedy step never comes here.
+                                      logits.resize(engine.VocabSize());
+                                      engine.ReadLogits(logits.data());
+                                      return std::span<const float>(logits);
+                                    });
   const TextRunnerToken single = selection.token;
   selection.piece = Decode(std::span<const TextRunnerToken>(&single, 1));
   return selection;

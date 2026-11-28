@@ -16,6 +16,7 @@ gufo_extension_target(
     src/config.cpp
     src/weights.cpp
     src/preprocess.cpp
+    src/sampling_policy.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
@@ -203,6 +204,21 @@ if(TARGET ling3_air_mtp_test)
   # Asserts what is proven (state restore is bit-exact, logits identical); the speculative
   # stream's divergence is printed rather than asserted, because the loop is unproven.
   set_tests_properties(ling3_air.mtp PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+endif()
+
+# Which decode steps use the engine's argmax and which go through the host sampler.
+# GPU-free: synthetic logit rows and real SamplerStates, so it always runs.
+gufo_extension_target(
+  NAME ling3_air_sampling_test
+  SOURCES
+    tests/sampling_test.cpp
+  LINK_LIBRARIES
+    gufo_ling3_air
+    gufo_ext_runtime
+    gufo_ext_core
+)
+if(TARGET ling3_air_sampling_test)
+  add_test(NAME ling3_air.sampling COMMAND ling3_air_sampling_test)
 endif()
 
 # Config and weight-map validation against a real GGUF.

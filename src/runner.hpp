@@ -5,10 +5,14 @@
 // transfer methods (row copies, private-state capture, borrow views) unreachable while
 // still satisfying the interface, and it is enough for the server to serve.
 //
-// Sampling is greedy on purpose: `SelectNext` ignores the sampler and takes the argmax,
-// which is exact at temperature 0. Honouring temperature/top-k/top-p means threading
-// `sampling::SamplerState` through, and is the next step; the limitation is stated in
-// docs/quality.md rather than hidden.
+// `SelectNext` decides a step with `SelectStepToken` (src/sampling_policy.hpp): an
+// unmodified greedy request keeps the device argmax and never copies the logit row, and
+// anything else the sampler needs a draw for (temperature above zero, a penalty, an
+// output grammar, a reasoning budget) samples the host's full row through that sampler,
+// so top-k/top-p/min-p and the filters are the host's, not a second implementation.
+// Greedy output is unchanged: `tools/check_http_restore.py` pins temperature 0. Token
+// logprobs are not collected, so a request asking for them still gets none;
+// docs/quality.md states that limitation.
 //
 // `DecodeStep` can return two tokens per step when MTP speculation is enabled with
 // `LING3_SPEC_DRAFTS=1`: it drafts one token with block 42, verifies it with one

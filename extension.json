@@ -87,6 +87,12 @@
       ],
       "role": "test"
     },
+    "ling3_air_sampling_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "gufo_ling3_air_hip": {
       "requires": [
         "hip"
