@@ -578,3 +578,68 @@ Decision: keep the grouped path behind `LING3_GROUPED_MOE=1` and the per-row def
 prefill win is real and reproducible, but the 3x lever the task was looking for does not exist in
 this schedule; the next attempt should be the repacked/coalesced dot, and the honest pp2420 number
 with the grouped path is **~44-46 tok/s**, up from ~29.5.
+
+## KDA recurrence at pp2420: measured, and it is not where prefill time goes (2026-11-29)
+
+The batched chunk recurrence landed in `a8bf648` (one `LaunchDeltaRuleChunk` per
+layer-chunk instead of 2 420 x 35 `LaunchDeltaRuleStep`s). This entry adds the exact
+two-pass form of that kernel and the measurement that came with it.
+
+**Exactness.** `DeltaRuleChunkKernel` now walks the state twice per row instead of four
+times: the decay and the dot share one pass (the decayed value is written and used for the
+dot, exactly what the separate passes consumed), and the update and the q read share the
+other. Same element order, same ops, so the operator suite can demand equality rather than
+tolerance, at the model's own shape (32 heads x 128, 32 rows):
+
+| check | worst abs diff |
+| --- | --- |
+| chunk out vs 32 per-token steps | **0** |
+| chunk state vs 32 per-token steps | **0** |
+
+**Engine parity on the golden cases.** With a 32-row chunked prefill
+(`LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=32`), all four pinned cases produce the same
+token stream with the chunk recurrence and with `LING3_KDA_ROW=1`, at 16 steps each:
+
+| case | first 60 characters of the identical stream |
+| --- | --- |
+| plain | `The user is asking a straightforward factual question: "The capital o` |
+| arithmetic | `17 times 23. Let me compute: 17 × ` |
+| tool-call | `The user is asking me to use a "get_stock_price" tool to ` |
+| thinking-on | `The user asks for a one-sentence explanation of why the sky is blue.` |
+
+`ctest -R '^ling3_air'` remains green (12/12, the model-backed cases skip without their
+env; note that a full `cmake --build /work/ext-gpu-test` fails in the runtime's own
+`tests/models/qwen27b/serving_test.cpp`, which is not this extension).
+
+**Kernel time**, same operator run, 20 repetitions each:
+
+| form | ms per 32-row chunk |
+| --- | --- |
+| 32 per-token launches | 1.746 |
+| one chunk launch | **1.390** (1.26x) |
+
+**End-to-end at pp2048** (`tools/bench_report.py --prompt-file /work/pp2048.txt
+--expect-prefill-rows 2420 --chunked-prefill 32 --depths 0 --runs 3 --no-roofline`,
+median of 3, same session, GPU exclusive):
+
+| KDA recurrence | prefill tok/s | ms/row |
+| --- | --- | --- |
+| per-row (`LING3_KDA_ROW=1`) | 26.58 | 37.61 |
+| chunked (default) | 26.52 | 37.69 |
+
+So the 1.26x on the kernel is **inside the noise end to end** (0.2 %, against a 0.3 %
+run-to-run spread), which is what the stage shares predict: the delta rule was 5.45 % of a
+2 420-row pass, and removing a third of its traffic is worth ~1.5 %. The same session also
+reproduced the earlier batching result as a wash (a8bf648 measured 25.5 -> 27.9 tok/s for
+the same change on the same harness), so the honest reading is that this stage is no longer
+visible in the total and the remaining prefill time is elsewhere -- the routed MoE and the
+chunk GEMMs, per `notes/prefill-serving-baseline.md` 2.4.
+
+Two caveats that matter for anyone comparing these numbers later:
+
+- Both rows above are **~9 % slower than the 2.4 baseline's 29.27 tok/s** for identical
+  work (decode in the same runs matched at 18.26 against 18.24), so this session's box was
+  in the slow state the earlier notes warn about. Only the within-session A/B is usable,
+  and it says "no measurable difference".
+- Depths 512 and 2048 were not re-run: the KDA stage is per-row work, so its share does
+  not grow with depth, and the timebox did not allow a second three-depth sweep.
