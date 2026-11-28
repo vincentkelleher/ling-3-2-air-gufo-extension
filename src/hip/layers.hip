@@ -165,7 +165,10 @@ __global__ void DeltaRuleKernel(const float* q, const float* k, const float* v,
 
 /// The delta rule for a whole chunk in one launch: the per-row maths is identical to
 /// DeltaRuleKernel (same order, same layout), but the recurrent state stays resident across the
-/// chunk's rows instead of being read and written to global memory once per row.
+/// chunk's rows instead of being read and written to global memory once per row. Each row does
+/// two passes over the state instead of four: the decay and the dot share one pass (the decayed
+/// value is written and used for the dot, exactly as the separate passes did), and the update
+/// and the q read share the other (the updated value is written and used for the sum).
 __global__ void DeltaRuleChunkKernel(const float* q, const float* k, const float* v,
                                      const float* g, const float* beta, float* state,
                                      float* out, int heads, int head_dim, int rows,
@@ -188,21 +191,21 @@ __global__ void DeltaRuleChunkKernel(const float* q, const float* k, const float
     decay[j] = expf(g[static_cast<std::size_t>(row) * g_stride + head_base + j]);
     k_shared[j] = k[qkv + j];
     __syncthreads();
-    for (int i = 0; i < head_dim; ++i) {
-      *at(i) *= decay[i];
-    }
     float dot = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
-      dot += *at(i) * k_shared[i];
+      float* cell = at(i);
+      const float decayed = *cell * decay[i];
+      *cell = decayed;
+      dot += decayed * k_shared[i];
     }
     const float beta_row = beta[static_cast<std::size_t>(row) * heads + head];
     const float delta = (v[qkv + j] - dot) * beta_row;
-    for (int i = 0; i < head_dim; ++i) {
-      *at(i) += k_shared[i] * delta;
-    }
     float sum = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
-      sum += *at(i) * q[qkv + i];
+      float* cell = at(i);
+      const float updated = *cell + k_shared[i] * delta;
+      *cell = updated;
+      sum += updated * q[qkv + i];
     }
     out[static_cast<std::size_t>(row) * out_stride + head_base + j] =
         sum / sqrtf(static_cast<float>(head_dim));
