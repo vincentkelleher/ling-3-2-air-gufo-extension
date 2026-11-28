@@ -38,9 +38,10 @@ at the bottom.
   SSE stream is recorded as cancelled, and two concurrent sessions on `--sessions 2`
   stay isolated on one engine.
 - **Coherent output**: `The capital of France is` continues with the same
-  sentence as llama.cpp; the two agree for 53 characters before a near-tie
-  (0.048 logit margin) sends them apart, and 1 of 4 pinned cases is
-  token-identical end to end.
+  sentence as llama.cpp; after the router fix of 2026-11-28 all 4 pinned cases are
+  token-identical over the 24 greedy tokens the golden set measures (first
+  divergence is 47-62 tokens out), and the single bare-BOS forward still differs
+  (docs/quality.md §4).
 - **Sampling through the host's sampler**: a request that
   `SamplingConfig::can_use_unmodified_argmax` accepts (temperature 0, no penalty,
   constraint or reasoning budget) takes the device argmax and never copies the
@@ -136,14 +137,13 @@ measured no gain.
   cannot pay at a 32-row chunk: 256 selections over 512 experts is **1.27 rows per
   expert** (`83ead8a`). Prefill is therefore near its ceiling for this design at
   ~30 tok/s.
-- **Not token-for-token with llama.cpp except on simple arithmetic.** Measured
-  with `tools/golden_set.py` (24 greedy tokens per case, identical prompts): the
-  arithmetic case matches end to end (30/30 characters), 1 of the 4 cases is
-  token-identical, and the others agree for the opening of a sentence (53, 27 and 19
-  characters) and then split at a top-2 logit margin of **0.048** on logits of order
-  20 (0.24 %). Same task, same meaning, different wording. The integer per-group dots
-  already match llama.cpp's dot products (`tests/dot_vs_gufo_test.cpp`), so the
-  residual is elsewhere; `docs/quality.md` §4 carries the table.
+- **Token-for-token over the measured window, not beyond it.** Measured with
+  `tools/golden_set_ids.py` (24 greedy tokens per case, one id list fed to both
+  sides): after the router fix of 2026-11-28 **4 of 4 cases are token-identical**,
+  where the same harness previously reported 1 of 4 with divergences at tokens 2-19.
+  Longer runs keep agreeing until the first near-tie 47-62 tokens deep, because the
+  logit row still differs by rms 0.17 (5.2 %); the single bare-BOS forward differs by
+  rms 1.07 and its residual is localized in `docs/quality.md` §4.
 - **Sampling is the host sampler on the full row, and nothing more**: token
   logprobs are not collected (`logprobs` is null even when a request asks), and
   MTP speculation is gated to unmodified argmax requests, so temperature above
@@ -157,8 +157,8 @@ measured no gain.
 
 [docs/quality.md](docs/quality.md) is the quality report: what is proven against
 Gufo's reference and llama.cpp, the per-stage numerical differences, the golden-set
-result (1 of 4 cases token-identical, the rest one token apart at a 0.048 logit
-margin), the verified vision tower with its parity numbers and the `gufo prompt
+result (4 of 4 cases token-identical for 24 greedy tokens, with the first divergence
+47-62 tokens out and the remaining stage named), the verified vision tower with its parity numbers and the `gufo prompt
 --image` run, the opt-in MTP speculation with its measured acceptance (8/182 overall,
 1.6-6.8 % per request) and ~2.7x cost, how token selection follows the host's sampler
 with greedy unchanged, and the known gaps. `ctest -R '^ling3_air'` covers it: 11

@@ -10,10 +10,8 @@ Same box (Ryzen AI Max, 128 GB unified, gfx1151), same Q4_K_M shards, greedy
 | prefill, 104-token prompt | 12.52 sequential, 16.13 chunked | 24.20 tok/s prompt eval | 0.67x |
 | prefill, pp2048 (32-token chunks) | 23.4-23.8 tok/s | 24.20 tok/s prompt eval | 0.97-0.98x |
 | weight load, warm page cache | 2.1 s | 1.58 s (mmap) | 1.33x slower |
-| golden set: plain | 93 chars agree, then `0.048` logit margin | — | — |
-| golden set: arithmetic | **identical, 30/30 chars** | — | — |
-| golden set: tool call | 27 chars agree | — | — |
-| golden set: thinking on | 9 chars agree | — | — |
+| golden set, 24 greedy tokens (2026-11-28) | **4/4 cases token-identical** | — | — |
+| golden set, 64 greedy tokens | first divergence at 47-62 tokens | — | — |
 
 ## Commands
 
@@ -27,7 +25,8 @@ Reproduce ours (the harness prints bandwidth, both rooflines and % of roofline):
 
 Golden set (both engines through wrappers, one row per case with the divergence index):
 
-    tools/golden_set.py --engine-wrapper run-engine.sh --llama-wrapper run-llama.sh --steps 24
+    tools/golden_set_ids.py --engine <forward_test> --llama-greedy <llama-greedy> \
+        --model <first shard> --steps 24
 
 llama.cpp reference (CPU, 16 threads, commit `e95426f`):
 

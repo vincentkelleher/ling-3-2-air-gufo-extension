@@ -47,7 +47,7 @@ Every stage was compared against a numpy reference computed from the same GGUF
 | MLA q absorb (`attn_k_b`) | 1.1e-06 |
 | MLA scores | 1e-07 |
 | MLA value absorb + gate (`attn_v_b`) | 4.2e-07 |
-| router ids / weights | exact |
+| router ids / weights | exact (against a numpy reference that repeated the old logit-offset bias; re-derived against the reference's own `ffn_moe_logits` — see §4.1) |
 | MoE shared expert increment | 1.2e-07 |
 | delta-rule state write | 1.9e-09 |
 | in-kernel decay vs `exp(gate)` | 6e-08 |
@@ -55,22 +55,58 @@ Every stage was compared against a numpy reference computed from the same GGUF
 
 ## 4. Against llama.cpp
 
-Golden set, greedy, 24 tokens per case, identical framing
-(`tools/golden_set.py`):
+Golden set, greedy, identical framing, one id list fed to both sides
+(`tools/golden_set_ids.py`):
 
-| case | common prefix | divergence |
-| --- | --- | --- |
-| arithmetic (`What is 17 times 23?`) | **30/30 characters — full match** | — |
-| plain (`The capital of France is`) | 53 | ` about the capital of Fr` vs `: "The capital of France` |
-| tool-call (AAPL with a schema) | 27 | `stock price of AAPL. I s` vs `price of AAPL stock. I s` |
-| thinking-on (`Explain why the sky is blue`) | 19 | `a classic science questi` vs `for a one-sentence expla` |
+| case | 24 tokens | first divergence at 64 tokens | at 128 tokens |
+| --- | --- | --- | --- |
+| arithmetic (`What is 17 times 23?`) | **identical** | **identical** | token 67 |
+| plain (`The capital of France is`) | **identical** | token 62 | token 62 |
+| tool-call (AAPL with a schema) | **identical** | token 59 | token 59 |
+| thinking-on (`Explain why the sky is blue`) | **identical** | token 47 | token 47 |
 
-Where the streams split, the top-2 logit margin is **0.048** on logits of order
-20 (0.24 %). The engine's own runs are deterministic: eight consecutive 12-step
-runs hash identically after the `atomicAdd` reduction order was removed.
+**All four cases are token-identical for the 24 generated tokens the golden set
+asks for** (2026-11-28). Before the router fix below the same harness reported
+1/4 with first divergences at tokens 19, —, 16 and 2, so every divergence moved
+out of the golden window and 44-62 tokens further out: the residual is now small
+enough that only a near-tie 47-62 tokens deep can flip it.
 
-**Verdict**: same task, same answer, one token apart at a near-tie. Token-for-token
-equality is **not** claimed; the deviation is recorded with its index and margin.
+That is still a residual, and it is measurable. The logit row the greedy step
+reads differs from llama.cpp's by rms **0.170** (5.2 % of the row rms) on the
+thinking-on prompt at 52 tokens; at the position where that prompt used to
+diverge the engine's top-2 margin is 0.016 against llama.cpp's 0.051, so token
+agreement there is agreement at a near-tie, not identical arithmetic. Longer
+runs therefore diverge at the first near-tie after ~50 tokens. §4.1 localizes
+that residual. The engine's own runs are deterministic: eight consecutive
+12-step runs hash identically after the `atomicAdd` reduction order was removed.
+
+**Verdict**: token-for-token equality holds over the documented 24-token golden
+window and does not hold beyond it; the deviation is recorded with its index, its
+margin, and the stage that produces it.
+
+### 4.1 The router took the expert bias as a logit offset (fixed, `2026-11-28`)
+
+The routed MoE selects with `sigmoid(logit) + bias` and weights with the
+*unbiased* `sigmoid(logit)` (`src/llama-graph.cpp` in the reference:
+`probs = sigmoid(logits); selection_probs = probs + exp_probs_b; weights =
+probs[selected]`). `RouterKernel` folded the bias into the sigmoid instead, so
+the selection score was `sigmoid(logit + bias)` and the same value was used as
+the weight. The bias lives in probability space and is small in absolute terms
+(this checkpoint's is -0.0082..+0.0016), which makes the difference large in
+relative terms: on logits near -5 the sigmoid is ~0.007, so a 0.008 bias is
+*more* than the score. Measured over all 40 routed layers of one bare-BOS
+forward, feeding the reference's own `ffn_moe_logits` row to both formulas side by
+side: **2.6 of the 8 selected experts differ on average**, and only 6 of the 40
+layers keep the identical set. That is what moved the goldens: each routed layer
+injected ~1 % of relative error and the golden set sat inside 20 tokens of it.
+
+After the fix the engine's selection **equals the reference formula applied to the
+engine's own logits on all 40 layers** (ids identical, weights identical), so the
+remaining difference is the logit row itself, not the router. The reference
+formula is implemented in `src/hip/moe.hip` and stated in `src/hip/moe.hpp`. The
+measurement is a cb dump of the reference's `ffn_moe_logits` / `ffn_moe_topk` /
+`ffn_moe_weights_norm` per layer (the pattern `tools/llama_bos_logits.cpp` uses)
+plus a host model of both formulas applied to the same row.
 
 ### Where the decode gate actually stands
 
@@ -124,11 +160,46 @@ the pinned Q4_K_M against llama.cpp CPU `e95426f`:
 | `[156891, 156891]` | 2496 | 2496 | 1.6e-01 |
 | `[156891, 156891, 156891]` | 2496 | 678 | 1.9e-01 |
 
-The single-token case (all 157,184 logits finite) differs by RMS **1.069405** and maximum
-**7.808860**. Because the error stays near 1.6e-01 even where the argmax agrees, it is systematic
-rather than the rounding order that explains the 0.048 margin on longer prompts. The block where it
-first appears is being localized; until then this input does not meet `engine-assembly`. Agreement
-over chat-prompt prefixes does not establish agreement here.
+The single-token case (all 157,184 logits finite) differs by RMS **1.066604** and maximum
+**7.655423** (re-measured after the router fix; the router moves it by 0.3 %). Because the error
+stays near 1.6e-01 even where the argmax agrees, it is systematic rather than the rounding order
+that explains the near-ties on longer prompts, and it is now localized by per-stage dumps of the
+same single forward (`LING3_DUMP_BLOCKS=1`, reference side via a `cb_eval` dump of the same
+tensors):
+
+| layer | stage | relative difference |
+| --- | --- | --- |
+| 0 | `attn_norm` (embedding + RMSNorm) | **0 — bit-identical** |
+| 0 | `kda_out` (attention contribution) | 4.6e-04 |
+| 0 | `l_out` (block output) | 2.6e-03 |
+| 1-9 | `l_out` | 4.8e-03 → 6.2e-03 (plateau) |
+| 39 | `l_out` | 3.9e-02 |
+| 40 | `l_out` | **1.20** (rms 4.24, max 96) |
+| 41 | `l_out` | 1.06 |
+
+So the drift starts at the first matvec and then saturates at a fixed ~6e-03 for thirty layers
+before layer 40 explodes. Layer 40 is where this model's massive activation channel (405) appears:
+the reference goes to -80.6 there, the engine to -176.4, and the same two expert sets are
+selected. That layer's MoE turns a **4 % difference in its input into a 157 % difference in its
+output** (measured: the reference's own `ffn_norm` input reconstructed from the dumped residual and
+attention, against the engine's `ffn_h`), because the expert gate pre-activations sit in the
+exponential tail of the SiLU where a 1 % input error is a ~10 % output error, and the int8
+activation quantisation that both sides apply then steps. Everything downstream of layer 40 —
+including the BOS argmax — inherits that factor.
+
+The first matvec is where to look for the origin, and it can be measured exactly: layer 0's KDA
+`ssm_f_a` GEMV (Q8_0, 4096 x 2560) consumes a **bit-identical** activation, so any difference is
+the kernel, not the input. Emulating the documented Q8_0 quantisation of that activation and summing
+the integer block dots in double precision reproduces llama.cpp's `kda_gate` to 7.97e-05 and the
+engine's to 6.98e-05 — the two implementations are **1.1e-04 apart, and each ~7e-05 from the exact
+evaluation of the same formula**. Nine variants were tried on the same block (fp16-rounded vs fp32
+block scale, codes rounded with `1/d` vs `127/amax`, fp16-cast weights, fp16-cast activations,
+fp16 scale products, no activation quantisation, three accumulation orders): none reproduces the
+reference to better than 8e-05, and the exact value is 1.8e-03 away with no quantisation at all. The
+reference build's own Q8_0 GEMV therefore carries ~1e-04 of implementation-specific rounding that
+the documented formula does not describe, and that is the floor this engine's matvecs inherit. Bare
+BOS therefore still does not meet `engine-assembly`: agreement over chat-prompt prefixes, which is
+what the golden set measures, does not establish agreement here.
 
 Reproduce using a matching llama.cpp source checkout (`$LLAMA`) and CPU build (`$LIB` points
 to its `bin` directory). Run the forward test with no prompt environment overrides:
@@ -156,10 +227,12 @@ computed in double precision.
   attention contributions, verified independently), so the remaining reference gap is the engine's
   own arithmetic versus llama.cpp's, not an internal inconsistency.
 
-  The same mechanism is behind both the remaining reference gap and the near-tie token flips:
-  matching the reference token-for-token would require reproducing its exact summation order per
-  block, not merely the same formula. It is not a coding defect, and it is why this report states a
-  margin and documented divergence indices rather than claiming bit equality.
+  That mechanism is not the whole story, and it was not an excuse to stop looking: the router's expert
+  bias was a genuine defect in this engine, expressed as a wrong formula rather than a rounding order
+  (§4.1), and fixing it moved every golden-set divergence by 30-45 tokens. What remains is a floor of
+  ~1e-04 per quantised matvec that neither side reproduces from the documented formula (§4), so
+  token-for-token equality is claimed only across the window this report measures (24 tokens, 4/4) and
+  the longer-horizon first-divergence indices are stated rather than glossed over.
 - Chunked prefill sums the same products in a different order again, so it perturbs
   greedy output at these margins; the sequential and chunked paths therefore have
   to be reported separately.
@@ -237,6 +310,6 @@ sampled request never speculates — the verifier's speculative path assumes a p
 | HTTP serving, cache, streaming | **works** — `gufo serve llm` answers, streams, and acts on cancellation (`tools/check_http_restore.py`, which also requires a successful private restore in the log so a cold fallback cannot pass). Continuation restores a prefix from the component cache and resumes on the pass grid a cold prefill uses: the runner declares `prefill_alignment` 32 and the adapter retains the aligned checkpoint below a prompt whose length is not a pass multiple, so the continued suffix runs the same chunk widths as a fresh server. The restored continuation then matches a fresh server byte for byte and `tools/check_http_restore.py` prints all three OK lines on five consecutive runs (2026-11-28). Getting there also needed two chunked-router fixes in `RouterKernel`: the weights were *read* through the batch base pointer (every row after the first was weighted with the chunk's first row's experts) and *written* through it as well (every row's weights went into the first row's slots, so rows 1..N-1 were combined with zero weights and the first slot held whichever block ran last). With both fixed the chunked prefill is bit-reproducible: three identical passes give one logits hash (`LING3_PREFILL_REPEAT=1` in tests/mtp_test.cpp) and the serving suite passed five consecutive runs (see notes/correctness-investigation.md). One private checkpoint is 154,697,732 bytes at context 4096. Session isolation is verified with two concurrent requests on `--sessions 2`: traces show two resident banks on a single shared engine, both matching their own cold runs, with engine operations serialized (an isolation result, not a throughput claim). An earlier build reported a 502 MB capture and a one-session limit; both are superseded |
 | MTP speculative decoding | **wired, opt-in behind `LING3_SPEC_DRAFTS=1` (default off); slower than plain decode** — K=1, greedy only. `VerifyDrafts` matches two `ForwardToken`s row for row, and the serving step reproduces plain greedy over 32 tokens with logits delta 0 (`tests/mtp_test.cpp`). Measured at HEAD: 8/182 drafts accepted (4.4 %) over three 64-token greedy requests (3/61, 1/62, 4/59), decode **7.10-7.33 tok/s** against 19.84-19.85 with speculation off (~2.7x slower); the restore suite's shorter 12-token prompts accepted 12/77 (15.6 %, per request 0-42.9 %). Spec-off and spec-on completions are byte-identical through restore, a two-turn continuation and two concurrent banks (`tools/check_http_restore.py --dump`, empty diffs). The older **58 % (18/31)** figure does not reproduce at HEAD: `LING3_MTP=1` in `tests/forward_test.cpp` measures 0-2 of 23-30 on the same prompts, so the 1.15x model is void and the measured cost is at least the modeled ~1.8x. |
 | Vision (mmproj) | **implemented and verified** at the engine level (numpy reference 3.2e-06, llama.cpp parity 0.04 %) and through `gufo prompt --image`: on the red-circle/blue-square/"ling" test image the CLI answers "A large red circle is centered on a light background with a smaller blue square inside it" (`--think off`), and names the "ling" text with thinking on. The first CLI run exposed a stride bug — `GenerateWithImages` walked the 2560-wide projected rows by the 576-row count, so the conditioning was lost — now fixed in `src/drivers.cpp` and guarded by a rows/markers/width check |
-| Token-for-token equality | **not met**; one-token deviation at a 0.048 margin, documented above |
+| Token-for-token equality | **met over the golden window, not beyond it** — 4/4 cases identical for 24 tokens after the router fix; first divergence at tokens 47-62 over 64-128-token runs, with the residual localized to a ~1e-04 per-matvec rounding difference and its layer-40 amplification (§4, §4.1) |
 | Sampling | **implemented per the host contract** — greedy keeps the device argmax (byte-identical through `tools/check_http_restore.py`); temperature>0, top-k/top-p/min-p, penalties, grammar and reasoning budget are the host's `SamplerState` over the full row (`tests/sampling_test.cpp`). **Token logprobs are not collected** (`logprobs` stays null), and speculation is greedy-only, so a sampled request never speculates |
 | Roofline gates | decode **39.8-39.9 %** of 49.9 tok/s (19.63-19.87 tok/s at depth 0, measured 2026-11-28 after the router fixes); prefill **0.47 %** of 6,277 tok/s (**29.5-29.8 tok/s** at pp2048, 32-token chunks; the 29.5 reading is the post-`7215325` A/B in `IMPROVEMENTS.md`); the older depth-2048 reading was 15.72 tok/s (31.5 %, superseded session numbers) — both gates still far off |
