@@ -486,7 +486,10 @@ std::string Ling3Runner::Decode(std::span<const TextRunnerToken> tokens) const {
     return {};
   }
   std::vector<text::TokenId> ids(tokens.begin(), tokens.end());
-  return impl_->tokenizer->Decode(ids);
+  // The generated text carries the model's markup: the reasoning markers and the
+  // tool-call markers are control tokens. Dropping them leaves the host's
+  // parsers with reasoning glued to the answer ("= 391.391" with no close).
+  return impl_->tokenizer->Decode(ids, /*keep_control=*/true);
 }
 
 std::unique_ptr<ComponentCacheResources> Ling3Runner::CreateComponentCacheResources(
@@ -800,7 +803,15 @@ TextDecodeSelection Ling3Runner::SelectNext(TextRunnerState& state,
     selection.stop = true;
     return selection;
   }
-  selection.piece = Decode(std::span<const TextRunnerToken>(&single, 1));
+  // Same reason as `Decode`: the piece stream is what the response parser reads,
+  // so control tokens must survive it. The turn terminators were handled above
+  // and never reach this line.
+  if (impl_->tokenizer == nullptr) {
+    return selection;
+  }
+  selection.piece = impl_->tokenizer->Decode(
+      std::vector<text::TokenId>{static_cast<text::TokenId>(single)},
+      /*keep_control=*/true);
   return selection;
 }
 

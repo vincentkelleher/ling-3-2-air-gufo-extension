@@ -1059,3 +1059,18 @@ emitted EOS, so `content` is empty. Whether the llama.cpp bailingmoe3 CPU refere
 on the identical prompt is not yet measured. Prefill on these requests stayed at ~30 tok/s.
 
 Host tests: `ling3_air.runner_prompt` (14 checks) and `ling3_air.chat` pass in the CPU build tree.
+
+**Root cause of the empty thinking-on `content`, found against the reference.** The llama.cpp CPU
+reference (`llama-completion`, `-ngl 0`, same Q4_K_M shard, identical rendered prompt, temperature
+0) generates the same 40 tokens: the reasoning ends `= 391.`, then `</think`+`>` (a control
+*token*), then `391`, then `<|role_end|>`. Gufo returned `reasoning_content:
+"...= 391.391"`, `content: ""`. Every control token was dropped from the decoded piece stream
+(`Tokenizer::Decode` skips control tokens unless `keep_control`), so the response parser never saw
+the close marker and glued the answer onto the reasoning. `Ling3Runner::Decode` and `SelectNext`'s
+per-token piece now decode with `keep_control=true`; the turn terminators are stopped before they
+reach the stream. The same omission was hiding the tool-call markers (`<tool_call>`, `<arg_key>`,
+`<arg_value>`, `</tool_call>` are control tokens too), so tool calls could never have parsed.
+
+After the fix, live thinking on: `content: "391"`, `reasoning_content: "17 * 23 = 17 * 20 + 17 * 3
+= 340 + 51 = 391."`, `finish_reason: stop`, 40 completion tokens (36 reasoning) — token for token
+the reference output. Thinking-off stays `Paris` / `Tokyo`, `stop`, one token.
