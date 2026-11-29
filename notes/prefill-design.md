@@ -831,3 +831,100 @@ warp owns one row and ~81 items at width 32). The next lever is more parallelism
 
 Left opt-in as asked (`LING3_EXPERT_DOT2=1`); it is exact and +9.6 % on pp2048, which is the
 evidence a follow-up needs to make it the default.
+
+## KDA chunkwise (UT-transform) delta rule: 11.6x on the stage, pp2048 169.8 -> 219.2 tok/s (2026-11-29)
+
+Prefill at chunk 256 was 14.25 s per 2420-row pass and `DeltaRuleChunkKernel` was 3.4 s of it
+(24 %): one block per head, thread `j` walking state column `j` through all 256 rows in order,
+two dependent global accesses per state element per row, 350 launches per pass. That is a
+latency chain, not arithmetic, so the row-sequential form is the thing to replace rather than
+tune.
+
+**What was built** (`DeltaRuleChunkwiseKernel`, `LaunchDeltaRuleChunkwise`, behind
+`LING3_KDA_CHUNKWISE=1`). The chunked delta rule as flash-linear-attention writes it: the chunk
+is split into sub-chunks of 16 rows; inside a sub-chunk the coupling is carried by two 16x16
+Gram matrices and the deltas solved in closed form; between sub-chunks the state carries the
+decay and the rank-16 update. With `cum_r[i]` the decay cumulated inside the sub-chunk and `M`
+the state at its start:
+
+| quantity | definition |
+| --- | --- |
+| `kn[r][i]`, `kc[r][i]` | `k_r[i] e^{-cum_r[i]}`, `k_r[i] e^{cum_r[i]}` |
+| `qc[r][i]` | `q_r[i] e^{cum_r[i]}` |
+| `A[s][u]` (u < s) | `kn[u] . kc[s]` — strictly lower part of the UT transform |
+| `B[t][u]` (u <= t) | `qc[t] . kn[u]` — the intra-sub-chunk output weight |
+| `delta[s]` | `beta_s (v_s - M kc[s] - sum_{u<s} A[s][u] delta[u])` — forward substitution |
+| `o[t]` | `(M qc[t] + sum_{u<=t} B[t][u] delta[u]) / sqrt(D)` |
+| `M[j][i]` | `+= e^{cum_last[i]} sum_u kn[u][i] delta[u][j]` |
+
+so the only sequential step left is the substitution, 16 deep, with all 128 state columns and
+all 32 heads in parallel. Each sub-chunk per head is then four matmuls over the 128x128 state
+(one thread per state column, 16 accumulators in registers), which is what removes the
+dependency chain: the state is touched twice (read for `M kc` and `M qc`, read+written for the
+update; the update and the output read share one pass) instead of twice per row.
+
+**`kSub = 16` is a numeric constraint, not a tuning choice.** The model's gate is
+`sigmoid(x) * kda.gate_lower_bound` with the bound at **-5** (measured on the real dumps: g in
+[-5.0, -1.4e-8], mean -0.54), so 16 rows cumulate to at worst -80 and both `e^{cum}` and
+`e^{-cum}` stay inside fp32 (|exponent| < 88 for both factors, with ~100x headroom on the
+update's partial sums). At 32 rows the worst case is -160 and `e^{-cum}` is `inf`. This is why
+the sub-chunk is 16 rows; the bench's `worst` mode pins every gate at -5 to check the extreme.
+
+**Bench** (`tools/kda_bench.hip`, committed, standalone hipcc, the model's own shape: 32 heads,
+head_dim 128, kda_inner 4096; kernel-only HIP events, median of 20). `row-seq` is
+`DeltaRuleChunkKernel` copied verbatim; gates from the model's distribution
+(`-5 sigmoid(N(0,1.5))`), and `worst` = every gate at the bound:
+
+| rows | row-seq ms | chunkwise ms | speedup | out max abs | state max abs | state rel |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32 | 1.418 | **0.133** | 10.7x | 1.4e-06 | 3.0e-06 | 1.3e-06 |
+| 64 | 2.816 | **0.255** | 11.0x | 2.3e-06 | 4.4e-06 | 2.1e-06 |
+| 128 | 5.605 | **0.495** | 11.3x | 2.7e-06 | 2.1e-06 | 1.5e-06 |
+| 256 | 11.240 | **0.984** | **11.4x** | 2.7e-06 | 3.0e-06 | 1.5e-06 |
+| 256 (`worst`) | 10.976 | **0.946** | 11.6x | 6.0e-07 | 1.8e-07 | 2.2e-07 |
+
+The differences are the reordering's own fp32 noise, not a change of algorithm: both forms
+compute the same recurrence, so the state after 256 rows agrees to 3e-06 absolute (1.5e-06
+relative) and the extreme-decay case is *more* accurate, since every term is smaller.
+
+**Operator suite** (`tests/operator_gpu_test.cpp`, model shape 32 x 128, 32 rows, gates in
+[-5, 0]): `delta chunkwise vs step out` **1.43e-06**, `state` **2.21e-06** (the existing
+bit-exact `delta chunk vs step` checks stay at 0). The suite also prints the 256-row timings:
+`row-seq 10.971 ms -> chunkwise 0.941 ms` per chunk, **11.7x**.
+
+**In situ**, pp2048 fixture (2 420 prefill rows, chunk 256, cold), `tools/bench_report.py`,
+median of 3, GPU exclusive, same session, one after the other:
+
+| KDA recurrence | pass | tok/s | stage (35 layers x 9.45 chunk-passes) |
+| --- | --- | --- | --- |
+| row-sequential (default) | 14.249 s | 169.84 | 3.63 s (from the operator-suite kernel time) |
+| chunkwise (`LING3_KDA_CHUNKWISE=1`) | **11.039 s** | **219.18** | **0.31 s** |
+
+The 3.21 s the pass loses is the 3.3 s the stage predicts, i.e. **the stage is 11.6x faster and
+prefill crosses 200 tok/s** (criterion (c): pp2048 median of 3 at chunk 256 > 200 tok/s). The
+three passes in each row were 14.235/14.259/14.249 and 11.062/11.041/11.039 s, so the spread is
+0.2 %.
+
+Correctness and the rest of the gate:
+
+| check | result |
+| --- | --- |
+| golden set, 24 greedy tokens, 4 pinned cases, `LING3_KDA_CHUNKWISE=1` | **4/4 token-identical** (and 4/4 without the flag) |
+| decode `tg128` in the same runs | 18.14 -> **18.15** tok/s (unchanged; the decode path still runs `LaunchDeltaRuleStep`) |
+| `ctest -R '^ling3_air'` | **12/12 passed** |
+
+Two caveats for whoever compares these numbers later:
+
+- This session's baseline is **169.84** against the 172.3 tok/s recorded for the same tree in
+  `ce8b672`, i.e. the box is ~1.5 % slow right now; only the within-session A/B is usable.
+- The knob stays `LING3_KDA_CHUNKWISE=1` (off by default) in this commit. The evidence above
+  supports making it the default (golden 4/4, ctest green, decode untouched, 1.29x on prefill),
+  but the default flip should be its own commit so a revert does not take the kernel with it.
+
+**Not done, and why.** No WMMA: the four matmuls are 128-deep dots against 16-row operands, and
+`v_wmma_f32_16x16x16_f16` would round the operands to fp16 (the measured fp32 reordering error
+is already 3e-06, and the acceptance bar is token identity on the golden set). At 0.31 s the
+stage is now ~3 % of the pass, so the next lever is elsewhere (the routed MoE and the chunk
+GEMMs); a wider sub-chunk would need a per-element decay shift to keep both `e^{cum}` and
+`e^{-cum}` representable, which is the one piece of headroom left in this kernel if the stage
+ever matters again.
