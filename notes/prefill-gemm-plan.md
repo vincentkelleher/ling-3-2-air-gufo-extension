@@ -708,3 +708,26 @@ The F32 stage is now 0.24 s of a 6.54 s pass (3.7 % of it, from 0.91 s / 12.7 %)
 a lever. Note the operator check has to run *last* in the suite: it draws from the shared `rng`, and
 inserting it mid-file moved the `grouped moe wmma q8_0/q5_k` relative error from 1.509e-03 to under
 its 1e-03 bound -- i.e. it would have "fixed" a pre-existing failure by changing that check's inputs.
+
+## F32 wide tile: 338.3 -> 370.1 tok/s (2026-11-29)
+
+`GemmDotRowKernel<kF32>` (0.911 s, 24 846 launches) was the router `ffn_gate_inp` (512x2560, 40
+layers) and `ssm_beta` (32x2560, 35 layers): `LaunchGemm` sliced F32 at `kMaxGemmBatch = 8`, so each
+weight row was read 32x per chunk. `GemmDotRowWideF32Kernel` gives one warp one output row with 32
+accumulators per lane, so lane L still accumulates i = L, L+32, ... and reduces with `DotRow<kF32>`'s
+own tree: each row is **bit-identical** (operator M=32 vs 4x M=8 worst diff 0, 0 of 1 056 at
+33x2560) and a weight row is read once per 32 tokens. The token tile is read from global (an
+LDS-staged variant of the same kernel measured slower: 1.000 s vs 0.241 s).
+
+| check | result |
+| --- | --- |
+| F32 stage (trace) | 0.911 s / 24 846 launches -> **0.241 s / 6 150** (3.8x) |
+| whole-pass kernel time | 7.172 -> 6.535 s |
+| pp2048, chunk 256, median 3 | 338.3 -> **370.06** (6.54 s per pass) |
+| golden / decode / ctest | 4/4 / 19.39-19.45 unchanged / 12/12 |
+| live :8080, 2 414-token prompt | **372.23** `prompt_tokens_per_second` |
+| deployed | install digest `5ec7c2ec79da` |
+
+Remaining pass at 6.5 s: the Q8_0 wide GEMM 2.79 s (43 %), routed experts 1.35 s (21 %), tiled MLA
+0.95 s (15 %), everything else ~1.4 s. Next: the Q8_0 dense GEMM with a 2D block tile (32 rows x
+64 cols per block), the one stage where the earlier warp-per-16-columns tiling lost on most shapes.
