@@ -1259,8 +1259,8 @@ pp2048 `LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=512`, interleaved, medians of 3):
 1.23x on the stage is the top of the counter lane's 1.10-1.25x range, so the engine build
 (RelWithDebInfo) lands on the better end: the allocation fix transfers, and the pass wall clock drops
 4.00 -> 3.77 s without a line of arithmetic changing. That is the whole stage gain the counters
-promised -- no further tile/occupancy work on this kernel can reach, because it is now at 190-218 GB/s
-of unique weight bytes, this box's DRAM read ceiling.
+promised: after it the kernel sits at 190-218 GB/s of unique weight bytes, this box's DRAM read
+ceiling, so no tile or occupancy change on the same traffic can go further.
 
 **Then the width.** With the bound in place a 512-row pass costs each selected expert one weight
 read and touches 511 of 512 experts, so the expert traffic per token is set by the *number of
@@ -1298,7 +1298,9 @@ step; the live server reports `rss_mib=77380` and `host_available_mib=120476` wh
 - **Engine level:** the harness's logits line is identical at both widths and in both builds
   (`top5: 678=23.013 1921=17.491 3544=16.108 2496=15.494 40=14.782`), the golden set is **4/4
   token-identical** at 24 steps, `ctest -R '^ling3_air'` is **12/12 passed** (2 vision tests
-  skipped), and decode 32 steps is **19.66 / 19.66 tok/s** (unchanged; live 19.5).
+  skipped), and decode 32 steps is **19.66 / 19.66 tok/s** against 19.41-19.45 before (the decode step
+  also runs the expert kernel, so the bound applies there too; the difference is inside the
+  run-to-run spread, and live reads 19.5).
 
 **Deployed and live.** Module built from this tree into a fresh store and installed over
 `~/Inference/ling-3-2-air/runtime/ext` (backup `ext.bak-20261129-172313`; module sha256
@@ -1318,6 +1320,6 @@ the 16-row weight tile. The next lever is therefore *not* a bigger chunk and not
 either an expert bucket tile of 32 rows (two row tiles' worth of activations over one staged weight
 tile -- the same "stage once, sweep more slices" move the dense 128-row tile made, and here it
 applies exactly to the half of the buckets that overflow) or a bucket-aware launcher that keeps each
-launch's buckets inside one row tile. Either turns the measured 1.50x-per-doubling into the 1.0x the
+launch's buckets inside one row tile. Either turns the measured 1.50x per doubling into the 1.0x the
 traffic model has been promising since the 512 step, which is ~3.45 s per pass = ~700 tok/s; the
 >680 bar sits between those two numbers.
