@@ -1183,3 +1183,84 @@ Remaining pass at 3.99 s: dense GEMM ~1.54 s (39 %), routed experts ~1.10 s (28 
 (15 %), the rest ~0.77 s. 1000 tok/s would need the pass at 2.42 s (1.64x); the dense tile at 256
 rows is the next measured lever, but the expert stage is latency-bound and the remaining stages are
 each within ~1.5-2x of their measured bounds.
+
+## Two measured micro-structural fixes: MLA key staging 1.06x, KDA 32-row sub-chunks rejected
+## (2026-11-29)
+
+The 1024-row chunk left the pass at 3.67 s (660 tok/s) with the MLA stage at 0.56 s and the KDA
+delta rule at 0.34 s. Two hypotheses about *why* those two stages cost what they cost were tested
+one at a time, each behind its own knob and each measured in situ with `rocprofv3 --kernel-trace`
+on the same binary that produced the end-to-end number.
+
+### MLA key-tile staging in 128-bit loads: 548.8 -> 518.6 ms, 1.06x (kept, `LING3_MLA_STAGE4`)
+
+`MlaTiled32AttendKernel` staged every 16-key tile with one scalar `cache[...]` load per element per
+lane (18 loads of 4 B over the block's 512 threads). A cache row and a tile row are both 576 floats
+and 16-byte aligned, so a float4 index names the same (row, dim) in both and one 128-bit load
+stages four elements: 4.5 reads per lane, same LDS layout, same values. The prologue's 36 per-lane
+query dims became nine float4 reads of the tile row as well.
+
+| check | result |
+| --- | --- |
+| kernel trace, 2 420 rows, chunk 1024 | MLA `MlaTiled32AttendKernel` **548.8 -> 518.6 ms** per pass (1.06x) |
+| pp2048, chunk 1024, single runs | 658.9 (staging off) -> **668.6** tok/s (staging on) |
+| operator suite | `mla tiled32 identical to tiled16 0`; new `mla scalar key staging identical 0` (both staging modes produce the same bytes) |
+| golden set 4/4 / decode / ctest | 4/4 with the knob on and off / 19.43-19.44 tok/s unchanged / 12/12 |
+| `LING3_MLA_STAGE4=0` | restores the scalar staging for an in-binary A/B |
+
+**The hypothesis was wrong about the bound.** If the stage were key-load bound, cutting the loads
+3.6x would have been worth far more than 6 %. It is not: the two 16-row query groups' score dot,
+the xor butterfly and the online softmax dominate, and the staging loop overlaps with them. Nothing
+here is left to win on the load width, and the remaining 0.52 s of the stage would need a different
+block shape (more query rows per block, i.e. fewer cache reads) rather than cheaper loads.
+
+### KDA 32-row sub-chunks with a half-way rescale: built, 1.05x *slower* and it overflows in the
+### worst-case gate regime -- reverted (not in the tree)
+
+The chunkwise delta rule uses 16-row sub-chunks because the gate (`sigmoid(x) * -5` per row)
+cumulates to -160 over 32 rows, which overflows `e^{-cum}`. A 32-row kernel was written that
+references every stored factor to the sub-chunk's *half-way* cumulative gate instead of to zero
+(`kn = k e^{ref - cum}`, `kc = k e^{cum - ref}`, `qc = q e^{cum - ref}`, with the two ends carried
+as per-dim scalars `e^{ref}` and `e^{cum_last - ref}` applied to the state cell and the update), so
+each stored factor spans at most 16 rows of decay -- the bound the 16-row kernel already relies on
+-- while every A/B entry stays a product of two stored factors for the same `i`, so the shift
+cancels inside the dot. `delta`/`dot` moved to registers (LDS 58 368 B, one block per CU as
+before). Measured on the same fixture and binary:
+
+| check | 16-row (shipped) | 32-row sub-chunk |
+| --- | --- | --- |
+| kernel trace, 2 420 rows, chunk 1024 | **339.5 ms** per pass (105 launches) | 356.4 ms per pass (1.05x *slower*) |
+| pp2048, chunk 1024 | 658.9 tok/s | 637.6 tok/s (single run, isolating the lever) |
+| golden set, 24 steps | 4/4 | 4/4 (the model's own gate range does not overflow) |
+| operator suite, worst-case gate (`sigmoid(x) * -5`) | `delta chunkwise vs step out 1.43e-06` | **out `inf`** -- the test's strong-gate case overflows inside the shifted frame |
+
+Reverted rather than left behind a knob: a path that produces `inf` on the adversarial gate range is
+worse than a missing one (the same rule the chunked-forward attempts were reverted under), and it
+was slower anyway. Two readings worth keeping:
+
+- **The state sweeps are not this stage's bound.** Halving them (the only thing a wider sub-chunk
+  buys) did not help, while the intra-sub-chunk work grows: the UT substitution is O(kSub^2) per
+  row and the A/B pass is O(kSub) per row, so 32 rows cost 2x of both. The 16-row form is at a
+  local optimum for this decomposition, not at a wall.
+- **A single shift is not enough at 32 rows.** Halving the exponent range keeps the *stored* factors
+  inside fp32 (|exponent| <= 80) but the strong-gate case still overflows in the shifted frame, so a
+  real 32-row form needs a two-level shift (per 16-row half, with the cross-half block referenced to
+  the boundary) -- more machinery than the 1.05x regression justifies.
+
+### Where the pass stands
+
+| stage (kernel trace, 2 420 rows, chunk 1024) | ms per pass |
+| --- | --- |
+| dense GEMM | 940 |
+| routed experts | 750 |
+| MLA attention (after this change) | **519** (was 549) |
+| KDA delta rule | 340 (unchanged; the 32-row form lost) |
+| `GemmDotRowWideF32` | 240 |
+| everything else | ~850 |
+
+pp2048 median of 3 at chunk 1024 stays inside the session's own noise band (658.9 -> 659.3 baseline
+against 668.6 with the staging change on a single run); the MLA lever is worth ~1.5 % end to end, not
+the 6 % the two stage numbers imply, because the stage is 15 % of the pass. **The 720 tok/s
+criterion for this pair of levers was not met**: one lever was worth 1.5 % and the other was
+rejected by measurement. The two stages that still have real headroom are the dense GEMM (940 ms)
+and the routed experts (750 ms).
