@@ -1114,37 +1114,43 @@ stage):
 
 | cache | current (ms) | tiled16 (ms) | tiled32 (ms) | tiled32 vs current | tiled32 vs tiled16 | max abs vs current |
 | --- | --- | --- | --- | --- | --- | --- |
-| 512 | 35.08 / 32.39 | 8.03 / 8.16 | **5.14 / 5.22** | **6.82x / 6.21x** | 1.56x | 5.05e-06 |
-| 2048 | 118.10 / 117.22 | 39.62 / 39.52 | **22.57 / 22.54** | **5.23x / 5.20x** | 1.75x | 3.70e-06 |
-| 2420 | 145.21 / 145.08 | 47.87 / 47.74 | **27.04 / 27.06** | **5.37x / 5.36x** | 1.77x | 4.41e-06 |
+| 512 | 33.48 / 33.24 | 8.08 / 8.06 | **5.25 / 5.21** | **6.38x / 6.38x** | 1.54x | 5.05e-06 |
+| 2048 | 118.72 / 117.78 | 39.95 / 39.61 | **22.60 / 22.59** | **5.25x / 5.21x** | 1.77x | 3.70e-06 |
+| 2420 | 144.52 / 145.52 | 47.73 / 47.70 | **27.07 / 27.07** | **5.34x / 5.37x** | 1.76x | 4.41e-06 |
 
-The 16 -> 32 step is 1.56x on the shortest cache and 1.75-1.77x on the two long ones: at 512
+The 16 -> 32 step is 1.54x on the shortest cache and 1.76-1.77x on the two long ones: at 512
 keys the block is still paying fixed costs (query absorb, the two stagings, the prologue),
 and from 2048 keys the halved fetch dominates. `tiled32 vs tiled16` drift is `0.00e+00` on
 all three.
+
+At 40 rows -- two 32-row blocks, the second a partial tile 8 rows deep, so the mask and the
+empty trailing rows of a group are exercised -- tiled32 is still ahead of tiled16 everywhere:
+1.25 vs 1.48 ms (512), 4.07 vs 5.12 (2048), 4.70 vs 5.72 (2420), drift `0.00e+00`, max abs
+2.15e-06..3.64e-06. The gain is smaller because the tail block's 8 live rows still pay the
+whole block's prologue; real chunks only have that shape in their last pass.
 
 **In situ**, pp2048 fixture (2 420 rows, chunk **512**), interleaved same-binary A/B with one
 event pair per layer (`LING3_MLA_TIMING=1`), two rounds:
 
 | MLA stage | chunks | total ms/pass | ms/row |
 | --- | --- | --- | --- |
-| tiled16 | 5 | 955.6 / 951.7 | 0.395 / 0.393 |
-| **tiled32** | 5 | **576.4 / 580.0** | **0.238 / 0.240** |
+| tiled16 | 5 | 957.1 / 972.2 | 0.396 / 0.402 |
+| **tiled32** | 5 | **582.3 / 582.6** | **0.241 / 0.241** |
 
-**1.66x on the stage** (379 ms of the 4.35 s pass), and the stage's share of the pass drops
-from 22 % to 15 %. End to end, three interleaved pairs at chunk 512:
+**1.64-1.67x on the stage** (375-390 ms of the 4.35 s pass), and the stage's share of the
+pass drops from 22 % to 15 %. End to end, three interleaved pairs at chunk 512:
 
 | prefill | run 1 | run 2 | run 3 | median |
 | --- | --- | --- | --- | --- |
-| tiled16 | 552.72 | 553.57 | 552.70 | 552.72 (4.38 s/pass) |
-| **tiled32** | **607.91** | **607.16** | **607.50** | **607.50 (3.98 s/pass)** |
+| tiled16 | 553.26 | 552.40 | 552.71 | 552.71 (4.38 s/pass) |
+| **tiled32** | **607.77** | **607.80** | **605.38** | **607.77 (3.98 s/pass)** |
 
 Gates:
 
 | check | result |
 | --- | --- |
 | golden set (plain, arithmetic, tool-call, thinking-on), 24 greedy tokens | **4/4 token-identical**, knob on and off |
-| decode, 32 steps, no prefill env | 19.40 / 19.41 / 19.43 tok/s (band 19.3-19.5); long-context decode inside the pp runs 18.14-18.17 for both paths |
+| decode, 32 steps, no prefill env | 19.41 / 19.41 / 19.39 tok/s (band 19.3-19.5); long-context decode inside the pp runs 18.15-18.18 for both paths and every pair |
 | `ctest -R '^ling3_air'` | **12/12 passed** (the same 8 fixture-dependent skips as before) |
 | operator suite | `mla tiled16 attend max abs 5.07e-07`, `mla tiled32 attend max abs 5.07e-07`, `mla tiled32 identical to tiled16 0`; the 7 unrelated failures (delta rule, router, moe gather, gemm Q8_0, grouped wmma) are identical at base `6f18ce1` |
 | pp2048 median of 3, chunk 512 | **607.5 tok/s** (criterion: > 590) |
@@ -1152,5 +1158,6 @@ Gates:
 
 Left opt-in (`LING3_MLA_TILED32=1`, the 16-row kernel stays the default and `LING3_MLA_TILED=0`
 still selects the per-row path): 1.66x on its stage, 553 -> 608 tok/s end to end, golden 4/4,
-ctest green, decode untouched. Remaining pass at 4.0 s: wide GEMM ~2.4 s, routed experts
-~1.2 s, MLA ~0.58 s, conv/epilogues/quant ~0.8 s. Flipping the default is its own commit.
+ctest green, decode untouched. Remaining pass at 3.98 s: the MLA stage is 0.58 s of it, so
+the wide chunk GEMM and the routed experts are now the two stages to look at. Flipping the
+default is its own commit.

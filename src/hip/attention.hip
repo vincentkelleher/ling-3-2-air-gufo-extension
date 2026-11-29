@@ -569,6 +569,9 @@ __global__ void MlaTiledAttendKernel(const float* q_nope, const float* q_pe,
 constexpr int kTiled32Queries = 32;
 constexpr int kTiled32Threads = 512;
 constexpr int kTiled32Groups = kTiled32Queries / kTiledQueries;  // 16-row query groups
+/// Threads per query row of an absorb group: the group's 16 rows split the block's 512.
+constexpr int kTiled32Lanes = kTiled32Threads / kTiledQueries;  // 32
+constexpr int kTiled32AbsorbPerLane = static_cast<int>(kMlaLatent) / kTiled32Lanes;  // 16
 
 __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
                                        const float* wk_b, const float* cache,
@@ -586,11 +589,11 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
   // The 16-row query/key tile (36 KB) is staged once per query group and then serves every
   // key tile and finally the 16-row latent result, so one buffer still covers all of them.
   float* tile = shared;
-  float* qn = tile + kTiledQueries * kTiledDim;                      // [16][128]
-  float* probs = qn + kTiledQueries * static_cast<int>(kMlaNope);     // [32][16]
-  float* row_scale = probs + kTiled32Queries * kTiledKeys;            // [32]
-  float* row_sum = row_scale + kTiled32Queries;                       // [32]
-  float* row_max = row_sum + kTiled32Queries;                         // [32]
+  float* qn = tile + kTiledQueries * kTiledDim;                    // [16][128]
+  float* probs = qn + kTiledQueries * static_cast<int>(kMlaNope);   // [32][16]
+  float* row_scale = probs + kTiled32Queries * kTiledKeys;          // [32]
+  float* row_sum = row_scale + kTiled32Queries;                     // [32]
+  float* row_max = row_sum + kTiled32Queries;                       // [32]
 
   if (lane < kTiled32Queries) {
     row_sum[lane] = 0.0f;
@@ -634,10 +637,15 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
     }
     __syncthreads();
     {
-      const int r = lane / 32;
-      const int ci = lane % 32;
+      // The block's 512 threads over the group's 16 rows: 32 lanes per row, 16 of the 512
+      // absorbed values each, so the block absorbs a group in the time the 16-row kernel
+      // absorbed one.
+      const int r = lane / kTiled32Lanes;
+      const int ci = lane % kTiled32Lanes;
       const float* qrow = qn + r * static_cast<int>(kMlaNope);
-      for (int i = 16 * ci; i < 16 * ci + 16; ++i) {
+      for (int i = kTiled32AbsorbPerLane * ci; i < kTiled32AbsorbPerLane * ci +
+                                                   kTiled32AbsorbPerLane;
+           ++i) {
         const float* w =
             wk_b + (static_cast<std::size_t>(head) * kMlaLatent + i) * kMlaNope;
         float acc = 0.0f;
