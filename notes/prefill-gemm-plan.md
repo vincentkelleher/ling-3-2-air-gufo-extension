@@ -1119,3 +1119,115 @@ Remaining pass at 4.37 s: dense GEMM ~1.54 s (35 %), routed experts ~1.1 s (25 %
 (22 %), the rest ~0.8 s. To reach 1000 tok/s the pass would have to halve again; each of those three
 stages is now within ~2x of its measured bound (dense 4 blocks/CU, expert latency, MLA L2 at
 ~700 GB/s).
+
+## Results: the 256-row activation tile — built, no spill, +0.9 % (605 -> 610 tok/s), not 1.4x (2026-11-29)
+
+The dense chunk GEMM's tile now also exists at **256 activation rows** (`LING3_GEMM_256=1`): the same
+32 output columns and the same single staged weight tile per 256-code block as the 128-row tile, but
+**sixteen** 16-row MMA slices over it, so a weight block is read once per 256 tokens instead of once
+per 128. It compiles to **256 VGPR / 172 B scratch — the 128-row tile's allocation, no extra spill**
+(the sequential-slice design holds: 32 accumulators per lane). It is measurably a *win* in situ and in
+the harness, but a small one: dense stage 1 190.0 -> 1 147.7 ms (**1.04x**), pp2048 chunk 512 **605.0
+-> 610.2 tok/s (+0.9 %)**. The acceptance bar for this lane was 1.4x / >680 tok/s, so the knob stays
+**off by default** and the 128-row tile remains the shipped path.
+
+**What landed.** `GemmVwmmaTileKernel<QT, kGroups, kWarpsPerGroup, kPasses, kRowTiles, kMinBlocks>`
+(was `GemmVwmma128Kernel`): the tile's activation rows are `kRowTiles * 16`, and the slice count is
+`kRowTiles`, so the 128-row tile is `kRowTiles = 8` (`kGemm128*`) and the 256-row one is
+`kRowTiles = 16` (`kGemm256*`). Sixteen slices over four live slices per lane needs **four warps per
+column group** (eight warps, 256 threads) rather than two, which halves the register budget per lane
+and is why the 256-row tile asks `__launch_bounds__` for two blocks per CU (`kGemm256MinBlocks = 2`)
+instead of four. Staging became a strided loop over `kTileCols * 4` (row, half, part) units — exactly
+one per thread for the 128-row tile, two steps for the 256-row one — so the staging cost per staged
+byte is unchanged. `LaunchGemmVwmmaRows<kGroups, kWarpsPerGroup, kPasses, kRowTiles, kMinBlocks>`
+(`src/hip/kernels.hip`) is the launcher body both entry points share; `LaunchGemmVwmma256` slices the
+batch into 256-row tiles and leaves the tail to `LaunchGemmWide`, exactly as the 128-row launcher does.
+The prepared-activation buffers grew from `kGemm128Batch = 128` to `kGemmTileBatch = 256` rows
+(`g_gemm_q` 1.0 -> 2.0 MB, `g_gemm_s32`/`g_gemm_sum` 128 -> 256 KB each); every launcher indexes a row
+by its prepared stride, so no other path changes and the 32- and 128-row paths never touch rows
+32..255 / 128..255.
+
+**Registers, bench build (`hipcc -O3`, device-only asm metadata, launch-bounds caps in brackets):**
+
+| kernel | VGPR | scratch |
+| --- | --- | --- |
+| `<2, 2, 1, 8, 4>` 128 rows, 32 cols, 4 warps x 4 slices (shipped default) | 256 (cap) | 172 B |
+| `<2, 4, 1, 16, 2>` 256 rows, 32 cols, 8 warps x 4 slices (shipped `LING3_GEMM_256`) | 256 (cap) | **172 B** |
+| `<1, 4, 1, 16, 4>` 256 rows, 16 cols, 4 warps x 4 slices | 256 (cap) | 172 B |
+| `<2, 2, 2, 16, 4>` 256 rows, 32 cols, 4 warps x 4 slices, 2 K sweeps | 256 (cap) | 184 B |
+
+**Per shape, Q8_0, bench, medians of 5 paired repeats** (`GEMM_BENCH_128=1` +
+`GEMM_BENCH_128_TILE` 0/6/7/8; the 256-row rows of the table are their own batch of 256 tokens, so
+the ms are divided by 2 to compare per 128 tokens; `wide` is 8 x 32-row wide launches in that column):
+
+| shape (N x K) | 128-tile ms/128 tok | 256-tile 8w/32c ms/128 tok | ratio | 256-tile 4w/16c ms/128 tok | ratio | rel |
+| --- | --- | --- | --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 0.249 | 0.321 | **0.78x** | 0.286 | 0.87x | 3.7e-07 |
+| ffn down 2560x6144 | 0.380 | 0.365 | **1.04x** | 0.370 | 1.03x | 6.1e-07 |
+| attn proj 4096x2560 | 0.218 | 0.252 | **0.87x** | 0.215 | 1.01x | 3.5e-07 |
+| attn output 2560x4096 | 0.243 | 0.250 | 0.97x | 0.254 | 0.96x | 5.0e-07 |
+| shexp gate/up 768x2560 | 0.101 | 0.107 | 0.94x | 0.102 | 0.99x | 4.0e-07 |
+| shexp down 2560x768 | 0.046 | 0.041 | **1.13x** | 0.046 | 1.00x | 2.3e-07 |
+| mla kv_a 576x2560 | 0.088 | 0.101 | 0.87x | 0.099 | 0.89x | 3.6e-07 |
+
+Effective weight-read rates for the same rows (GB/s, the bench's column): 268 (128-row) vs 207
+(256-row, 8 warps) vs 229 (256-row, 16 columns) on ffn gate/up -- the 256-row tile moves half the
+bytes but at a lower rate, which is the whole story below. Correctness is unchanged: worst max abs /
+|y|max **6.1e-07** across Q8_0/Q4_K/Q6_K and all seven shapes, batch tails (1/7/16/17/31 rows)
+4.9e-07, `PASS` in every mode. The 2-K-sweep control (mode 8, which keeps the 128-row tile's traffic
+by re-staging every block for the second slice group) loses per token on six of seven shapes too
+(0.85-1.02x), so the loss is not the extra traffic saving -- it is the tile's own per-block cost.
+
+**In situ, chunk 512, `rocprofv3 --kernel-trace`, one 2 420-row pass** (kernel ms):
+
+| bucket | 128-row (default) | 256-row (`LING3_GEMM_256=1`) |
+| --- | --- | --- |
+| multi-slice tile | 6 426 launches, 985.8 | 3 213 launches, 913.7 |
+| wide GEMM (leftovers/tails) | 1 071 launches, 112.7 | 1 071 launches, 109.3 |
+| quantisers | 8 224 launches, 91.5 | 5 011 launches, 124.7 |
+| **whole dense stage** | **1 190.0** | **1 147.7 (1.04x)** |
+| whole pass | 4 066.9 | 3 988.9 |
+
+The quantiser grows 33 ms because a 256-row tile is quantised in one launch per tile instead of two,
+i.e. the same rows with half the launch parallelism; that eats a third of the 72 ms the GEMM gains.
+
+| check | 128-row (default) | 256-row knob on |
+| --- | --- | --- |
+| pp2048 chunk 512, median of 3 interleaved | 604.95 / 606.33 / 604.70 -> **604.95** | 611.40 / 610.22 / 608.94 -> **610.22** (+0.9 %) |
+| pass wall clock | 4.000 / 3.991 / 4.002 s | 3.958 / 3.966 / 3.974 s |
+| golden set, 24 steps | **4/4** | **4/4** token-identical |
+| `ctest -R '^ling3_air'` | 12/12 passed | **12/12 passed** (2 vision tests skipped) |
+| decode 32 steps, off / on | 19.41 tok/s | 19.45 tok/s (unchanged) |
+| same greedy token and text | `678`, "The" | `678`, "The" |
+
+**Reading.** Halving the dense weight traffic a second time is worth **1.04x**, not the 1.4x the lane
+asked for, and the difference from the 128-row landing (1.85x) says the first halving was already past
+the point where weight traffic is the limit. Three measured reasons:
+
+1. **The tile is now latency-bound, not traffic-bound.** The 2-K-sweep control (mode 8) moves exactly
+   the 128-row tile's bytes and still loses per token on six of seven shapes, so the per-block work --
+   16 slices serialised over four live accumulator sets, one 8 KB LDS tile and its barriers -- is what
+   the wider tile costs. The 16-column split (mode 7, 4 warps, 4 KB) recovers most of it (attn proj
+   1.01x instead of 0.87x), which is the same "fewer warps per block, more blocks per CU" effect the
+   128-row lane measured between its own splits.
+2. **Blocks per launch halve with the same per-SM occupancy.** The grid is `rows/32` blocks either way,
+   but each block now holds twice the work, so the launch's tail is a 256-row block instead of a
+   128-row one; at chunk 512 that is one tile per projection per chunk either way, which is why the
+   in-situ gain (1.04x) beats the bench's per-shape mix only on the wide-K shapes (ffn down, shexp
+   down) and loses on ffn gate/up and attn proj -- the two largest buckets of the stage.
+3. **The activation side did not get cheaper.** Each block still streams its own 256 rows x 256-code
+   activation block per fragment; doubling the rows doubles that per block, and the LDS-staged
+   activation tile that would cut it is not in this change.
+
+**Shipped state.** `LING3_GEMM_256` is opt-in and off by default; the 128-row tile stays the dense
+path (the 256-row tile is 0.78-0.87x per token on the gate/up and attn-proj buckets, which dominate).
+The measured better 256-row split is the **16-column / 4-warp** one, not the 32-column / 8-warp one the
+knob ships (bench 0.99-1.03x of the 128-row tile per token against 0.78-1.13x), but that variant was
+not measured in situ, so the knob keeps the configuration whose whole-pass numbers are above.
+
+**Where the dense stage's remaining 1 148-1 190 ms is.** Half of it is weight traffic that the L2/MALL
+already serves at ~970 GB/s in situ (the reason the first 128-row landing was 1.85x and not 4x), and
+the other half is the per-block serialisation this lane has now measured twice. The lever that is
+still unbuilt is the one that removes the *activation* re-reads instead of the weight ones: a
+LDS-staged activation tile (the `GemmTile2dKernel` shape, which lost at 32 rows because of its 16 KB
+LDS footprint, and which at 256 rows would amortise that footprint over eight times the work).
