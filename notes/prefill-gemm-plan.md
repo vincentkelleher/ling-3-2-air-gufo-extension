@@ -1012,3 +1012,34 @@ noise -- but giving the HIP translation unit the bench's optimisation level, or 
 insensitive to it. Everything else this task asked for is met: the accumulator half is gone,
 ffn gate/up is 3.33x (>= 2.4x), ffn down 1.69x and attn output 1.78x (>= 1.1x), and the small
 shapes are now 1.24x/1.44x wins instead of 0.52x/0.64x losses.
+
+## Four-slice 128-row tile at 4 blocks/CU: 433.8 -> 513.8 tok/s (2026-11-29)
+
+The eight 16-row slices per warp needed 192 VGPRs and spilled 1 104 bytes of scratch. Splitting them
+four ways over warps (4 slices, 32 accumulators per lane, 32 columns per block) over the same
+once-per-128-rows LDS weight tile, plus a `__launch_bounds__` hint and a staging primitive that keeps
+every thread of a wide block busy, gives **256 VGPR / 172 B scratch** in the bench build (192 / 588
+in the engine build) and makes every dense shape win, so the dispatcher covers them all (floor
+2048 -> 512 output rows).
+
+| shape (Q8_0, 128 tokens, median 3) | old tile | new tile | wide -> tile ms |
+| --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 1.99x | **3.33x** | 0.821 -> 0.247 |
+| ffn down 2560x6144 | 0.86x | **1.69x** | 0.691 -> 0.410 |
+| attn proj 4096x2560 | 1.61x | **2.53x** | 0.561 -> 0.222 |
+| attn output 2560x4096 | 0.92x | **1.78x** | 0.472 -> 0.265 |
+| shexp gate/up 768x2560 | 0.64x | **1.44x** | 0.145 -> 0.101 |
+| shexp down 2560x768 | 1.53x | **3.29x** | 0.161 -> 0.049 |
+| mla kv_a 576x2560 | 0.52x | **1.24x** | 0.113 -> 0.091 |
+
+| check | result |
+| --- | --- |
+| dense stage (in situ) | 3 011.5 -> **1 540.9 ms**; 1.85x vs the pre-128 base (2 847.6) |
+| pp2048, chunk 256, median 3 | 433.8 -> **513.8** (4.71 s per pass) |
+| golden / ctest / decode | 4/4 / 12/12 / 19.42-19.39 unchanged |
+| live :8080, 2 414-token prompt | **512.46** `prompt_tokens_per_second` |
+| deployed | install digest `1d1bb5b627f6` |
+
+Remaining pass at 4.71 s: dense ~1.54 s, routed experts ~1.35 s, tiled MLA ~0.95 s, the rest ~0.9 s.
+Next: a 512-row chunk (the expert traffic per token halves again; the chunk buffers are sized for
+`Engine::kPrefillChunkRows`).
