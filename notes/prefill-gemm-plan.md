@@ -1070,7 +1070,7 @@ cost another 267 MiB and still fit.
 | tiled MLA (event-timed) | — | 194.6 ms/pass x 5 = 0.973 s |
 | golden set, 24 steps | 4/4 | **4/4 token-identical** |
 | `ctest -R '^ling3_air'` | | **12/12 passed** (2 vision tests skipped) |
-| decode 32 steps x 3 | | 19.41 / 19.39 / 19.40 tok/s |
+| decode 32 steps x 3 | | 19.41 / 19.39 / 19.40 tok/s (live :8080 19.41-19.45) |
 | live :8080, 2 422-token prompt | 4835.8 ms, **500.6** tok/s | 4452.3 / 4467.3 ms, **544.0 / 542.2** tok/s |
 
 Live reads are `prompt_tokens_per_second` from `POST /v1/chat/completions` through the
@@ -1085,8 +1085,8 @@ and worth recording as a measured fact about the routed stage: doubling the rows
 MoE time, not 1x, so halving the pass count only recovers 18 % of that stage (1.515 -> 1.247 s) 
 instead of the ~50 % a weight-traffic model gives (1.515 -> 0.76 s, i.e. ~610 tok/s). The stage is
 per-row latency-bound, exactly as the standalone dot measurements said (0.6-2.3 TOPS against the
-53 TOPS matrix-core peak), and the pass composition now is dense ~1.54 s, routed 1.25 s, tiled MLA
-0.97 s, rest ~0.6 s of 4.35 s. Everything else stayed row-linear: MLA 0.973 s for 2 420 rows is
+53 TOPS matrix-core peak), and the pass composition now is dense ~1.54 s (carried over: 20 tiles of
+128 rows per prompt at either width), routed 1.25 s, tiled MLA 0.97 s, rest ~0.6 s of 4.35 s. Everything else stayed row-linear: MLA 0.973 s for 2 420 rows is
 the same per row as at 256, and decode is untouched (19.4 tok/s both widths, golden 4/4, 12/12).
 Extrapolating the same 1.65x-per-doubling: a 1024-row chunk would cut the routed stage to ~1.03 s,
 ~585 tok/s, for +267 MiB. That is the whole remaining headroom from width alone; the expert dot's
