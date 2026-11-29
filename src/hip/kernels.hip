@@ -2799,14 +2799,14 @@ void LaunchGemmVwmmaTileRows(const std::uint8_t* data, const std::int8_t* codes,
 /// `LaunchGemmVwmma`, but a block owns kGroups*16 output columns and a whole
 /// kRowTiles*16-row activation tile, so one staged weight block feeds kRowTiles 16-row
 /// MMA slices and a weight block is read once per tile instead of once per 32 tokens.
-/// Slices the batch into tile-row batches and leaves the tail to `LaunchGemmWide`;
-/// returns false for a storage or shape it does not stage, and the caller keeps
-/// `LaunchGemmWide` for those.
+/// Slices the batch into tile-row batches; the under-one-tile remainder is the 32-row
+/// `LaunchGemmWide`'s unless `tails` asks the tile for it (see below). Returns false for a
+/// storage or shape it does not stage, and the caller keeps `LaunchGemmWide` for those.
 template <int kGroups, int kWarpsPerGroup, int kPasses, int kRowTiles, int kMinBlocks>
 bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows,
                          std::size_t cols, const float* x_block, std::size_t batch,
                          std::size_t x_stride, float* y_block, std::size_t y_stride,
-                         hipStream_t stream, PreswzQ8_0 preswz) {
+                         hipStream_t stream, PreswzQ8_0 preswz, bool tails) {
   constexpr std::size_t kTileBatch = static_cast<std::size_t>(kRowTiles * kTileRows);
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
   // The multi-slice tiles win on every dense projection of this model (bench: 1.24-3.3x
@@ -2824,12 +2824,20 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
   const int x_int = static_cast<int>(x_stride);
   const int y_int = static_cast<int>(y_stride);
   std::size_t offset = 0;
-  for (; offset + kTileBatch <= batch; offset += kTileBatch) {
+  for (; offset < batch; offset += kTileBatch) {
+    const std::size_t slice = batch - offset < kTileBatch ? batch - offset : kTileBatch;
+    // `tails` runs a short last tile through the tile itself: the kernel predicates its
+    // rows and its stores, so a partial tile clamps into the prepared buffer and drops the
+    // rows past `batch`. The alternative is the 32-row wide tile, which re-reads the same
+    // weights for those rows and pays the integer dot for them.
+    if (!tails && slice < kTileBatch) {
+      break;
+    }
     const float* x = x_block + offset * x_stride;
     float* y = y_block + offset * y_stride;
-    // Quantize the whole tile immediately before its GEMM: same-stream ordering makes
-    // the dependency hold without a synchronisation, and the quantiser is per row.
-    const int tile_rows = static_cast<int>(kTileBatch);
+    // Quantize the tile immediately before its GEMM: same-stream ordering makes the
+    // dependency hold without a synchronisation, and the quantiser is per row.
+    const int tile_rows = static_cast<int>(slice);
     if (type == kQ8_0) {
       const dim3 quant_grid(static_cast<unsigned>((cols / 32 + 31) / 32),
                             static_cast<unsigned>(tile_rows));
@@ -2876,9 +2884,9 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
         break;
     }
   }
-  if (offset < batch) {
-    // Under one tile the 32-row wide tile is the better path (it is what the tile itself
-    // falls back to), so the tail is the wide GEMM's.
+  if (!tails && offset < batch) {
+    // Under one tile the 32-row wide tile is the better path, so the tail is the wide
+    // GEMM's (`LING3_GEMM_TAILS=0`).
     LaunchGemmWide(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
                    x_stride, y_block + offset * y_stride, y_stride, stream);
   }
@@ -2889,11 +2897,11 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
 bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const float* x_block, std::size_t batch,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
-                        hipStream_t stream, PreswzQ8_0 preswz) {
+                        hipStream_t stream, PreswzQ8_0 preswz, bool tails) {
   return LaunchGemmVwmmaRows<kGemm128Groups, kGemm128WarpsPerGroup, kGemm128Passes,
                              kGemm128RowTiles, kGemm128MinBlocks>(
       weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream,
-      preswz);
+      preswz, tails);
 }
 
 /// 256-row tile (LING3_GEMM_256): eight warps, sixteen 16-row slices, the same 32
@@ -2901,11 +2909,11 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
 bool LaunchGemmVwmma256(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const float* x_block, std::size_t batch,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
-                        hipStream_t stream, PreswzQ8_0 preswz) {
+                        hipStream_t stream, PreswzQ8_0 preswz, bool tails) {
   return LaunchGemmVwmmaRows<kGemm256Groups, kGemm256WarpsPerGroup, kGemm256Passes,
                              kGemm256RowTiles, kGemm256MinBlocks>(
       weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream,
-      preswz);
+      preswz, tails);
 }
 
 /// One scale per 32 values (the Q8_0 layout). The 256-value quantiser above is what the

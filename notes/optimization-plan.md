@@ -949,6 +949,57 @@ the same blocks. Both configurations produce the staged path's exact logits.
 | `ctest -R '^ling3_air'` | **12/12 passed** (vision + image_forward skipped) |
 | decode, steps 16 | **26.04 / 26.05 tok/s**, unchanged (the chunk path is `M > 1` only) |
 
+**Stage 2 landed behind its knob, off (`LING3_GEMM_TAILS`): +7.6 % when on, held on numerics.**
+
+The tile already predicates its rows and its stores, so the only thing keeping a chunk's
+under-one-tile remainder (2420 = 2 x 1024 + 256 + 116: the last 116 rows) on the 32-row wide tile
+was the launcher's slice policy. `LaunchGemmVwmmaRows` now runs that remainder through the tile
+as well when `tails` is set — a clamped A read and a dropped D store, no new kernel — so the
+whole chunk is one sequence of tiles.
+
+| measurement (pp2048, chunk 1024, preswz on, interleaved) | `TAILS=0` | `TAILS=1` | `TAILS=1` + `GEMM_256=1` |
+| --- | --- | --- | --- |
+| runs | 763.91 / 763.70 / 762.78 | **821.96 / 822.47 / 821.91** | 836.34 / 836.35 |
+| median | 763.70 tok/s | **821.96 tok/s** (+7.6 %) | 836.34 tok/s (+9.5 %) |
+| per pass | 3.169 s | **2.944 s** (−0.225 s) | 2.894 s (−0.275 s) |
+| chunk 512 | 737.87 | 794.17 | — |
+
+The 0.225 s matches the profile's 0.24 s tail bucket to within noise, i.e. the whole bucket was
+the last 116 rows paying a full weight read plus the integer dot for 4.8 % of the pass's rows.
+
+**Why it is off.** Moving those rows from the wide integer dot to the tile's per-32
+matrix-core fold changes the numbers by more than rounding, and the same disagreement is
+already in the shipped 128-row tile: on the same 2420-row prompt the argmax is **22.527**
+through the tile and **23.089** through the wide dot (`LING3_GEMM_128=0`), with `min` logit
+−10.706 vs −10.917. `TAILS=1` lands at the tile's value — it is exactly the shipped tile
+arithmetic, extended to 116 more rows — but it moves the *last* row of every chunked prefix,
+which is the row the perplexity tool scores, so the P1 harness reads it as a regression:
+
+| gate | `TAILS=0` | `TAILS=1` |
+| --- | --- | --- |
+| golden set, 24 tokens x 4 cases | 4/4 | **4/4** |
+| top-5 logits (2 420-row prefill) | 678=22.651 1921=17.495 3544=16.276 2496=15.455 1666=14.103 | 678=**22.527** 1921=**17.952** 3544=**16.787** 40=15.342 22371=14.589 |
+| perplexity, positions 24 | 3.13457 | 3.18200 (+0.047) |
+| `ctest -R '^ling3_air'` | 12/12 | 12/12 |
+| decode, steps 16 | 26.05 / 26.07 | 26.05 / 26.07 |
+
+So the knob ships off, and the item it exposes is the real one: **the tiled Q8_0 fold and the
+wide Q8_0 dot are not bit-equal** (they were never compared directly — the operator suite
+compares `LaunchGemm` against `LaunchGemmWide`, and the tiled GEMM only against the bench). The
+tile does two roundings per 32-code group (`d * int32`, then `* activation scale`); the wide
+kernel scales the exact integer sum once. Localising that (and re-running the tile-vs-wide
+ladder as an operator test) is the follow-up that unblocks +9.5 %.
+
+**Stage 3 (one quantisation per norm) not attempted in this box.** Two pieces are scoped and
+neither is a knob: (1) the prepared-activation buffers hold 256 rows (`kGemmTileBatch`) and the
+fused norm+quant has to fill a whole chunk (up to `Engine::kPrefillChunkRows` = 1024, so 8 MB of
+`g_gemm_q` plus 1 MB each of `g_gemm_s`/`g_gemm_s32`/`g_gemm_sum`), (2) the tile launcher needs a
+"activations already prepared at row offset" mode so `RmsNormQuant32` (D1's kernel, already in the
+tree) can serve `ssm_f_a/g_a/beta`, the MLA pair and `ffn_gate/up` without re-quantising. Every
+dense projection here is Q8_0, so one per-32 quantisation per norm covers all of them. Worth
+~0.09 s and ~7 000 of the pass's launches; the ~10 launches that remain per chunk are the MoE's
+per-256 expert quantisation, which is a different buffer and a different granularity.
+
 ### P3 — 32-row expert bucket tile + 2 048-row chunk
 
 **Expected: 1 150 → 1 300–1 450 tok/s (saves ~0.30–0.40 s).**

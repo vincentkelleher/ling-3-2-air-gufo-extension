@@ -1892,6 +1892,16 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // shapes it does not win keep the 128-row tile.
   const char* gemm_256_env = std::getenv("LING3_GEMM_256");
   const bool gemm_256 = gemm_256_env != nullptr && gemm_256_env[0] == '1';
+  // LING3_GEMM_TAILS=1 runs a chunk's under-one-tile remainder through the tile as well: the
+  // kernel already predicates its rows and stores, so a partial tile is a clamped read and a
+  // dropped store, where the 32-row wide GEMM re-reads every weight block for those rows and
+  // pays the integer dot. Worth +7.6 % on pp2048 (822 vs 764 tok/s), but it moves the last
+  // rows of a chunk from the wide integer dot to the tile's per-32 matrix-core fold, and the
+  // two disagree by more than rounding (the same disagreement the 128-row tile has had since
+  // it landed: top-5 argmax 22.527 tiled vs 23.089 wide, golden 4/4 either way,
+  // perplexity +0.047 one way). Held off until that fold difference is localised.
+  const char* gemm_tails_env = std::getenv("LING3_GEMM_TAILS");
+  const bool gemm_tails = gemm_tails_env != nullptr && gemm_tails_env[0] == '1';
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
@@ -1915,11 +1925,13 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       }
     }
     if (gemm_256 && hip::LaunchGemmVwmma256(matrix, type, rows, cols, x, batch, x_stride,
-                                           y, y_stride, chunk_stream, preswz)) {
+                                           y, y_stride, chunk_stream, preswz,
+                                           gemm_tails)) {
       return;
     }
     if (gemm_128 && hip::LaunchGemmVwmma128(matrix, type, rows, cols, x, batch, x_stride,
-                                           y, y_stride, chunk_stream, preswz)) {
+                                           y, y_stride, chunk_stream, preswz,
+                                           gemm_tails)) {
       return;
     }
     if (gemm_wmma && hip::LaunchGemmVwmma(matrix, type, rows, cols, x, batch, x_stride, y,
