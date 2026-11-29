@@ -194,3 +194,122 @@ and would put the gate under 1.2 ms. Until the packing is validated the 2.1x is
 a ceiling, not a result: integrate nothing from this line yet, and keep the
 down-matrix lane fix (`LING3_DOWN_SPREAD`) as the next *safe* step since it
 touches only the existing, already-validated dot.
+
+## Results: the wave32 IU8 fragment map, and a correct tiled GEMM (2026-11-29, lane d56d2bd2)
+
+The packing is **resolved and verified**. It was not a permutation guess away: the
+wave32 IU8 operand space is asymmetric, only half of A's lanes carry data, and
+`neg_a`/`neg_b` are not negations.
+
+**Method.** `tools/wmma_iu8_layout_probe.hip` extracts the map with no assumption
+about it, using only facts that hold for any 16x16x16 integer product: (i) a
+one-hot byte in one operand with the other operand all ones lights the D elements
+of exactly one operand row/column, so equal lit sets identify slots that share a
+row/column; (ii) for a one-hot B byte, D carries the A byte with the same k, so
+writing the bitplanes of the A slot index into A recovers, for every D element,
+which A slot fed it. That yields the rows, the columns, the k correspondence and
+the D map in one pass, and then a random signed x signed product checks itself
+against a scalar reference.
+
+**The map on gfx1151** (operand space is 4 dwords = 16 int8 per lane):
+
+| operand | layout |
+| --- | --- |
+| A, 16 rows x 16 k, signed | row r lives in lane `2r` for r < 8 and `2r + 1` for r >= 8; that lane's 16 bytes are k 0..15. The other 16 lanes are dead (256 of 512 slots unused). |
+| B, 16 cols x 16 k, signed | column c lives in lanes `c` and `c + 16`, 16 bytes = k 0..15 (2x replication, which is why 512 operand bytes carry a 256-value matrix). |
+| D, 8 int32 per lane | `(lane L, dword d)` = row `d + 8*(L/16)`, column `L % 16`. |
+| signs | `neg_a` / `neg_b` select each operand's **signedness**, they do not negate: both false is unsigned x unsigned, both true is signed x signed. Ignoring this alone is worth O(1e3) on int8 activations. |
+
+`A(lane 0, byte 0) x B(lane 0, byte 0) = D(0,0)` and byte j is k j on both sides,
+so the k order is the identity inside a group; what the previous lane could not
+guess was the *lane* map, not the byte order.
+
+**Everything else in the previous bench kernel was also wrong**, which is why the
+map alone did not fix it. Four defects, all found by tests that can fail:
+
+1. the activation fragment was addressed at `16*t` inside the block instead of
+   `256*b + 16*t`, so every K block re-read block 0's codes;
+2. the staging pointer used the consuming lane's weight row instead of the
+   staging lane's;
+3. the launcher ran `kThreads` (8 warps) where the kernel accounts for
+   `kWmmaWarps` (4), so warps 4-7 read out-of-bounds LDS and overwrote the next
+   block's output columns;
+4. `__syncwarp()` is a convergence intrinsic, not a memory fence, so the compiler
+   could move the double-buffered LDS stores across it (the staging now uses
+   `__syncthreads()`; a Q6_K 210-byte block also puts the group scales at a
+   non-4-byte-aligned address for odd block indices, so they are read as bytes).
+
+Defects 1, 2 and 4 were invisible while the self test used constant activations
+and one block; the self test now sweeps block count, column tiles, expert count
+and row count with row- and k-dependent activations and distinct per-group and
+per-block scales.
+
+**Self test (`egbench selftest`), all passing:**
+
+| check | result |
+| --- | --- |
+| (a) all-ones 16x16x16 tile | 256/256 D elements = 16, tile sum 4096 |
+| (b) one A byte x one B byte, 4 spots incl. row 9 and 15 | exactly one D element lit, at the expected (row, col) |
+| (c) random signed x signed 16x16x16 vs scalar reference | max abs diff **0** |
+| (d) LDS staging + swizzle round trip vs the reference Q6_K decode | 0/4096 centred codes wrong |
+| (e) the real kernel, K in {256, 512, 768, 2560}, N in {64, 128, 256}, up to 3 experts and 2 rows | 0/2688 outputs wrong (exact) |
+
+**(c) against the engine dot in the full bench**, 200 buckets, medians of 5,
+scale applied after the integer accumulation exactly as the engine dot does it:
+
+| matrix | max abs diff vs engine (mix32) | max rel | full row 0 (2560 columns) | vs exact double reference |
+| --- | --- | --- | --- | --- |
+| gate Q4_K | 4.6e+00 | 8.0e+00 | 7.9e+00 | **7.9e-06** |
+| up Q6_K | 9.2e-05 | 2.6e-06 | 1.1e-04 | 6.4e-05 |
+| down Q6_K | 4.6e-05 | 2.2e-06 | 6.1e-05 | 4.4e-05 |
+
+The Q4_K row is the engine's own float accumulation, not this path: against the
+exact double evaluation of the same formula the tiled GEMM is at 7.9e-06 while
+the engine dot is at 4.6e+00 (that is the "5e-1 %-scale on Q4_K, |value| ~ 1e3"
+already noted above, i.e. the *engine* is the less accurate one here). Bit
+equality is therefore not the criterion and is not achieved; agreement at
+1e-5 relative is, and it holds for both quants and for 1..32 rows per bucket.
+
+**Re-measured table** (200 buckets, medians of 5, ms, GB/s of weight reads):
+
+| rows/bucket | gate dot | gate wmma | up dot | up wmma | down dot | down wmma |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | **1.324** (167) | 2.210 (100) | 2.797 (116) | **1.546** (210) | 8.732 (38) | **1.510** (217) |
+| 2 | **1.586** (140) | 2.212 (100) | 3.214 (101) | **1.534** (212) | 10.043 (33) | **1.529** (214) |
+| 4 | **1.760** (126) | 2.234 (99) | 4.283 (76) | **1.551** (211) | 12.998 (25) | **1.551** (211) |
+| 8 | 2.924 (76) | **2.234** (99) | 8.512 (38) | **1.555** (209) | 25.533 (13) | **1.608** (204) |
+| 16 | 5.400 (41) | **2.216** (100) | 17.399 (19) | **1.584** (205) | 50.622 (7) | **1.681** (195) |
+| 32 | 10.535 (21) | 11.275 (20) | 36.730 (9) | **1.915** (169) | 100.979 (3) | **2.321** (141) |
+| **mix32** | **1.331** (166) | 2.214 (100) | 2.907 (112) | **1.522** (213) | 9.069 (36) | **1.506** (218) |
+
+Changes against the previous table: `down` is 1.51 ms at mix32 (not 1.91) and
+`up` 1.52 (not 2.05) -- the correct kernel is *faster* than the broken one,
+because it reads one 16-byte weight quad per lane per mma instead of two
+2-dword loads, and the Q4_K gate no longer collapses at 32 rows (11.3 ms
+against 2.995 before, 0.93x of the dot instead of 0.28x). The gate still loses
+to the dot up to 16 rows (crossover now between 4 and 8 rows, from the table:
+dot 1.76 at 4, 2.92 at 8, tiled flat at 2.22) -- the Q4_K LDS staging and the
+per-group `Q4ScaleMin` remain the cost to attack, and Q4_K still pays the
+`dmin*m*sum(q)` term with a per-group activation-sum read that Q6_K does not
+need (centring the Q6_K codes at 32 in the staging step cancels it).
+
+**Expert stage at the real chunk-32 bucket mix**: dot 1.331 + 2.907 + 9.069 =
+**13.31 ms** per pass -> tiled 2.214 + 1.522 + 1.506 = **5.24 ms**, but only if
+the gate is switched too. With the gate left on the dot (its measured
+crossover), up + down go 11.98 -> 3.03 ms and the expert stage becomes
+**4.36 ms**, i.e. **3.05x** on the two Q6_K matrices and 13.31 -> 4.36 ms
+(**3.05x**) on the whole stage. Against the previous note's 13.3 -> 6.2 ms
+ceiling, the corrected kernel does better: 13.3 -> 4.4 ms.
+
+**Next: integrate** (not done in this lane -- the work above used the clock, and
+a half-integrated dispatch is worse than none):
+1. `src/hip/moe.hip` / the kernel dispatch: call the tiled GEMM for `down` (Q6_K)
+   and `up` (Q6_K) whenever the bucket has >= 1 row, keep `DotRowPreGroup*` for
+   `gate` (Q4_K) below 6 rows, all behind `LING3_WMMA_MOE=1`.
+2. Prerequisites the kernel needs from the engine: the activation tile already
+   in the `q8` layout it reads (row-major int8, `256*b + 16*t` addressing), the
+   per-(row, block) activation scales, and `out_rows` a multiple of 16 (768 and
+   2560 both are); the kernel launches `kWmmaWarps` (4) warps per block, not 8.
+3. Then the acceptance set: operator grouped checks vs per-row, golden 4/4,
+   `ctest -R '^ling3_air'`, and pp2048 median of 3 at chunk 32 against the
+   current 71.9 tok/s, with decode unchanged at 19.6-19.9.
