@@ -813,3 +813,28 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
   arithmetic ceiling. The binding constraint is whichever is smaller, per stage.
 - Expert table per chunk: 512 experts × per-expert bytes; at 1 024-row chunks it is read once per
   pass (3 passes), at 2 048 once per pass (1.18 passes) *if* buckets stay inside one 16-row tile.
+
+#### D4 iteration 2 results (recovered from the lane's build tree)
+
+The third block-42 defect, localised with a float64 reference of one MTP forward
+(`tools/mtp_reference.py`, own Q4_0/Q8_0/F32 dequantisers, stage dumps gated by
+`LING3_MTP_DUMP=<dir>`): `LaunchGemvExperts`' storage switch had **no `kQ4_0` case**, so block 42's
+routed FFN launched no kernel and read stale scratch. One `case kQ4_0:` fixes it; the reference then
+matches every stage at positions 25-27 and both argmaxes agree.
+
+| measurement | before | after |
+| --- | --- | --- |
+| probe agreement | 1/16 (KL 5.58) | **15/16 (94 %), KL 0.176 bits** |
+| three 64-token engine probes | 8/182 (4.4 %) | **168/189 (88.9 %)** |
+| same three over HTTP | — | **75/116 (64.7 %)** |
+| 32-token speculative loop | mismatched | **16/16**, greedy tokens and logits delta 0 |
+| plain decode | 26.2 | 26.2 (unchanged) |
+| spec-on rate | 7.1 | **12.3-14.7 HTTP, 14.3 loop** (still ~2x slower than plain) |
+
+Golden 4/4, ctest 10 passed + 2 vision skips, `ling3_air_mtp_test` 0 failures. MTP stays opt-in.
+
+Open: the HTTP spec-on completion is byte-identical to spec-off for 1 of 3 prompts only (the engine
+loop is exact), so the runner's speculative bookkeeping is not yet proven through the served path;
+and the verify path still pays the 155 MB snapshot pair plus two trunk re-feeds, which is why 89 %
+acceptance does not beat plain decode. Stage 3's cheap form was implemented, measured to break byte
+identity (loop diverges at token 25, max logit delta 30.5) and reverted.

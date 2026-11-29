@@ -318,6 +318,23 @@ int main(int argc, char** argv) {
       }
       const std::int32_t truth = engine->Argmax();
       engine->ReadLogits(trunk_row.data());
+      // `LING3_MTP_DUMP` also records the trunk's own row, so `tools/mtp_reference.py` can
+      // say whether the mathematically correct block would have picked the trunk's token
+      // (the head's inherent ceiling) or whether the engine's draft is the only one astray.
+      if (const char* dump_dir = std::getenv("LING3_MTP_DUMP")) {
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/mtp_%05u_trunk_logits.bin", dump_dir,
+                      position);
+        if (FILE* file = std::fopen(path, "wb")) {
+          std::fwrite(trunk_row.data(), sizeof(float), trunk_row.size(), file);
+          std::fclose(file);
+        }
+        std::snprintf(path, sizeof(path), "%s/mtp_%05u_tokens.txt", dump_dir, position);
+        if (FILE* file = std::fopen(path, "w")) {
+          std::fprintf(file, "current %d\ntrunk %d\ndraft %d\n", current, truth, draft);
+          std::fclose(file);
+        }
+      }
       const auto trunk_top = TopK(trunk_row, 5);
       const auto draft_top = TopK(draft_row, 5);
       std::size_t overlap = 0;

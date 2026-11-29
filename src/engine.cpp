@@ -56,6 +56,27 @@ int RawType(core::GgmlType type) {
 
 
 namespace {
+/// Writes one block-42 intermediate of one `ForwardMtp` call, so a float64 reference of the
+/// MTP block can be diffed stage by stage. Debug only, gated by `LING3_MTP_DUMP=<dir>`;
+/// every dump synchronises the stream. The stage names and shapes are the reference's
+/// (`tools/mtp_reference.py`) and a `mtp_<position>_meta.txt` sits next to them.
+void DumpMtpStage(const std::string& dir, std::uint32_t position, const char* stage,
+                  const void* device, std::size_t bytes, hipStream_t stream) {
+  if (dir.empty()) {
+    return;
+  }
+  hipStreamSynchronize(stream);
+  std::vector<std::uint8_t> host(bytes);
+  hipMemcpy(host.data(), device, bytes, hipMemcpyDeviceToHost);
+  char path[512];
+  std::snprintf(path, sizeof(path), "%s/mtp_%05u_%s.bin", dir.c_str(), position,
+                stage);
+  if (FILE* file = std::fopen(path, "wb")) {
+    std::fwrite(host.data(), 1, host.size(), file);
+    std::fclose(file);
+  }
+}
+
 /// Writes the per-row inputs of the KDA delta step, so the batched and per-token paths can
 /// be compared where their state first differs. Debug only, gated by LING3_STATE_TAG.
 void DumpKdaInputs(const char* tag, const float* qn, const float* kn, const float* cv,
@@ -248,6 +269,11 @@ struct Engine::Impl {
   /// `[kMaxChunk][2 * n_embd]` rows of `[enorm(embedding), hnorm(hidden)]`: the `eh_proj`
   /// input, in the order the reference's `concat(e_norm, h_norm)` produces.
   float* mtp_zip{nullptr};
+  /// `LING3_MTP_DUMP=<dir>`: stage dumps of block 42 for the numerical reference.
+  std::string mtp_dump_dir;
+  /// Set only around `WarmMtpRows` from `ForwardMtp`, so the trunk's own warm rows are not
+  /// written over the MTP sample's files.
+  bool mtp_dump_active{false};
 
   /// A dense Q8_0 tensor repacked once at load into a structure of arrays: all per-block
   /// fp16 scales in one array and all 32-byte code blocks at a 32-byte stride, so a decode
@@ -326,6 +352,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   m.options = options;
   if (const char* rope = std::getenv("LING3_ROPE")) {
     m.rope_neox = std::string(rope) != "interleaved";
+  }
+  if (const char* mtp_dump = std::getenv("LING3_MTP_DUMP")) {
+    m.mtp_dump_dir = mtp_dump;
   }
   m.weights = weights;
 
@@ -2293,10 +2322,18 @@ void Engine::WarmMtpRows(std::size_t rows, std::uint32_t position0, float* eh_ou
   hip::LaunchRmsNormRows(m.bk, kv_row,
                          static_cast<const float*>(dev(layer.mla_kv_a_norm)), m.bk,
                          kv_row, rows, latent, c.rms_eps, stream);
+  if (m.mtp_dump_active && rows == 1) {
+    DumpMtpStage(m.mtp_dump_dir, position0, "kv_norm", m.bk, kv_row * sizeof(float),
+                 stream);
+  }
   for (std::size_t row = 0; row < rows; ++row) {
     hip::LaunchRope(m.bk + row * kv_row + latent, 1, c.n_rot, c.n_rot,
                     position0 + static_cast<std::uint32_t>(row), c.rope_freq_base,
                     m.rope_neox, stream);
+  }
+  if (m.mtp_dump_active && rows == 1) {
+    DumpMtpStage(m.mtp_dump_dir, position0, "kv_rope", m.bk, kv_row * sizeof(float),
+                 stream);
   }
   hip::LaunchMlaAppendRows(m.bk, kv_row, m.bk + latent, kv_row, m.mla_cache[c.n_layer],
                            position0, rows, latent, c.n_rot, stream);
@@ -2321,17 +2358,51 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
   // restores. The row append and the `eh_proj`/`attn_norm` prologue are shared with the
   // trunk-side warm (WarmMtpRows), so the block's residual input lands in m.x and its
   // normalised form in m.h.
+  // `LING3_MTP_DUMP=<dir>`: one file per stage of this call, named by the row's position,
+  // for `tools/mtp_reference.py`. The dump drives its own synchronisation, so it cannot
+  // change the numbers `State` records (the probe's own stages are unchanged either way).
+  const bool dump = !m.mtp_dump_dir.empty();
+  auto dump_stage = [&](const char* stage, const void* device, std::size_t bytes) {
+    DumpMtpStage(m.mtp_dump_dir, position, stage, device, bytes, stream);
+  };
+  if (dump) {
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/mtp_%05u_meta.txt", m.mtp_dump_dir.c_str(),
+                  position);
+    if (FILE* file = std::fopen(path, "w")) {
+      std::fprintf(file,
+                   "token %d\nposition %u\nn_embd %zu\nheads %zu\nlatent %zu\n"
+                   "n_rot %zu\nkv_row %zu\nn_expert %zu\nn_ff_exp %zu\nn_vocab %zu\n"
+                   "eps %.9g\n",
+                   token, position, n_embd, heads, static_cast<std::size_t>(c.n_lora_kv),
+                   static_cast<std::size_t>(c.n_rot),
+                   static_cast<std::size_t>(c.n_lora_kv + c.n_rot),
+                   static_cast<std::size_t>(c.n_expert),
+                   static_cast<std::size_t>(c.n_ff_exp),
+                   static_cast<std::size_t>(c.n_vocab), eps);
+      std::fclose(file);
+    }
+  }
+
   hipMemcpyAsync(m.attn_out, m.h, n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream);
   hip::LaunchEmbeddingRow(dev(weights.token_embd), RawType(weights.token_embd.type),
                           c.n_vocab, n_embd, token, m.mtp_zip, stream);
+  dump_stage("hidden_in", m.attn_out, n_embd * sizeof(float));
+  dump_stage("embed", m.mtp_zip, n_embd * sizeof(float));
   hip::LaunchRmsNormRows(m.attn_out, n_embd,
                          static_cast<const float*>(dev(layer.nextn_hnorm)),
                          m.mtp_zip + n_embd, 2 * n_embd, 1, n_embd, eps, stream);
+  m.mtp_dump_active = dump;
   WarmMtpRows(1, position, m.x, m.h);
+  m.mtp_dump_active = false;
+  dump_stage("zip", m.mtp_zip, 2 * n_embd * sizeof(float));
+  dump_stage("eh_proj", m.x, n_embd * sizeof(float));
+  dump_stage("attn_norm", m.h, n_embd * sizeof(float));
 
   // Same MLA block as the trunk, on block 42's own weights and cache.
   hip::LaunchGemv(dev(layer.mla_q), Storage(layer.mla_q.type),
                   heads * c.n_head_dim_mla, n_embd, m.h, m.q, stream);
+  dump_stage("q", m.q, heads * c.n_head_dim_mla * sizeof(float));
   hip::LaunchSplitQ(m.q, m.qn, m.q_pe, heads, c.NopeDim(), c.n_rot, stream);
   hip::LaunchRope(m.q_pe, heads, c.n_rot, c.n_rot, position, c.rope_freq_base,
                   m.rope_neox, stream);
@@ -2340,19 +2411,30 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
   hip::LaunchMlaAbsorbQ(m.qn, m.k_absorb[c.n_layer], m.q_abs, heads, stream);
   hip::LaunchMlaScores(m.q_abs, m.q_pe, m.mla_cache[c.n_layer], heads, position + 1,
                        m.scores, stream);
+  dump_stage("q_nope", m.qn, heads * c.NopeDim() * sizeof(float));
+  dump_stage("q_rope", m.q_pe, heads * c.n_rot * sizeof(float));
+  dump_stage("gate_pre", m.beta_pre, heads * sizeof(float));
+  dump_stage("q_abs", m.q_abs, heads * c.n_lora_kv * sizeof(float));
+  dump_stage("scores", m.scores, heads * (position + 1) * sizeof(float));
   hip::LaunchMlaSoftmax(m.scores, heads, position + 1, stream);
+  dump_stage("probs", m.scores, heads * (position + 1) * sizeof(float));
   hip::LaunchMlaLatentSum(m.scores, m.mla_cache[c.n_layer], heads, position + 1,
                           m.latent, stream);
+  dump_stage("latent", m.latent, heads * c.n_lora_kv * sizeof(float));
   hip::LaunchMlaValueAbsorb(m.latent, m.v_absorb[c.n_layer], m.beta_pre, m.mla_out,
                             heads, stream);
+  dump_stage("mla_out", m.mla_out, v_dim * sizeof(float));
   hip::LaunchGemv(dev(layer.mla_out), Storage(layer.mla_out.type), n_embd, v_dim,
                   m.mla_out, m.attn_out, stream);
+  dump_stage("attn_out", m.attn_out, n_embd * sizeof(float));
 
   hip::LaunchAxpy(m.x, m.attn_out, 1.0f, n_embd, stream);
   hipMemcpyAsync(m.ffn_inp, m.x, n_embd * sizeof(float), hipMemcpyDeviceToDevice,
                  stream);
   hip::LaunchRmsNorm(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
                      m.ffn_h, 1, n_embd, eps, stream);
+  dump_stage("x_resid", m.x, n_embd * sizeof(float));
+  dump_stage("ffn_norm", m.ffn_h, n_embd * sizeof(float));
   hip::LaunchGemv(dev(layer.gate_inp), Storage(layer.gate_inp.type), c.n_expert,
                   n_embd, m.ffn_h, m.moe_logits, stream);
   hip::LaunchRouterSelect(m.moe_logits,
@@ -2360,23 +2442,38 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
                           c.n_expert, c.n_group, c.n_group_used, c.n_expert_used,
                           c.expert_weights_scale, m.moe_ids, m.moe_weights, 1,
                           c.n_expert, stream);
+  dump_stage("moe_logits", m.moe_logits, c.n_expert * sizeof(float));
+  dump_stage("moe_ids", m.moe_ids, c.n_expert_used * sizeof(std::int32_t));
+  dump_stage("moe_weights", m.moe_weights, c.n_expert_used * sizeof(float));
   hip::LaunchMoeGather(dev(layer.gate_exps), Storage(layer.gate_exps.type),
                        dev(layer.up_exps), Storage(layer.up_exps.type),
                        dev(layer.down_exps), Storage(layer.down_exps.type), n_embd,
                        c.n_ff_exp, m.ffn_h, m.moe_ids, m.moe_weights,
                        c.n_expert_used, m.x, m.expert_gate, m.expert_up,
                        m.expert_down, m.moe_q8, m.moe_scale, m.moe_sums, stream);
+  dump_stage("expert_gate", m.expert_gate,
+             c.n_expert_used * c.n_ff_exp * sizeof(float));
+  dump_stage("expert_up", m.expert_up, c.n_expert_used * c.n_ff_exp * sizeof(float));
+  dump_stage("expert_down", m.expert_down, c.n_expert_used * n_embd * sizeof(float));
+  dump_stage("x_moe", m.x, n_embd * sizeof(float));
   hip::LaunchFfn(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
                  dev(layer.up_shexp), Storage(layer.up_shexp.type),
                  dev(layer.down_shexp), Storage(layer.down_shexp.type), n_embd,
                  c.n_ff_shexp, m.ffn_h, 1.0f, m.x, m.expert_gate, m.expert_up,
                  m.expert_down, stream);
+  dump_stage("x_ffn", m.x, n_embd * sizeof(float));
 
   hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.nextn_shared_head_norm)),
                      m.h, 1, n_embd, eps, stream);
+  dump_stage("head_norm", m.h, n_embd * sizeof(float));
   hip::LaunchGemv(dev(weights.output), Storage(weights.output.type), c.n_vocab,
                   n_embd, m.h, m.logits, stream);
   hip::LaunchArgmax(m.logits, c.n_vocab, m.argmax, stream);
+  dump_stage("logits", m.logits, c.n_vocab * sizeof(float));
+  dump_stage("kv_row", m.mla_cache[c.n_layer],
+             static_cast<std::size_t>(position + 1) * (c.n_lora_kv + c.n_rot) *
+                 sizeof(float));
+  dump_stage("base_hidden", m.base_hidden, n_embd * sizeof(float));
   const hipError_t status = hipStreamSynchronize(stream);
 
   if (status != hipSuccess) {
