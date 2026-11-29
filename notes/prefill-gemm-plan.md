@@ -84,3 +84,113 @@ commit it early.
 **Next:** a tiled WMMA iu8 expert GEMM (16x16x16) with LDS-staged, on-the-fly dequantised Q4_K/Q6_K
 weight tiles, measured on the same shapes against the 53 TOPS peak, plus the down-matrix lane fix in
 the existing float dot (reduction order changes, so it needs the golden/top-k check, not bit-equality).
+
+## Results: tiled WMMA iu8 expert GEMM measured (2026-11-29, lane 8d67107f)
+
+Harness: `tools/expert_gemm_bench.hip` (committed, standalone hipcc, no engine
+dependency). Two kernels over the same synthetic-but-format-valid data and the
+same bucket list: the engine's grouped float dot (`DotRowPreGroupQ4K2/Q6K2`
+copied verbatim from `src/hip/kernels.hip`, one warp per (expert, output row),
+pairs batched 4/2/1) and the tiled kernel (16x16x16 int8 matrix cores, weight
+codes dequantised on the fly into double-buffered XOR-swizzled LDS tiles, the
+engine dot's per-(block, group) float scale applied after the integer
+accumulation). Run: `hipcc -O3 --offload-arch=gfx1151 tools/expert_gemm_bench.hip
+-o egbench`, then `egbench <buckets> <rows|mix32|mix256> <reps>`; `egbench
+selftest` runs the fragment probes.
+
+**Shapes verified from the pinned GGUF** (parsed the tensor table, `dim0 = K`,
+`dim1 = N`, `dim2 = experts`) -- and one correction to the earlier note:
+`ffn_up_exps` is **Q6_K**, not Q4_K, which is why up costs 2x gate at the same
+shape:
+
+| tensor | type | N | K | bytes/row | MB/expert |
+| --- | --- | --- | --- | --- | --- |
+| ffn_gate_exps | Q4_K | 768 | 2560 | 1440 | 1.106 |
+| ffn_up_exps | **Q6_K** | 768 | 2560 | 2100 | 1.613 |
+| ffn_down_exps | Q6_K | 2560 | 768 | 630 | 1.613 |
+
+**Baseline reproduction.** The standalone engine dot over 200 active buckets at
+the chunk-32 mix (72 % of buckets 1 pair, 28 % 2 pairs, mean 1.28) measures
+gate 1.337 ms, up 2.899 ms, down 9.062 ms -- against the in-situ per-pass costs
+in this note (1.40 / 2.99 / 9.22). The harness is measuring the engine's kernel,
+not a re-derivation.
+
+**Row sweep, 200 buckets, medians of 3, paired repeats** (ms; GB/s of weight
+reads in brackets):
+
+| rows/bucket | gate dot | gate wmma | up dot | up wmma | down dot | down wmma |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1.327 (167) | 2.268 (98) | 2.802 (116) | **2.050** (158) | 8.732 (37) | **1.911** (172) |
+| 2 | 1.597 (139) | 2.260 (98) | 3.193 (102) | 2.053 (158) | 10.046 (33) | 1.916 (171) |
+| 4 | 1.760 (126) | 2.261 (98) | 4.283 (76) | 2.057 (158) | 13.001 (25) | 1.938 (169) |
+| 8 | 2.900 (76) | 2.278 (97) | 8.580 (38) | 2.113 (154) | 25.514 (13) | 1.960 (167) |
+| 16 | 5.430 (41) | 2.312 (96) | 17.424 (19) | 2.116 (153) | 50.599 (6) | 2.033 (161) |
+| 32 | 10.541 (21) | 2.995 (74) | 36.679 (9) | 2.924 (111) | 100.895 (3) | 2.828 (116) |
+| **mix32** | **1.337 (165)** | 2.247 (98) | 2.899 (112) | **2.054 (158)** | 9.062 (36) | **1.914 (171)** |
+
+The tiled GEMM is flat in bucket size up to 16 rows (it is weight-traffic bound:
+every bucket reads its expert matrix once whatever its row count), while the dot
+grows linearly in pairs. Crossover, plotted from the table: **gate** at ~6 rows
+per bucket (dot 1.76 ms at 4 rows, 2.90 at 8, tiled flat at 2.26); **up** at 1
+row (the dot is already slower at one pair); **down** at 1 row and by a factor of
+4.6 there. TOPS is never the limit: the best number in the table is 8.9 int8
+TOPS (down, 32 rows) against the 53 TOPS matrix-core peak, because every column
+runs at 36-172 GB/s of weight reads, not at the instruction limit.
+
+**ISA evidence.** `hipcc -O3 --offload-arch=gfx1151 -x hip -S --cuda-device-only`
+on the bench emits **97** `v_wmma_i32_16x16x16_iu8`; the inner loop of
+`WmmaExpertGemmKernel` holds one per 16-deep K step, back to back with
+`ds_read_b32` for the LDS tile and the A-fragment loads. The wave32 form is
+reached through `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(neg_a, a, neg_b, b,
+c, clamp)` -- there is no `_w64` builtin on this target; the builtin takes
+`v4i32` for each source and `v8i32` for the accumulator, i.e. **16 bytes per lane
+of operand space for a 16x16 int8 matrix**, twice what the values need.
+
+**Numerics: the engine path matches, the tiled path does not (open).** The engine
+dot in the harness reproduces an exact double-precision evaluation of its own
+formula to 2-3e-5 (Q6_K up/down) and to ~5e-1 %-scale on Q4_K (large absolute
+values, |value| ~ 1e3), so the data generation, the activation quantisation and
+the reference are right. The tiled result is off by O(1e3): the fragment packing
+below is *not* yet the hardware's, so the timings above are a throughput ceiling,
+not an integrable kernel. Do not claim bit-equality (or any equality) for this
+path yet, and do not claim the golden set would survive.
+
+What the probes (kept in `egbench selftest`) do establish about the gfx1151
+wave32 IU8 fragment map, because they cost a lane a full iteration last time:
+
+- With all 16 operand bytes per lane set to 1 on both sides, every D element is
+  **16**, and D is 8 int32 per lane with `row = dword + 8*(lane/16)`,
+  `col = lane % 16` (a single A value lights exactly one D row = 16 positions,
+  a single B value lights exactly one D column half = 8 positions).
+- A: only lanes `{0,2,4,...,14}` and `{17,19,...,31}` contribute, one 16-byte
+  lane per row (16 rows), and a lane's 16 bytes behave as 16 consecutive
+  elements of that row: `A(lane 0, byte 0) x B(lane 0, byte 0)` gives exactly
+  `D[0][0] = 1`, and no other byte of lane 0 matches B's byte 0.
+- Rows fed by lanes 0-14 see only B lanes 0-15, rows fed by lanes 17-31 see only
+  B lanes 16-31, so the operand space carries a 16-row x 32-deep int8 window
+  while each row still accumulates 16 terms.
+- The mapping is *not* the obvious wave64 layout (lane -> row, 8 bytes per lane):
+  the natural guesses `lane/2 -> row, k = 8*(lane%2) + j` and "one int8 per
+  16-bit slot" are both excluded by the probes above.
+
+So the next step on this line is small and concrete: finish the packing with
+`egbench selftest` (it prints the D positions lit by every one-hot A lane, every
+one-hot B lane, and the A/B k-matches), then re-run the table. Everything else
+in the harness -- shapes, baseline, bucket model, LDS staging, scale
+application, timing -- is in place.
+
+**Verdict so far.** A tiled WMMA iu8 expert GEMM is worth integrating *if the
+gate's staging cost is fixed*: at the real chunk-32 bucket distribution it takes
+the three matrices from 13.3 ms to 6.2 ms (**2.1x** on the expert stage), because
+it takes `down` from 9.06 to 1.91 ms (**4.7x**, the lane-starvation fix without
+touching the float dot at all) and `up` from 2.90 to 2.05 ms (**1.4x**), while
+the **gate regresses to 0.59x** (2.25 ms against 1.34, only 98 GB/s where the
+unmodified dot already reaches 165 GB/s). The gate is not bandwidth bound: it
+runs the same 10 K-blocks per row as `up` on 30 % fewer bytes and is 10 % slower,
+so the Q4_K LDS staging (`16` dword stores + 16 loads per lane per 256-block,
+plus a per-group `Q4ScaleMin`) is the cost to attack -- a 32-deep mma, if the
+packing confirms one, halves both the mma count and that per-group scaling work
+and would put the gate under 1.2 ms. Until the packing is validated the 2.1x is
+a ceiling, not a result: integrate nothing from this line yet, and keep the
+down-matrix lane fix (`LING3_DOWN_SPREAD`) as the next *safe* step since it
+touches only the existing, already-validated dot.
