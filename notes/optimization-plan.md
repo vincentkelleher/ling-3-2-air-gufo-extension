@@ -275,6 +275,86 @@ recorded tolerance), golden 4/4, decode depth 0/512/2048 up, prefill not worse.
 Risk: decode and prefill share `LaunchMoeGather`; keep the chunked grouped path untouched and select
 the decode path by `M == 1`.
 
+#### D2 results (measured 2026-11-29, GPU exclusive, one session)
+
+**Verdict: the starvation was the whole `ffn/moe` gap. `ffn/moe` fell from 29.5 to 17.0 ms/token
+(51.5 → 89 GB/s over the stage's 1.52 GB) and decode from 19.7 to 26.1 tok/s. Bit-identical, so no
+knob had to be added for correctness — only `LING3_EXPERT_Q6K=0` to restore the old dot for a
+paired A/B.**
+
+The starvation was Q6_K only. Parsed from the pinned GGUF, the routed tensors are `gate_exps` 39 ×
+Q4_K, `up_exps` 30 × Q4_K + 9 × **Q6_K**, `down_exps` 27 × Q4_K + 10 × **Q6_K** (plus 2 Q5_K and one
+Q4_0/Q8_0 pair from the MTP block). The Q4_K matrices already used the wide (block, group) dot; the
+Q6_K ones still went through `DotRow<kQ6K>`, i.e. one 256-value block per lane: 3 of 32 lanes for the
+768-wide `down` row and 10 of 32 for the 2 560-wide `up` row.
+
+Design, in `src/hip/kernels.hip`:
+
+1. **`DotRowQ6KPreWide` + `GemvExpertsQ6KPreWideKernel<PerSlot>`.** An item is one 32-value pair of
+   16-value groups — the pair shares its 32 `ql` and 32 `qh` bytes — so there are 8 items per
+   256-value block: 24 at 768 columns, 80 at 2 560. Its 32 activations are two 128-bit loads instead
+   of 32 byte loads per group. The 32 `ql`/`qh` bytes stay byte-wise on purpose: a Q6_K block is
+   210 B, so no block field is 16-byte aligned and a vector load would be misaligned (the activation
+   buffer, by contrast, is `b*256 + pair*32` from a 256-byte-aligned pointer).
+2. **Exactness by construction.** The integer group sums are exact in any order, but the per-block
+   float fold is not: `DotRow<kQ6K>` adds a block's 16 group terms left to right on one lane and then
+   runs the `WarpSum` tree. So the item lanes publish their two integer sums through a per-warp LDS
+   scratch and the lane that owns block `b` (lane `b`, exactly as before, one wave barrier after the
+   scratch writes) performs the same 16-term fold and the same `WarpSum`. Nothing about the float
+   arithmetic changes — only which lane does the integer multiplies.
+3. **`__launch_bounds__(256, 2)`**, the same discipline `kExpertWmmaMinBlocks` applies to the prefill
+expert stage. `hipcc -Rpass-analysis=kernel-resource-usage` on `kernels.hip`: `VGPRs: 113`,
+   `ScratchSize [bytes/lane]: 0`, `TotalSGPRs: 18`, `Dynamic Stack: False` for both instantiations
+   (the Q4_K wide expert kernel, for comparison, is 71 VGPR / 0 scratch).
+4. `LaunchGemvExpertsPreWide` / `LaunchGemvExpertsPreSlotsWide` route Q6_K here; Q4_K keeps its own
+   wide dot and Q5_K/Q8_0/Q4_0 keep the exact float dot. This is the per-row `LaunchMoeGather` path
+   only, so the chunked grouped prefill path is untouched by construction.
+
+Stage profile, same binary, same session, `LING3_PROFILE=1`, 32 tokens, knob off → on:
+
+| stage (ms/token) | knob off | knob on |
+| --- | --- | --- |
+| ffn / MoE (1.52 GB) | 29.51 | **17.02** (89 GB/s, was 51.5) |
+| attention | 19.59 | 19.68 |
+| other | 0.47 | 0.48 |
+| **total** | **49.57** | **37.18** |
+
+Gate:
+
+| measurement | knob off (this session) | knob on | recorded baseline |
+| --- | --- | --- | --- |
+| decode depth 0 | 19.72 | **26.06** | 18.66 |
+| decode depth 512 | 19.48 | **25.66** | 18.13 |
+| decode depth 2048 | 18.52 | **24.11** | 17.41 |
+| decode tg128 | 19.66 | **25.98** | 18.36 |
+| pp2048, chunk 1024 (3 runs) | 667.6 / 668.1 | 668.1 / 668.4 / 667.3 | 666.0–666.3 |
+| golden set | — | **4/4 token-identical** (24 tokens) | 4/4 |
+| `ctest -R '^ling3_air'` | — | **12/12 passed** | 12/12 |
+
+That is **+32 % at depth 0-512 and +30 % at 2048** against the paired knob-off run in the same
+session, and +40 / +42 / +38 % against the recorded baseline. Prefill is flat (the routed path is
+unchanged above `M == 1`).
+
+Operator suite (`work/opgpu-d2`, model-backed cases with `LING3_GGUF`): the new case `moe gather
+q6_k lane map matches float dot` reports **worst abs 0** at the model's own widths (one row, top-8,
+gate Q4_K 2 560, up Q6_K 2 560, down Q6_K 768), which is the exactness proof: the knob-off and
+knob-on gathers produce the same bytes through the whole gate/up/silu/down/combine pipeline. The
+failure list is unchanged at the 8 recorded by D1 with the knob off (delta rule out/state, router
+ids/weight, moe gather, `gemm Q8_0`, grouped-moe wmma relative error, grouped-moe wmma Q8_0/Q5_K
+relative error). One caveat: the two `norm+quant ... bit-identical` checks that D1's fused
+norm+quantisation added report `FAIL ... got 0 want 0` intermittently — seen with the knob both on and
+off in different runs of the same binary, and they exercise kernels this change does not touch, so it
+is a pre-existing flaky check that the next session should fix rather than a regression here.
+
+**What is left in `ffn/moe`'s 17 ms.** The routed Q6_K matrices now run at the same ~167-172 GB/s as
+the Q4_K ones, so the remaining stage time is the rest of the byte budget at whatever rate each
+matrix achieves: the Q4_K gate/up dots, the shared expert (`LaunchFfn` → `LaunchGemv` → `DotRow`, one
+quantisation per output row) and the 4 elementwise/quantise launches between gate/up and down. D2's
+item 3 (fuse `Silu + Mul + QuantizeActivationBatch`) was **not** done — it is worth ~0.5 ms of launch
+gaps and needs its own exactness argument, and `v_dot4_i32_i8` was not added either. The next measured
+step should be a stage profile at this new point (the shared expert is a candidate: it is 251 MB of
+the 1.52 GB and takes the per-row float dot).
+
 ### D3 — HIP graph capture + zero-sync decode step
 
 **Expected: 39 → 41–43 tok/s (saves ~2–3 ms of ~23 ms).**
