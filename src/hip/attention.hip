@@ -2,7 +2,10 @@
 
 #include <hip/hip_runtime.h>
 
+#include "src/hip/wmma_f16.hip"
+
 #include <cstddef>
+#include <cstring>
 
 namespace gufo::ext::ling3_air::hip {
 namespace {
@@ -862,6 +865,332 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
   }
 }
 
+// ---------------------------------------------------------------------------
+// fp16 matrix-core chunk attention (`LING3_MLA_F16`).
+//
+// Same block shape as the 32-row kernel -- one block per (head, 32 query rows), 8 warps as
+// two 16-row query groups over one 16-key LDS tile -- with the two big matmuls and the
+// value absorb on `v_wmma_f32_16x16x16_f16` (`src/hip/wmma_f16.hip`):
+//   scores  D[query][key]    = Q[query][dim] . K[key][dim]
+//   p.v     D[query][latent] = sum_key P[query][key] . V[key][latent]
+//   value   out[query][o]    = latent[query][i] . wv_b[o][i] * sigmoid(gate)
+// Every operand is a plain row-major fp16 tile in LDS: an A operand's lane reads row
+// `lane/2`, a B operand's lane reads column `lane%16` (both row halves carry the same 16 k
+// values), so no fragment copy is staged -- only the tiles themselves, converted once.
+//
+// The online softmax keeps the running max/sum, the row scales and the latent accumulators
+// in fp32, so this is the fp32 kernel's arithmetic with fp16 operands: the scores move by
+// ~1e-3 relative (fp16 has 11 mantissa bits) instead of fp32 rounding noise. The query
+// absorb stays on the SIMT path with the fp32 accumulation order the 32-row kernel uses --
+// it is 5 % of the block's work and its operands (`attn_k_b`) are fp32 in global.
+// ---------------------------------------------------------------------------
+constexpr int kF16Queries = 32;
+constexpr int kF16Groups = 2;                                    // 16-row query groups
+constexpr int kF16Threads = 256;                                 // 8 warps
+constexpr int kF16Warps = kF16Threads / 32;
+constexpr int kF16WarpsPerGroup = kF16Warps / kF16Groups;         // 4
+constexpr int kF16ColTiles = static_cast<int>(kMlaLatent) / 16;   // 32 latent column tiles
+constexpr int kF16TilesPerWarp = kF16ColTiles / kF16WarpsPerGroup;  // 8
+constexpr int kF16KSteps = kTiledDim / 16;                        // 36 score k-steps
+constexpr int kF16ScoreWarps = 4;                                 // two per query group
+constexpr int kF16ScoreSteps = kF16KSteps / 2;                    // 18 per score warp
+constexpr int kF16AbsorbSteps = static_cast<int>(kMlaLatent) / 16;  // 32 value-absorb steps
+
+using wmma_f16::v16h;
+using wmma_f16::v8f;
+
+/// This lane's operand register out of a plain row-major fp16 tile.
+__device__ __forceinline__ v16h F16Operand(const _Float16* row) {
+  v16h value;
+  std::memcpy(&value, row, sizeof(value));
+  return value;
+}
+
+/// This lane's B operand for the p.v matmul: k is the key index, so the 16 halves of one
+/// latent column are a stride-`tile_stride` gather out of the key-major tile (the score
+/// matmul wants the same tile dim-major, and two fp16 copies of it do not fit in 64 KB of
+/// LDS alongside the 32-query tile).
+__device__ __forceinline__ v16h F16GatherKeys(const _Float16* tile, int tile_stride,
+                                             int column) {
+  _Float16 halves[16];
+#pragma unroll
+  for (int k = 0; k < 16; ++k) halves[k] = tile[k * tile_stride + column];
+  v16h value;
+  std::memcpy(&value, halves, sizeof(value));
+  return value;
+}
+
+/// The same register out of 16 neighbouring fp32 values, converted in flight (a tile whose
+/// fp16 copy would cost more LDS than the conversion does: `wv_b`).
+__device__ __forceinline__ v16h F16OperandFrom(const float* row) {
+  _Float16 halves[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) halves[i] = static_cast<_Float16>(row[i]);
+  v16h value;
+  std::memcpy(&value, halves, sizeof(value));
+  return value;
+}
+
+__global__ void MlaF16AttendKernel(const float* q_nope, const float* q_pe,
+                                   const float* wk_b, const float* cache,
+                                   const float* wv_b, const float* gate, int heads,
+                                   int position0, int cache_len, int rows, float* out,
+                                   std::size_t out_stride, std::size_t gate_stride) {
+  const int head = blockIdx.x % heads;
+  const int row0 = (blockIdx.x / heads) * kF16Queries;
+  if (row0 >= rows) {
+    return;
+  }
+  const int t = threadIdx.x;
+  const int warp = t >> 5;
+  const int lane = t & 31;
+  extern __shared__ _Float16 shared_f16[];
+  // 60 800 B: the fp16 query tile [32][576], the fp16 key/value tile [16][576], the four
+  // score-matmul partials (two half-k warps per group), the fp16 probabilities, and the
+  // three per-row softmax scalars.
+  _Float16* q_tile = shared_f16;                                    // [32][576]
+  _Float16* v_tile = q_tile + kF16Queries * kTiledDim;              // [16][576]
+  float* partial = reinterpret_cast<float*>(v_tile + kTiledKeys * kTiledDim);
+  _Float16* probs = reinterpret_cast<_Float16*>(partial + kF16ScoreWarps * wmma_f16::kOutFloats);
+  float* row_scale = reinterpret_cast<float*>(probs + kF16Queries * kTiledKeys);  // [32]
+  float* row_sum = row_scale + kF16Queries;                                      // [32]
+  float* row_max = row_sum + kF16Queries;                                        // [32]
+
+  if (t < kF16Queries) {
+    row_sum[t] = 0.0f;
+    row_max[t] = -INFINITY;
+    row_scale[t] = 0.0f;
+  }
+
+  // Absorb the query rows into the latent space and stage the absorbed + rope query as one
+  // fp16 tile. The raw rows are staged in the key tile's buffer, which the key loop has not
+  // started to use yet, one query group at a time (16 x 128 floats = 8 KB).
+  {
+    float* q_raw = reinterpret_cast<float*>(v_tile);  // [16][128]
+    const int r = t / kTiledQueries;                  // query row of the group
+    const int c = t % kTiledQueries;                   // its 32 latent columns [32c, +32)
+    for (int g = 0; g < kF16Groups; ++g) {
+      __syncthreads();
+      for (int idx = t; idx < kTiledQueries * static_cast<int>(kMlaNope);
+           idx += kF16Threads) {
+        const int qr = idx / static_cast<int>(kMlaNope);
+        const int d = idx % static_cast<int>(kMlaNope);
+        const int source = row0 + kTiledQueries * g + qr;
+        q_raw[idx] =
+            source < rows
+                ? q_nope[(static_cast<std::size_t>(source) * heads + head) * kMlaNope + d]
+                : 0.0f;
+      }
+      __syncthreads();
+      const float* qrow = q_raw + r * static_cast<int>(kMlaNope);
+      _Float16* dst = q_tile + (kTiledQueries * g + r) * kTiledDim + 32 * c;
+      for (int i = 0; i < 32; ++i) {
+        const float* w =
+            wk_b + (static_cast<std::size_t>(head) * kMlaLatent + 32 * c + i) * kMlaNope;
+        float acc = 0.0f;
+#pragma unroll 4
+        for (int d = 0; d < static_cast<int>(kMlaNope); d += 4) {
+          acc += qrow[d] * w[d] + qrow[d + 1] * w[d + 1] + qrow[d + 2] * w[d + 2] +
+                 qrow[d + 3] * w[d + 3];
+        }
+        dst[i] = static_cast<_Float16>(acc);
+      }
+    }
+    // The rope dims of the query follow the absorbed latent values, in the cache's layout.
+    for (int idx = t; idx < kF16Queries * static_cast<int>(kMlaRope); idx += kF16Threads) {
+      const int qr = idx / static_cast<int>(kMlaRope);
+      const int j = idx % static_cast<int>(kMlaRope);
+      const int source = row0 + qr;
+      q_tile[qr * kTiledDim + static_cast<int>(kMlaLatent) + j] =
+          source < rows ? static_cast<_Float16>(
+                              q_pe[(static_cast<std::size_t>(source) * heads + head) *
+                                       kMlaRope +
+                                   j])
+                        : static_cast<_Float16>(0.0f);
+    }
+  }
+
+  // The score warps: warp 0..3, two per query group, half of the 36 k-steps each.
+  const int sc_group = warp / 2;
+  const int sc_first_step = (warp % 2) * kF16ScoreSteps;
+  // The p.v warps: warp w owns query group w/4 and its 8 of the 32 latent column tiles.
+  const int acc_group = warp / kF16WarpsPerGroup;
+  const int acc_tile0 = (warp % kF16WarpsPerGroup) * kF16TilesPerWarp;
+  const int d_row = 8 * (lane / 16);  // this lane's 8 accumulator rows
+  v8f acc[kF16TilesPerWarp];
+#pragma unroll
+  for (int o = 0; o < kF16TilesPerWarp; ++o) {
+#pragma unroll
+    for (int f = 0; f < 8; ++f) acc[o][f] = 0.0f;
+  }
+
+  const int tile_rows = rows - row0 < kF16Queries ? rows - row0 : kF16Queries;
+  const int max_limit = position0 + row0 + tile_rows - 1;
+  const _Float16* key_tile = v_tile + (lane & 15) * kTiledDim;  // this lane's key operand
+  const _Float16* query_tile = q_tile + (sc_group * kTiledQueries + (lane >> 1)) * kTiledDim;
+  for (int k0 = 0; k0 <= max_limit; k0 += kTiledKeys) {
+    __syncthreads();  // the previous tile's p.v has finished with the key tile
+    for (int v = t; v < kTiledKeys * (kTiledDim / 8); v += kF16Threads) {
+      const int r = v / (kTiledDim / 8);
+      const int c = v % (kTiledDim / 8);
+      const int p = k0 + r;
+      float4 src = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (p < cache_len) {
+        src = reinterpret_cast<const float4*>(
+            cache + static_cast<std::size_t>(p) * kMlaCacheStride)[2 * c];
+      }
+      _Float16* dst = v_tile + r * kTiledDim + 8 * c;
+      dst[0] = static_cast<_Float16>(src.x);
+      dst[1] = static_cast<_Float16>(src.y);
+      dst[2] = static_cast<_Float16>(src.z);
+      dst[3] = static_cast<_Float16>(src.w);
+      src = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (p < cache_len) {
+        src = reinterpret_cast<const float4*>(
+            cache + static_cast<std::size_t>(p) * kMlaCacheStride)[2 * c + 1];
+      }
+      dst[4] = static_cast<_Float16>(src.x);
+      dst[5] = static_cast<_Float16>(src.y);
+      dst[6] = static_cast<_Float16>(src.z);
+      dst[7] = static_cast<_Float16>(src.w);
+    }
+    __syncthreads();
+
+    // Scores on the fp16 cores: two warps per query group, half the k range each, into two
+    // accumulators so consecutive mmas are independent.
+    if (warp < kF16ScoreWarps) {
+      v8f lo;
+      v8f hi;
+#pragma unroll
+      for (int f = 0; f < 8; ++f) {
+        lo[f] = 0.0f;
+        hi[f] = 0.0f;
+      }
+#pragma unroll 2
+      for (int step = 0; step < kF16ScoreSteps; step += 2) {
+        const int s0 = sc_first_step + step;
+        lo = wmma_f16::MmaF16(F16Operand(query_tile + 16 * s0),
+                              F16Operand(key_tile + 16 * s0), lo);
+        hi = wmma_f16::MmaF16(F16Operand(query_tile + 16 * (s0 + 1)),
+                              F16Operand(key_tile + 16 * (s0 + 1)), hi);
+      }
+      float* dst = partial + warp * wmma_f16::kOutFloats + lane * 8;
+#pragma unroll
+      for (int f = 0; f < 8; ++f) dst[f] = lo[f] + hi[f];
+    }
+    __syncthreads();
+
+    // Join the two half-k partials of each query group (the second one's buffer is free).
+    for (int i = t; i < kF16Groups * wmma_f16::kOutFloats; i += kF16Threads) {
+      const int g = i / wmma_f16::kOutFloats;
+      const int j = i % wmma_f16::kOutFloats;
+      partial[g * 2 * wmma_f16::kOutFloats + j] +=
+          partial[g * 2 * wmma_f16::kOutFloats + wmma_f16::kOutFloats + j];
+    }
+    __syncthreads();
+
+    // Online softmax, one lane per query row exactly as in the fp32 kernels: the tile's max
+    // joins the running max, the row's probabilities are exp(score - m_new) with the causal
+    // mask applied, and the running sum is rescaled with the accumulators. The
+    // probabilities are written as fp16, which is the p.v matmul's A operand.
+    if (t < kF16Queries) {
+      const int r = t;
+      const float* scores = partial + (r / kTiledQueries) * 2 * wmma_f16::kOutFloats;
+      const int limit = r < tile_rows ? position0 + row0 + r : -1;
+      float tile_max = -INFINITY;
+#pragma unroll
+      for (int p = 0; p < kTiledKeys; ++p) {
+        if (k0 + p <= limit) {
+          tile_max = fmaxf(tile_max, kMlaScoreScale * scores[wmma_f16::DIndex(r % kTiledQueries, p)]);
+        }
+      }
+      _Float16* dst = probs + r * kTiledKeys;
+      if (tile_max == -INFINITY) {
+        row_scale[r] = 1.0f;
+#pragma unroll
+        for (int p = 0; p < kTiledKeys; ++p) dst[p] = static_cast<_Float16>(0.0f);
+      } else {
+        const float m_old = row_max[r];
+        const float m_new = fmaxf(m_old, tile_max);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kTiledKeys; ++p) {
+          const float v =
+              k0 + p <= limit
+                  ? expf(kMlaScoreScale * scores[wmma_f16::DIndex(r % kTiledQueries, p)] - m_new)
+                  : 0.0f;
+          dst[p] = static_cast<_Float16>(v);
+          sum += v;
+        }
+        const float scale = m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
+        row_scale[r] = scale;
+        row_sum[r] = row_sum[r] * scale + sum;
+        row_max[r] = m_new;
+      }
+    }
+    __syncthreads();
+
+    // Rescale the running latent sums, then add this tile's p.v on the fp16 cores.
+    float scale[8];
+#pragma unroll
+    for (int f = 0; f < 8; ++f) scale[f] = row_scale[acc_group * kTiledQueries + d_row + f];
+    const v16h p_operand =
+        F16Operand(probs + (acc_group * kTiledQueries + (lane >> 1)) * kTiledKeys);
+#pragma unroll
+    for (int o = 0; o < kF16TilesPerWarp; ++o) {
+#pragma unroll
+      for (int f = 0; f < 8; ++f) acc[o][f] *= scale[f];
+      acc[o] = wmma_f16::MmaF16(
+          p_operand,
+          F16GatherKeys(v_tile, kTiledDim, (acc_tile0 + o) * 16 + (lane & 15)), acc[o]);
+    }
+  }
+  __syncthreads();
+
+  // Value absorb, one query group at a time in the key tile's buffer (16 x 512 halves): the
+  // group's lanes normalise their latent accumulators into the fp16 A tile, then each warp
+  // computes 16 of the 128 value outputs.
+  _Float16* latent = v_tile;  // [16][512]
+  for (int g = 0; g < kF16Groups; ++g) {
+    __syncthreads();
+    if (acc_group == g) {
+#pragma unroll
+      for (int o = 0; o < kF16TilesPerWarp; ++o) {
+        const int col = (acc_tile0 + o) * 16 + (lane & 15);
+#pragma unroll
+        for (int f = 0; f < 8; ++f) {
+          const int r = d_row + f;
+          const float total = row_sum[g * kTiledQueries + r];
+          const float inv = total > 0.0f ? 1.0f / total : 0.0f;
+          latent[r * static_cast<int>(kMlaLatent) + col] =
+              static_cast<_Float16>(acc[o][f] * inv);
+        }
+      }
+    }
+    __syncthreads();
+    const int out_col = warp * 16 + (lane & 15);  // 8 warps x 16 outputs = 128
+    v8f sums;
+#pragma unroll
+    for (int f = 0; f < 8; ++f) sums[f] = 0.0f;
+    const _Float16* latent_row = latent + (lane >> 1) * static_cast<int>(kMlaLatent);
+    const float* w_row = wv_b + (static_cast<std::size_t>(head) * kMlaV + out_col) * kMlaLatent;
+#pragma unroll 2
+    for (int step = 0; step < kF16AbsorbSteps; ++step) {
+      sums = wmma_f16::MmaF16(F16Operand(latent_row + 16 * step),
+                              F16OperandFrom(w_row + 16 * step), sums);
+    }
+    float* dst = out + static_cast<std::size_t>(head) * kMlaV + out_col;
+#pragma unroll
+    for (int f = 0; f < 8; ++f) {
+      const int source = row0 + g * kTiledQueries + d_row + f;
+      if (source < rows) {
+        const float sig = 1.0f / (1.0f + expf(-gate[static_cast<std::size_t>(source) * gate_stride + head]));
+        dst[static_cast<std::size_t>(source) * out_stride] = sums[f] * sig;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void LaunchMlaAbsorbQ(const float* q_nope, const float* wk_b, float* q_abs,
@@ -933,6 +1262,32 @@ void LaunchMlaTiledAttend(const float* q_nope, const float* q_pe, const float* w
       q_nope, q_pe, wk_b, cache, wv_b, gate, static_cast<int>(heads),
       static_cast<int>(position0), static_cast<int>(cache_len), static_cast<int>(rows),
       out, out_stride, gate_stride);
+}
+
+void LaunchMlaF16Attend(const float* q_nope, const float* q_pe, const float* wk_b,
+                        const float* cache, const float* wv_b, const float* gate,
+                        std::size_t rows, std::size_t heads, std::size_t position0,
+                        std::size_t cache_len, float* out, std::size_t out_stride,
+                        std::size_t gate_stride, hipStream_t stream) {
+  const std::size_t q_tiles = (rows + kF16Queries - 1) / kF16Queries;
+  const std::size_t shared_bytes =
+      kF16Queries * kTiledDim * sizeof(_Float16) +
+      kTiledKeys * kTiledDim * sizeof(_Float16) +
+      kF16ScoreWarps * wmma_f16::kOutFloats * sizeof(float) +
+      kF16Queries * kTiledKeys * sizeof(_Float16) + 3 * kF16Queries * sizeof(float);
+  static bool limited = false;
+  if (!limited) {
+    // 60 800 B is past the 48 KB default, so the block asks for its own limit once.
+    hipFuncSetAttribute(reinterpret_cast<const void*>(MlaF16AttendKernel),
+                        hipFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(shared_bytes));
+    limited = true;
+  }
+  MlaF16AttendKernel<<<static_cast<int>(q_tiles * heads), kF16Threads, shared_bytes,
+                       stream>>>(q_nope, q_pe, wk_b, cache, wv_b, gate,
+                                 static_cast<int>(heads), static_cast<int>(position0),
+                                 static_cast<int>(cache_len), static_cast<int>(rows), out,
+                                 out_stride, gate_stride);
 }
 
 void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float* wk_b,
