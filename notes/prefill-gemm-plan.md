@@ -54,3 +54,33 @@ another 1.1x tweak.
   checks), but the reference and the candidate must stay selectable.
 - The serving path uses 32-row passes (`descriptor.scheduling.pass_tokens = 32`); widening it is a
   separate change and the width sweep above says it is not the lever.
+
+## Results: instruction-level probes (2026-11-29, lane a679c991)
+
+ISA verified on gfx1151 by compiling, running and disassembling probes: `v_dot4_i32_i8` and
+`v_wmma_i32_16x16x16_iu8` / `v_wmma_f32_16x16x16_f16` encode and produce correct values;
+`v_mfma_*`, `v_dot2_i32_i16` and `v_wmma_f16_16x16x16_f16` are not available.
+`__builtin_amdgcn_sdot4` is absent, so inline asm was used. Disassembly of the device-only stream:
+261 `v_dot4_i32_i8`, 5 `v_wmma_i32_16x16x16_iu8`, 1 `v_wmma_f32_16x16x16_f16`.
+
+Sustained peaks: **53.0 int8 TOPS** (WMMA iu8) vs **7.1 TOPS** (v_dot4). The current grouped dot runs
+at 0.6-2.3 TOPS — 10-30 % of the dot4 peak and 1-3 % of the matrix-core peak. It is
+schedule/latency-bound, not instruction-bound.
+
+| matrix (chunk 32, 1.28 pairs/bucket) | engine dot | v_dot4 | packed |
+| --- | --- | --- | --- |
+| gate | 1.40 ms | 1.56 | 1.87 |
+| up | 2.99 | 3.45 | 4.68 |
+| down (Q6_K, 768 cols = 3 K-blocks) | 9.22 | **7.09** (p=2) | 8.97 |
+
+The down matrix leaves 3 of 32 lanes active (35 GB/s where the gate runs at 158 GB/s). Spreading its
+3 blocks across the warp is a measured 1.30x on that matrix (~1.12x end to end, ~76.6 tok/s). The
+dot4 variant is **not** bit-exact yet (worst diff 2.77 / 1.2e3 / 794) and must not be integrated as-is.
+
+The lane's worktree was discarded before its commit could be recovered: `tools/expert_gemm_bench.hip`
+is gone and the numbers above come from its run artifact. Recreate the harness in the next lane and
+commit it early.
+
+**Next:** a tiled WMMA iu8 expert GEMM (16x16x16) with LDS-staged, on-the-fly dequantised Q4_K/Q6_K
+weight tiles, measured on the same shapes against the 53 TOPS peak, plus the down-matrix lane fix in
+the existing float dot (reduction order changes, so it needs the golden/top-k check, not bit-equality).
