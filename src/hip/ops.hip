@@ -162,6 +162,26 @@ __global__ void DequantizeQ8_0Kernel(const std::uint8_t* src, int blocks,
       __half2float(scale) * static_cast<float>(quant);
 }
 
+/// Q4_0 blocks are 18 bytes: one fp16 scale, then 16 bytes whose low nibble is value `j`
+/// and high nibble value `j + 16`, biased by 8. Block 42 (the MTP block) is Q4_0 in the
+/// Q4_K_M file and is the only Q4_0 tensor, so reading its `attn_k_b`/`attn_v_b` as Q8_0
+/// silently produced garbage absorb matrices and a draft that only echoed its input.
+__global__ void DequantizeQ4_0Kernel(const std::uint8_t* src, int blocks, float* dst) {
+  const int block = blockIdx.x;
+  const int i = threadIdx.x;
+  if (block >= blocks) {
+    return;
+  }
+  const std::uint8_t* base = src + static_cast<std::size_t>(block) * 18;
+  std::uint16_t scale_bits;
+  std::memcpy(&scale_bits, base, sizeof(scale_bits));
+  const __half scale = *reinterpret_cast<const __half*>(&scale_bits);
+  const std::uint8_t packed = base[2 + (i & 15)];
+  const int code = i < 16 ? (packed & 0x0F) : (packed >> 4);
+  dst[static_cast<std::size_t>(block) * 32 + i] =
+      __half2float(scale) * static_cast<float>(code - 8);
+}
+
 __global__ void ScaleCopyKernel(const float* x, float* y, float scale, int count) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -250,15 +270,24 @@ void LaunchEmbeddingRow(const void* weights, int type, std::size_t vocab,
       static_cast<int>(token), out);
 }
 
-void LaunchDequantize(const void* src, int type, std::size_t count, float* dst,
+bool LaunchDequantize(const void* src, StorageType type, std::size_t count, float* dst,
                       hipStream_t stream) {
-  if (type == 0) {
+  if (type == kF32) {
     hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, stream);
-    return;
+    return true;
   }
   const int blocks = static_cast<int>(count / 32);
-  DequantizeQ8_0Kernel<<<blocks, 32, 0, stream>>>(
-      static_cast<const std::uint8_t*>(src), blocks, dst);
+  if (type == kQ8_0) {
+    DequantizeQ8_0Kernel<<<blocks, 32, 0, stream>>>(
+        static_cast<const std::uint8_t*>(src), blocks, dst);
+    return true;
+  }
+  if (type == kQ4_0) {
+    DequantizeQ4_0Kernel<<<blocks, 32, 0, stream>>>(
+        static_cast<const std::uint8_t*>(src), blocks, dst);
+    return true;
+  }
+  return false;
 }
 
 void LaunchScaleCopy(const float* x, float* y, float scale, std::size_t count,

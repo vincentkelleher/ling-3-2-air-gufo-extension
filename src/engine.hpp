@@ -131,6 +131,17 @@ class Engine {
   /// The shared trunk step: assumes `m.x` already holds this step's embedding.
   [[nodiscard]] bool ForwardFromEmbedded(std::uint32_t position, std::string* error);
 
+  /// Appends block 42's key/value row for each of `rows` positions, so a draft's attention
+  /// reads the same context the trunk does instead of the zero rows the cache allocation
+  /// leaves behind. The caller fills one `[2 * n_embd]` row of the zip buffer per position:
+  /// the raw token embedding in the low `n_embd` columns and `rmsnorm(hidden, nextn.hnorm)`
+  /// in the high ones, where `hidden` is the `output_norm`ed final hidden state of the
+  /// position *before* the row's own (the reference pairs `h_p` with `x_{p+1}` at MTP
+  /// position `p + 1`). `eh_out` receives the block's residual input and `normed_out` its
+  /// `attn_norm`ed form: `ForwardMtp` continues the block from those two.
+  void WarmMtpRows(std::size_t rows, std::uint32_t position0, float* eh_out,
+                   float* normed_out);
+
   /// Runs the output head on the normalized hidden already in `m.h`: writes
   /// `m.logits` and `m.argmax`. Shared by the token, chunked and verification
   /// paths so their logits are computed by the same kernels in the same order

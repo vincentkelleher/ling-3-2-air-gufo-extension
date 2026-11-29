@@ -6,6 +6,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include "kernels.hpp"
+
 namespace gufo::ext::ling3_air::hip {
 
 /// KDA decay gate: `out[ch] = sigmoid((pre[ch] + bias[ch]) * a[ch / head_dim])
@@ -57,9 +59,10 @@ void LaunchEmbeddingRow(const void* weights, int type, std::size_t vocab,
                         std::size_t cols, std::int32_t token, float* out,
                         hipStream_t stream);
 
-/// Dequantizes `count` weights of `type` (0 = F32, 1 = Q8_0) into floats.
-void LaunchDequantize(const void* src, int type, std::size_t count, float* dst,
-                      hipStream_t stream);
+/// Dequantizes `count` weights of `type` into floats; false for a storage type this
+/// kernel does not cover (F32, Q8_0 and Q4_0 are).
+[[nodiscard]] bool LaunchDequantize(const void* src, StorageType type, std::size_t count,
+                                    float* dst, hipStream_t stream);
 
 /// `y = x * scale`
 void LaunchScaleCopy(const float* x, float* y, float scale, std::size_t count,

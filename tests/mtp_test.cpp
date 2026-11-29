@@ -81,9 +81,45 @@ bool SpeculativeStep(Model& engine, std::uint32_t position, std::int32_t current
   return true;
 }
 
+/// Indices of the `count` largest entries of `row`, largest first.
+std::vector<std::size_t> TopK(const std::vector<float>& row, std::size_t count) {
+  std::vector<std::size_t> best;
+  for (std::size_t i = 0; i < row.size(); ++i) {
+    if (best.size() == count && row[i] <= row[best.back()]) continue;
+    std::size_t slot = best.size() < count ? best.size() : count - 1;
+    while (slot > 0 && row[best[slot - 1]] < row[i]) --slot;
+    if (best.size() < count) best.push_back(i);
+    for (std::size_t j = best.size() - 1; j > slot; --j) best[j] = best[j - 1];
+    best[slot] = i;
+  }
+  return best;
+}
+
+/// KL(p || q) in bits, between the softmaxes of two full logit rows.
+double KlBits(const std::vector<float>& p, const std::vector<float>& q) {
+  const auto log_sum_exp = [](const std::vector<float>& row) {
+    const float peak = *std::max_element(row.begin(), row.end());
+    double total = 0.0;
+    for (const float value : row) total += std::exp(static_cast<double>(value - peak));
+    return std::log(total) + peak;
+  };
+  const double p_lse = log_sum_exp(p);
+  const double q_lse = log_sum_exp(q);
+  double kl = 0.0;
+  for (std::size_t i = 0; i < p.size(); ++i) {
+    const double log_p = p[i] - p_lse;
+    if (log_p < -30.0) continue;
+    kl += std::exp(log_p) * (log_p - (q[i] - q_lse));
+  }
+  return kl / std::log(2.0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The engine appends block 42's cache rows only in the speculative configuration, so the
+  // probes here run the same path `LING3_SPEC_DRAFTS=1` starts.
+  setenv("LING3_SPEC_DRAFTS", "1", /*overwrite=*/0);
   std::string model_path;
   if (argc > 1) {
     model_path = argv[1];
@@ -242,6 +278,71 @@ int main(int argc, char** argv) {
     if (!Greedy(*engine, start, steps, &after, &rows, &error) || after != reference ||
         rows != reference_logits || !rewind()) return 1;
     std::printf("ok   serving checkpoint %zu bytes, %d decode rows\n", saved.size(), steps);
+  }
+
+  // 0. Draft-vs-trunk probe (`LING3_MTP_PROBE=1`): every step compares block 42's draft with
+  // the token the trunk itself picks and with the trunk's whole logit row, so a bad draft is
+  // localised to a distribution rather than a count. Serving checkpoints, not the shared
+  // snapshot buffer, so the sections below keep the frontier checkpoint they rely on.
+  if (std::getenv("LING3_MTP_PROBE") != nullptr) {
+    if (!to_frontier()) {
+      return 1;
+    }
+    std::vector<std::byte> at_step(Model::ServingBytes(config, options.max_context));
+    std::vector<float> draft_row(engine->VocabSize());
+    std::vector<float> trunk_row(engine->VocabSize());
+    std::int32_t current = engine->Argmax();
+    std::uint32_t position = start;
+    std::size_t agreed = 0;
+    std::size_t overlap_total = 0;
+    double kl_total = 0.0;
+    std::printf("     step  position  trunk    draft    agree  top5  kl(bits)\n");
+    for (int i = 0; i < steps; ++i) {
+      if (!engine->SaveServingState(at_step)) {
+        std::fprintf(stderr, "probe checkpoint failed\n");
+        return 1;
+      }
+      if (!engine->ForwardMtp(current, position, &error)) {
+        std::fprintf(stderr, "mtp: %s\n", error.c_str());
+        return 1;
+      }
+      const std::int32_t draft = engine->Argmax();
+      engine->ReadLogits(draft_row.data());
+      if (!engine->LoadServingState(at_step)) {
+        std::fprintf(stderr, "probe restore failed\n");
+        return 1;
+      }
+      if (!engine->ForwardToken(current, position, &error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+      }
+      const std::int32_t truth = engine->Argmax();
+      engine->ReadLogits(trunk_row.data());
+      const auto trunk_top = TopK(trunk_row, 5);
+      const auto draft_top = TopK(draft_row, 5);
+      std::size_t overlap = 0;
+      for (const auto wanted : trunk_top) {
+        overlap += static_cast<std::size_t>(
+            std::find(draft_top.begin(), draft_top.end(), wanted) != draft_top.end());
+      }
+      const double kl = KlBits(trunk_row, draft_row);
+      const bool agree = draft == truth;
+      agreed += static_cast<std::size_t>(agree);
+      overlap_total += overlap;
+      kl_total += kl;
+      std::printf("     %4d  %8u  %7d  %7d  %5s  %zu/5  %8.3f\n", i, position, truth,
+                  draft, agree ? "yes" : "no", overlap, kl);
+      ++position;
+      current = truth;
+    }
+    std::printf(
+        "     probe: %zu/%d drafts agree (%.0f %%), mean top-5 overlap %.2f/5, mean KL "
+        "%.3f bits\n",
+        agreed, steps, 100.0 * static_cast<double>(agreed) / steps,
+        static_cast<double>(overlap_total) / steps, kl_total / steps);
+    if (!rewind()) {
+      return 1;
+    }
   }
 
   // 1. Restore round-trip: the same decode after a rewind must reproduce tokens and logits.

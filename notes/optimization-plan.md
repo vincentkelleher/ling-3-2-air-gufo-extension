@@ -396,6 +396,76 @@ decode, decode rate up, `usage.draft_tokens_accepted` reporting correctly.
 Risk: the MTP block is Q4_0, the type with the largest dequant error; if acceptance caps below ~50 %
 even when correct, keep MTP opt-in and document the ceiling.
 
+#### D4 results (measured 2026-11-29, GPU exclusive, one session)
+
+**Verdict: two real defects found and fixed, acceptance is still not there. Stage 1 (diagnose) landed
+with a probe; the two fixes move the draft distribution measurably closer to the trunk (mean KL
+9.43 -> 5.58 bits, mean top-5 overlap 0.75 -> 1.25 of 5) but agreement stays 1/16 on the probe and
+3/13 in the speculative loop, so the 60 % gate is NOT met and the remaining cause is not localised.
+Stages 3 (one-step rollback) and 4 (exact rejection sampling) were not started.**
+
+**The probe.** `tests/mtp_test.cpp` gained a `LING3_MTP_PROBE=1` mode: from the same frontier the
+rest of the suite uses, each step drafts with block 42, checkpoints/restores with a *serving*
+checkpoint (not the shared snapshot buffer, so the sections below keep theirs), then feeds the same
+token through the trunk and prints the trunk token, the draft token, agreement, top-5 overlap and
+`KL(trunk || draft)` in bits. This localises a bad draft to a distribution instead of a count.
+
+| configuration | agree | mean top-5 | mean KL (bits) | spec loop `tests/mtp_test.cpp` |
+| --- | --- | --- | --- | --- |
+| HEAD (no probe, recorded in README) | - | - | - | 2/22 drafts accepted (9 %) |
+| + block-42 rows appended (`mtp_warm`) | 0/16 | 0.75/5 | 9.428 | 0/16, loop 0/31 |
+| + Q4_0 absorb dequantisation (below) | 0/16 | 1.00/5 | 8.671 | 1/15, loop 0/31 |
+| + `(emb(x_p), hnorm(h_p-1))` pairing (final) | **1/16** | **1.25/5** | **5.584** | **3/13 (23 %)**, loop 1/30 |
+
+**Fix 1, proven: the block-42 absorb matrices were dequantised as the wrong type.**
+`hip::LaunchDequantize` took an `int type` where "not F32" meant Q8_0 (`RawType()` collapses every
+quantised type to 1) and always ran `DequantizeQ8_0Kernel`. The trunk's `attn_k_b`/`attn_v_b` are
+Q8_0, so it never showed; **block 42 is the file's only Q4_0 block** (`blk.42.attn_k_b`,
+`attn_v_b`, `mla_*`, all experts), so its absorbed key/value basis was read as 34-byte Q8_0 blocks
+out of 18-byte Q4_0 data — garbage, and an 1.9x over-read of the tensor. The function now takes the
+`StorageType`, dispatches F32/Q8_0/Q4_0 and returns `false` for anything else (the caller fails the
+load instead of silently producing noise). This is the "block-42 Q4_0" risk in the design card, in
+the absorb path the 0.25 % dequantisation check does not cover.
+
+**Fix 2, proven by construction: block 42's cache was never warmed.** The MTP block owns its own MLA
+cache and only the MTP pass wrote it, so a draft's attention ran over the zero rows the allocation
+left behind (`hipMemset` at creation) and the softmax diluted the one real row. `Engine::WarmMtpRows`
+now appends that row (enorm/hnorm -> `eh_proj` -> `attn_norm` -> `kv_a` -> `kv_a_norm` -> rope ->
+append) and is shared by three call sites: `ForwardMtp` (its own row, unchanged maths), the token
+path (`ForwardToken`/`ForwardEmbedding`, one row per consumed token) and the chunked prefill (one row
+per prompt row, batched `LaunchGemm`, embeddings still per row). `VerifyDrafts` suppresses it: its
+rows are speculative and rolled back. The `hnorm` input is the *previous* position's
+`output_norm`ed hidden, the reference's `(h_p, x_{p+1})` pairing (`common/speculative.cpp: "pair
+(h_p, x_{p+1}) at MTP pos p+1"`), carried in `m.base_hidden` — now part of `SnapshotState`/
+`RestoreState` as well, because the frozen pairing is only reproducible if the carry is restored.
+`LING3_MTP_LEGACY=1` restores the old unwarmed behaviour for A/B runs; the knob does not change
+spec-off output.
+
+**Not the cause (checked):** the hidden input is post-`output_norm` (matches `graph_mtp`), the
+concat order is `[embedding, hidden]`, the rope position is the MTP position and the attention length
+is `position + 1` (both match the reference), the shared head is `output.weight` (the file carries no
+`nextn.shared_head_head`), and the MoE knobs (`LING3_GROUPED_MOE=0`, `LING3_WMMA_MOE=0`,
+`LING3_EXPERT_DOT2=0`) change nothing in the probe — the Q4_0 grouped-MoE path is not the defect.
+
+**Where the remaining error must be.** The draft reproduces `h_p`'s own trunk prediction only when
+the attention context agrees (one step, KL 0.30); several steps keep 3-4 of the trunk's top-5 tokens
+and still pick a different argmax, which looks like a systematic offset rather than noise. The next
+step is a numpy reference of *one* block-42 forward from dumped intermediates (`LING3_MTP_DUMP`),
+stage by stage (`eh_proj`, `attn_norm`, `kv`, scores, `mla_out`, MoE, logits), on a one-token prompt
+so the attention has exactly two cache rows.
+
+**Cost.** Block 42's row append adds ~8.8 MB of weight reads per decoded token (0.19 % of the
+4.753 GB budget) and one batched `eh_proj` + `kv_a` GEMM per prefill chunk; plain decode measured
+**26.06 tok/s** (depth 0, median of 3) after the change, the same as before it. Speculation is still
+slower than plain decode — 32 tokens in 3.12 s (10.3 tok/s) in `tests/mtp_test.cpp`, dominated by the
+155 MB `SnapshotState`/`RestoreState` pair per step and the two trunk re-feeds, i.e. exactly what
+stage 3 of this card was meant to remove.
+
+**Quality.** Golden set 4/4 token-identical (24 tokens, `plain`/`arithmetic`/`tool-call`/
+`thinking-on`), `ctest -R '^ling3_air'` 12/12 (vision and image_forward skipped as always),
+`tests/mtp_test.cpp` 0 failures (restore round-trip, `VerifyDrafts` rows and the state digest still
+bit-exact).
+
 ### D5 (optional, gated) — Attention re-quantisation
 
 Only if D1–D4 land and more single-token decode is wanted: Q8_0 attention → Q6_K (bytes -25 %) or
@@ -713,7 +783,8 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_MLA_STAGE4` | on | `=0` scalar key staging |
 | `LING3_MLA_TIMING` / `LING3_MOE_TIMING` | off | stage event timings |
 | `LING3_ROUTED_TRACE` | off | prints routed-dot fallbacks (type/cols/pairs) |
-| `LING3_SPEC_DRAFTS` | off | opt-in MTP speculation |
+| `LING3_SPEC_DRAFTS` | off | opt-in MTP speculation; also warms block 42's MLA cache |
+| `LING3_MTP_LEGACY` | off | `=1` leaves block 42's cache unwarmed (the pre-D4 draft) |
 | `LING3_FORCE_EXPERT` | unset | pins every token to one expert (locality probe) |
 | `LING3_PROMPT_FILE` / `LING3_CONTEXT` / `LING3_GGUF` | — | harness inputs |
 

@@ -238,6 +238,17 @@ struct Engine::Impl {
   std::vector<float*> v_absorb;
   bool rope_neox{true};
 
+  /// `LING3_SPEC_DRAFTS=1` also appends block 42's key/value row for every token the trunk
+  /// consumes (prompt included), so a draft's attention reads a complete cache. Block 42
+  /// owns its own MLA cache and only the MTP pass writes it, so without this the draft
+  /// attends over the zero rows the allocation left: measured acceptance 4.4 % before, and
+  /// see notes/optimization-plan.md D4 for the after. `LING3_MTP_LEGACY=1` keeps the old
+  /// unwarmed behaviour for A/B runs.
+  bool mtp_warm{false};
+  /// `[kMaxChunk][2 * n_embd]` rows of `[enorm(embedding), hnorm(hidden)]`: the `eh_proj`
+  /// input, in the order the reference's `concat(e_norm, h_norm)` produces.
+  float* mtp_zip{nullptr};
+
   /// A dense Q8_0 tensor repacked once at load into a structure of arrays: all per-block
   /// fp16 scales in one array and all 32-byte code blocks at a 32-byte stride, so a decode
   /// warp reads contiguous 16-byte-aligned words instead of 32 bytes 34 apart. The GGUF
@@ -570,10 +581,28 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
       alloc(&m.snapshot, config.n_layer_total *
                              (9 * kda_inner +
                               static_cast<std::size_t>(heads) * kda_dim * kda_dim +
-                              options.max_context * kv_dim));
+                              options.max_context * kv_dim) +
+                             n_embd);
   if (!ok) {
     return fail("engine: device scratch allocation failed");
   }
+  {
+    const char* spec = std::getenv("LING3_SPEC_DRAFTS");
+    const char* legacy = std::getenv("LING3_MTP_LEGACY");
+    const bool legacy_on = legacy != nullptr && std::atoi(legacy) != 0;
+    m.mtp_warm = config.n_layer_total > config.n_layer && spec != nullptr &&
+                 std::atoi(spec) != 0 && !legacy_on;
+  }
+  // Every `ForwardMtp` call zips one row, whether or not the trunk keeps block 42's cache
+  // warm, so the buffer is unconditional (21 MiB) and only the zip's *content* is gated on
+  // `mtp_warm`.
+  if (!alloc(&m.mtp_zip, 2 * n_embd * Impl::kMaxChunk)) {
+    return fail("engine: MTP scratch allocation failed");
+  }
+  // Position 0 has no previous hidden state to pair its block-42 row with; zero the carry so
+  // that row is defined rather than leftover memory (the reference's first MTP row is a
+  // boundary artefact too).
+  hipMemset(m.base_hidden, 0, n_embd * sizeof(float));
 
   auto range = [&](auto& address, std::size_t bytes) {
     using Pointer = std::remove_reference_t<decltype(address)>;
@@ -626,10 +655,18 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
         !alloc(&m.v_absorb[il], heads * config.n_head_dim_v_mla * latent)) {
       return fail("engine: absorb matrix allocation failed");
     }
-    hip::LaunchDequantize(m.Dev(layer.mla_k_b), RawType(layer.mla_k_b.type),
-                          heads * latent * config.NopeDim(), m.k_absorb[il], 0);
-    hip::LaunchDequantize(m.Dev(layer.mla_v_b), RawType(layer.mla_v_b.type),
-                          heads * config.n_head_dim_v_mla * latent, m.v_absorb[il], 0);
+    // The absorb matrices are read by the attention kernels as floats, so the storage type
+    // has to reach the dequantiser: the trunk's `attn_k_b`/`attn_v_b` are Q8_0 and block
+    // 42's are Q4_0, and dequantising the Q4_0 bytes as Q8_0 made every draft attend over
+    // an absorbed key/value basis of noise (notes/optimization-plan.md D4).
+    if (!hip::LaunchDequantize(m.Dev(layer.mla_k_b), Storage(layer.mla_k_b.type),
+                               heads * latent * config.NopeDim(), m.k_absorb[il],
+                               m.queue) ||
+        !hip::LaunchDequantize(m.Dev(layer.mla_v_b), Storage(layer.mla_v_b.type),
+                               heads * config.n_head_dim_v_mla * latent,
+                               m.v_absorb[il], m.queue)) {
+      return fail("engine: the absorb matrices' storage type has no dequantiser");
+    }
   }
   // Dense Q8_0 weights get a second, structure-of-arrays copy (3.2 GiB here) that the
   // token path reads coalesced with four int8 products per instruction; see
@@ -694,6 +731,11 @@ bool Engine::ForwardToken(std::int32_t token, std::uint32_t position,
   hip::LaunchEmbeddingRow(m.Dev(m.weights.token_embd),
                           RawType(m.weights.token_embd.type), m.config.n_vocab,
                           m.config.n_embd, token, m.x, m.queue);
+  if (m.mtp_warm) {
+    // The block-42 row this position needs; the trunk overwrites m.x below.
+    hipMemcpyAsync(m.mtp_zip, m.x, m.config.n_embd * sizeof(float),
+                   hipMemcpyDeviceToDevice, m.queue);
+  }
   return ForwardFromEmbedded(position, error);
 }
 
@@ -708,6 +750,10 @@ bool Engine::ForwardEmbedding(const float* embedding, std::uint32_t position,
                 hipMemcpyHostToDevice) != hipSuccess) {
     if (error != nullptr) *error = "ForwardEmbedding: cannot upload the embedding";
     return false;
+  }
+  if (m.mtp_warm) {
+    hipMemcpyAsync(m.mtp_zip, m.x, m.config.n_embd * sizeof(float),
+                   hipMemcpyDeviceToDevice, m.queue);
   }
   return ForwardFromEmbedded(position, error);
 }
@@ -733,6 +779,16 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   // sees the same values, so every consumer's input is unchanged.
   const bool quantize_in_norm = m.fuse_norm_quant;
   const bool stats = std::getenv("LING3_STATS") != nullptr;
+  if (m.mtp_warm) {
+    // Block 42's row for this position: the `hnorm` input is the *previous* position's final
+    // hidden state (the carry `m.base_hidden`, part of the snapshot), which is the pairing
+    // the reference's MTP graph uses and the one `ForwardMtp` appends for its own row.
+    hip::LaunchRmsNormRows(
+        m.base_hidden, n_embd,
+        static_cast<const float*>(dev(weights.layers[c.n_layer].nextn_hnorm)),
+        m.mtp_zip + n_embd, 2 * n_embd, 1, n_embd, eps, stream);
+    WarmMtpRows(1, position, m.bffnh, m.bffout);
+  }
   std::vector<float> host_row;
   auto dump_raw = [&](const char* path, const float* device, std::size_t count) {
     if (std::getenv("LING3_DUMP") == nullptr) {
@@ -1278,6 +1334,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(weights.output_norm)), m.h, 1,
                      n_embd, eps, stream);
   RunOutputHead();
+  if (m.mtp_warm) {
+    // This position's normalised hidden becomes the next position's `hnorm` input.
+    hipMemcpyAsync(m.base_hidden, m.h, n_embd * sizeof(float), hipMemcpyDeviceToDevice,
+                   stream);
+  }
   dump_at("/work/logits_%u.bin", m.logits, c.n_vocab, position);
 
   // A kernel that never ran leaves the buffers stale and the output silently wrong; these runs were
@@ -1540,6 +1601,9 @@ void Engine::SnapshotState() {
       copy_in(m.mla_cache[il], m.options.max_context * (m.config.n_lora_kv + m.config.n_rot));
     }
   }
+  // The hidden-state carry the block-42 row pairing reads (see WarmMtpRows); a restore that
+  // skipped it would append the next position's row from the wrong hidden state.
+  copy_in(m.base_hidden, m.config.n_embd);
   m.snapshot_floats = offset;
   hipStreamSynchronize(m.queue);
 }
@@ -1566,6 +1630,7 @@ void Engine::RestoreState() {
       copy_out(m.mla_cache[il], m.options.max_context * (m.config.n_lora_kv + m.config.n_rot));
     }
   }
+  copy_out(m.base_hidden, m.config.n_embd);
   hipStreamSynchronize(m.queue);
 }
 
@@ -1584,7 +1649,14 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
   // each row's final hidden state. The per-row head is RunOutputHead, the same
   // kernels the token path uses, so a verify row's logits are not merely close to
   // the token path's but identical.
-  if (!PrefillChunk(tokens, count, start_position, -1, error)) {
+  //
+  // The rows are speculative and the caller rolls the pass back, so block 42's cache is
+  // left alone: the accepted tokens append their own rows through ForwardToken.
+  const bool warm = m.mtp_warm;
+  m.mtp_warm = false;
+  const bool verified = PrefillChunk(tokens, count, start_position, -1, error);
+  m.mtp_warm = warm;
+  if (!verified) {
     return false;
   }
   for (std::size_t row = 0; row < count; ++row) {
@@ -2123,9 +2195,38 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     }
   }
 
+  if (m.mtp_warm) {
+    // The block-42 rows the token path appends, one per prompt position, with the same
+    // `(emb(x_p), hnorm(h_{p-1}))` pairing: row `r` of the chunk carries token `r`'s
+    // embedding and the previous row's final hidden state (row 0 takes the carry, which
+    // holds the previous pass's last hidden state). Without this a draft's attention sees
+    // an empty cache. The hnorm rows are written shifted by one, which is why the hidden
+    // staging is normalised into the zip's high halves in two launches.
+    hip::LaunchRmsNorm(m.bx, static_cast<const float*>(dev(weights.output_norm)), m.battn,
+                       static_cast<std::size_t>(M), n_embd, eps, stream);
+    for (int row = 0; row < M; ++row) {
+      hip::LaunchEmbeddingRow(dev(weights.token_embd), RawType(weights.token_embd.type),
+                              c.n_vocab, n_embd, tokens[row],
+                              m.mtp_zip + 2 * static_cast<std::size_t>(row) * n_embd,
+                              stream);
+    }
+    const float* hnorm = static_cast<const float*>(
+        dev(weights.layers[c.n_layer].nextn_hnorm));
+    hip::LaunchRmsNormRows(m.base_hidden, n_embd, hnorm, m.mtp_zip + n_embd, 2 * n_embd, 1,
+                           n_embd, eps, stream);
+    if (M > 1) {
+      hip::LaunchRmsNormRows(m.battn, n_embd, hnorm, m.mtp_zip + 3 * n_embd, 2 * n_embd,
+                             static_cast<std::size_t>(M - 1), n_embd, eps, stream);
+    }
+    WarmMtpRows(static_cast<std::size_t>(M), start_position, m.bffnh, m.bffout);
+  }
   const std::size_t last = static_cast<std::size_t>(M - 1) * n_embd;
   hip::LaunchRmsNorm(m.bx + last, static_cast<const float*>(dev(weights.output_norm)),
                      m.h, 1, n_embd, eps, stream);
+  if (m.mtp_warm) {
+    hipMemcpyAsync(m.base_hidden, m.h, n_embd * sizeof(float), hipMemcpyDeviceToDevice,
+                   stream);
+  }
   RunOutputHead();
   if (const hipError_t launch = hipGetLastError(); launch != hipSuccess) {
     if (error != nullptr) {
@@ -2156,6 +2257,51 @@ void Engine::ReadChunkActivations(std::size_t rows, float* host_rows) {
             hipMemcpyDeviceToHost);
 }
 
+void Engine::WarmMtpRows(std::size_t rows, std::uint32_t position0, float* eh_out,
+                         float* normed_out) {
+  Impl& m = *impl_;
+  const Ling3Config& c = m.config;
+  const LayerWeights& layer = m.weights.layers[c.n_layer];  // block 42
+  hipStream_t stream = m.queue;
+  const std::size_t n_embd = c.n_embd;
+  const std::size_t latent = c.n_lora_kv;
+  const std::size_t kv_row = latent + c.n_rot;
+  auto dev = [&m](const Tensor& tensor) { return m.Dev(tensor); };
+
+  // `enorm` on the embedding half of every zip row; the double stride keeps
+  // `[embedding, hidden]`, the order ggml's `concat(e_norm, h_norm)` and `nextn.eh_proj`
+  // expect. The callers have already written the `hnorm`ed hidden into the other half.
+  hip::LaunchRmsNormRows(m.mtp_zip, 2 * n_embd,
+                         static_cast<const float*>(dev(layer.nextn_enorm)), m.mtp_zip,
+                         2 * n_embd, rows, n_embd, c.rms_eps, stream);
+  if (rows == 1) {
+    hip::LaunchGemv(dev(layer.nextn_eh_proj), Storage(layer.nextn_eh_proj.type), n_embd,
+                    2 * n_embd, m.mtp_zip, eh_out, stream);
+  } else {
+    hip::LaunchGemm(dev(layer.nextn_eh_proj), Storage(layer.nextn_eh_proj.type), n_embd,
+                    2 * n_embd, m.mtp_zip, rows, 2 * n_embd, eh_out, n_embd, stream);
+  }
+  hip::LaunchRmsNorm(eh_out, static_cast<const float*>(dev(layer.attn_norm)), normed_out,
+                     rows, n_embd, c.rms_eps, stream);
+  if (rows == 1) {
+    hip::LaunchGemv(dev(layer.mla_kv_a), Storage(layer.mla_kv_a.type), kv_row, n_embd,
+                    normed_out, m.bk, stream);
+  } else {
+    hip::LaunchGemm(dev(layer.mla_kv_a), Storage(layer.mla_kv_a.type), kv_row, n_embd,
+                    normed_out, rows, n_embd, m.bk, kv_row, stream);
+  }
+  hip::LaunchRmsNormRows(m.bk, kv_row,
+                         static_cast<const float*>(dev(layer.mla_kv_a_norm)), m.bk,
+                         kv_row, rows, latent, c.rms_eps, stream);
+  for (std::size_t row = 0; row < rows; ++row) {
+    hip::LaunchRope(m.bk + row * kv_row + latent, 1, c.n_rot, c.n_rot,
+                    position0 + static_cast<std::uint32_t>(row), c.rope_freq_base,
+                    m.rope_neox, stream);
+  }
+  hip::LaunchMlaAppendRows(m.bk, kv_row, m.bk + latent, kv_row, m.mla_cache[c.n_layer],
+                           position0, rows, latent, c.n_rot, stream);
+}
+
 bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
                         std::string* error) {
   Impl& m = *impl_;
@@ -2165,43 +2311,30 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
   hipStream_t stream = m.queue;
   const std::size_t n_embd = c.n_embd;
   const std::size_t heads = c.n_head;
-  const std::size_t latent = c.n_lora_kv;
   const std::size_t v_dim = heads * c.n_head_dim_v_mla;
   const float eps = c.rms_eps;
   auto dev = [&m](const Tensor& tensor) { return m.Dev(tensor); };
 
-  // m.h holds the base model's normalised final hidden state; keep it, the
-  // block's scratch reuses m.h below.
-  hipMemcpyAsync(m.base_hidden, m.h, n_embd * sizeof(float),
-                 hipMemcpyDeviceToDevice, stream);
-  hip::LaunchRmsNorm(m.base_hidden, static_cast<const float*>(dev(layer.nextn_hnorm)),
-                     m.qn, 1, n_embd, eps, stream);
+  // m.h holds the base model's normalised final hidden state for the position before
+  // `position`; copy it out because the block's scratch reuses m.h below. The copy goes to
+  // m.attn_out and not to the `base_hidden` carry, which the trunk maintains and a rollback
+  // restores. The row append and the `eh_proj`/`attn_norm` prologue are shared with the
+  // trunk-side warm (WarmMtpRows), so the block's residual input lands in m.x and its
+  // normalised form in m.h.
+  hipMemcpyAsync(m.attn_out, m.h, n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream);
   hip::LaunchEmbeddingRow(dev(weights.token_embd), RawType(weights.token_embd.type),
-                          c.n_vocab, n_embd, token, m.kn, stream);
-  hip::LaunchRmsNorm(m.kn, static_cast<const float*>(dev(layer.nextn_enorm)), m.kn, 1,
-                     n_embd, eps, stream);
-  hipMemcpyAsync(m.q, m.kn, n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream);
-  hipMemcpyAsync(m.q + n_embd, m.qn, n_embd * sizeof(float),
-                 hipMemcpyDeviceToDevice, stream);
-  hip::LaunchGemv(dev(layer.nextn_eh_proj), Storage(layer.nextn_eh_proj.type), n_embd,
-                  2 * n_embd, m.q, m.x, stream);
+                          c.n_vocab, n_embd, token, m.mtp_zip, stream);
+  hip::LaunchRmsNormRows(m.attn_out, n_embd,
+                         static_cast<const float*>(dev(layer.nextn_hnorm)),
+                         m.mtp_zip + n_embd, 2 * n_embd, 1, n_embd, eps, stream);
+  WarmMtpRows(1, position, m.x, m.h);
 
-  hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.attn_norm)), m.h, 1,
-                     n_embd, eps, stream);
   // Same MLA block as the trunk, on block 42's own weights and cache.
   hip::LaunchGemv(dev(layer.mla_q), Storage(layer.mla_q.type),
                   heads * c.n_head_dim_mla, n_embd, m.h, m.q, stream);
   hip::LaunchSplitQ(m.q, m.qn, m.q_pe, heads, c.NopeDim(), c.n_rot, stream);
-  hip::LaunchGemv(dev(layer.mla_kv_a), Storage(layer.mla_kv_a.type),
-                  latent + c.n_rot, n_embd, m.h, m.kvq, stream);
-  hip::LaunchRmsNorm(m.kvq, static_cast<const float*>(dev(layer.mla_kv_a_norm)),
-                     m.latent, 1, latent, eps, stream);
   hip::LaunchRope(m.q_pe, heads, c.n_rot, c.n_rot, position, c.rope_freq_base,
                   m.rope_neox, stream);
-  hip::LaunchRope(m.kvq + latent, 1, c.n_rot, c.n_rot, position, c.rope_freq_base,
-                  true, stream);
-  hip::LaunchMlaAppend(m.latent, m.kvq + latent, m.mla_cache[c.n_layer], position,
-                       latent, c.n_rot, stream);
   hip::LaunchGemv(dev(layer.mla_gate), Storage(layer.mla_gate.type), heads, n_embd,
                   m.h, m.beta_pre, stream);
   hip::LaunchMlaAbsorbQ(m.qn, m.k_absorb[c.n_layer], m.q_abs, heads, stream);

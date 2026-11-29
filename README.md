@@ -63,10 +63,17 @@ at the bottom.
   (`tools/check_http_restore.py --dump`), and a 32-step speculative loop reproduces
   plain greedy token for token with logits delta 0 (`tests/mtp_test.cpp`). It is
   **off unless the server starts with `LING3_SPEC_DRAFTS=1`** because it measured
-  slower: acceptance at HEAD is 8/182 drafts (4.4 %) over three 64-token greedy
-  requests (3/61, 1/62, 4/59), and decode is **7.1-7.3 tok/s against 19.8-19.9**
-  without it. Greedy only (temperature 0, no penalty, constraint or reasoning
-  budget), K=1. `usage.draft_tokens` / `usage.draft_tokens_accepted` report the work
+  slower: acceptance is 8/182 drafts (4.4 %) over three 64-token greedy requests
+  (3/61, 1/62, 4/59) and decode is **7.1-7.3 tok/s against 19.8-19.9** without it.
+  Two defects behind that number are fixed — block 42's absorb matrices were
+  dequantised as Q8_0 although the file's only Q4_0 block is block 42, and the
+  block's own MLA cache was never warmed so a draft attended over zero rows — which
+  took the draft's mean KL to the trunk from 9.43 to 5.58 bits and the mean top-5
+  overlap from 0.75 to 1.25 of 5 (`LING3_MTP_PROBE=1` in `tests/mtp_test.cpp`), but
+  agreement is still 1/16 on the probe and 3/13 in the speculative loop, so the head
+  stays below the 60 % gate and speculation stays opt-in
+  (`notes/optimization-plan.md` D4). Greedy only (temperature 0, no penalty,
+  constraint or reasoning budget), K=1. `usage.draft_tokens` / `usage.draft_tokens_accepted` report the work
   and the server log carries `acceptance_pct`. See [docs/quality.md](docs/quality.md).
 - **Image input works at the engine level and through `gufo prompt --image`**: the
   mmproj tower (27 ViT blocks, vision M-RoPE, 2x2 merge, projector) encodes a 768x768
