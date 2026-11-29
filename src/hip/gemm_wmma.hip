@@ -502,7 +502,7 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
   const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of a 16-row slice
   // A operand: row r sits in lane 2r (r < 8) or 2r + 1 (r >= 8), k = byte index.
   const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
-  // This warp's 16 output columns and its share of the eight slices.
+  // This warp's 16 output columns and its share of the tile's slices.
   const int group = (tid >> 5) / kWarpsPerGroup;
   const int shard = (tid >> 5) % kWarpsPerGroup;
   const int n0 = blockIdx.x * kTileCols;
