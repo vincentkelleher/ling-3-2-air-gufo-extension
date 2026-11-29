@@ -1517,10 +1517,20 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // activations and the same float fold as the wide tile; the rest stay on the wide GEMM.
   const char* gemm_wmma_env = std::getenv("LING3_GEMM_WMMA");
   const bool gemm_wmma = gemm_wmma_env != nullptr && gemm_wmma_env[0] == '1';
+  // LING3_GEMM_128=1 takes the same projections with a 128-row activation tile: a block
+  // stages 64 weight rows once per 128 tokens and runs eight 16-row MMA slices over them,
+  // so the weight traffic per token is a quarter of the wide tile's. Shapes it does not
+  // stage, and batches under one 128-row tile, stay on the wide GEMM.
+  const char* gemm_128_env = std::getenv("LING3_GEMM_128");
+  const bool gemm_128 = gemm_128_env != nullptr && gemm_128_env[0] == '1';
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
                   hipStream_t chunk_stream) {
+    if (gemm_128 && hip::LaunchGemmVwmma128(matrix, type, rows, cols, x, batch, x_stride,
+                                           y, y_stride, chunk_stream)) {
+      return;
+    }
     if (gemm_wmma && hip::LaunchGemmVwmma(matrix, type, rows, cols, x, batch, x_stride, y,
                                          y_stride, chunk_stream)) {
       return;

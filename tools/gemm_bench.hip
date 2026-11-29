@@ -20,6 +20,10 @@
 // prepared quantisers and the prepared buffers they write) is reproduced here,
 // and its kernels are the engine's text.
 //
+// GEMM_BENCH_128=1 measures the 128-row tile: the reference runs the same batch
+// as four 32-row wide slices and the tiled column is `GemmVwmma128Kernel`, so both
+// cover 128 tokens per row of the table.
+//
 // What is measured, per shape, per quant: 32-token tile, prepared activations
 // (per 32 values and scales for Q8_0, per 256 plus per-32 sums for the
 // K-quants), the quantiser + GEMM pair as `LaunchGemmWide`/`LaunchGemmVwmma`
@@ -114,10 +118,11 @@ __device__ __forceinline__ void Q4ScaleMin(int index, const std::uint8_t* packed
 // variable, so the kernels name them directly.
 constexpr int kPreparedCols = 8192;
 constexpr int kGemmWideBatch = 32;
-__device__ signed char g_gemm_q[kGemmWideBatch * kPreparedCols];
-__device__ float g_gemm_s[kGemmWideBatch * (kPreparedCols / 256)];
-__device__ float g_gemm_s32[kGemmWideBatch * (kPreparedCols / 32)];
-__device__ int g_gemm_sum[kGemmWideBatch * (kPreparedCols / 32)];
+constexpr int kGemm128Batch = 128;  // the 128-row tile's prepared-activation width
+__device__ signed char g_gemm_q[kGemm128Batch * kPreparedCols];
+__device__ float g_gemm_s[kGemm128Batch * (kPreparedCols / 256)];
+__device__ float g_gemm_s32[kGemm128Batch * (kPreparedCols / 32)];
+__device__ int g_gemm_sum[kGemm128Batch * (kPreparedCols / 32)];
 
 // The engine's tiled GEMM, compiled from its own sources.
 #include "src/hip/wmma_iu8.hip"
@@ -483,6 +488,10 @@ double Rel(const Diff& diff) {
 
 /// GEMM_BENCH_2D: which tile the `tiled` column measures (see RunCase).
 int g_tile2d_mode = 0;
+/// GEMM_BENCH_128: the `tiled` column is the 128-row tile and the reference is a
+/// 128-row batch run through the wide GEMM as four 32-row slices, so the two
+/// columns cover the same tokens.
+bool g_use128 = false;
 
 struct Result {
   double ref_ms;
@@ -490,12 +499,14 @@ struct Result {
   Diff diff;
 };
 
-/// One shape, one quant, batch 32: run both paths, compare, time paired reps.
+/// One shape, one quant: run both paths, compare, time paired reps. The wide
+/// reference always runs in 32-row slices (that is `LaunchGemmWide`); the tiled
+/// column is the 128-row tile when GEMM_BENCH_128 is set, else a 32-row tile.
 Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
                std::mt19937& rng) {
   const int cols = shape.cols;
   const int rows = shape.rows;
-  const int batch = kGemmWideBatch;
+  const int batch = g_use128 ? kGemm128Batch : kGemmWideBatch;
   const int row_bytes = RowBytes(spec.quant, cols);
   std::vector<std::uint8_t> weights(static_cast<std::size_t>(rows) * row_bytes);
   FillWeights(weights, spec.quant, row_bytes, rng);
@@ -522,35 +533,58 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
 
   const int quant_grid_x = spec.quant == kQ8_0 ? (cols / 32 + 31) / 32
                                                : (cols / 256 + 31) / 32;
-  const dim3 quant_grid(quant_grid_x, batch);
-  const auto launch_quantize = [&]() {
+  const auto launch_quantize = [&](const float* x, int tiles) {
+    const dim3 quant_grid(quant_grid_x, tiles);
     if (spec.quant == kQ8_0) {
-      QuantizeGemmActivations32Kernel<<<quant_grid, 32>>>(dev_x, batch, cols, cols);
+      QuantizeGemmActivations32Kernel<<<quant_grid, 32>>>(x, tiles, cols, cols);
     } else {
-      QuantizeGemmActivationsKernel<<<quant_grid, 32>>>(dev_x, batch, cols, cols);
+      QuantizeGemmActivationsKernel<<<quant_grid, 32>>>(x, tiles, cols, cols);
     }
   };
+  // The wide reference in 32-row slices, i.e. exactly what `LaunchGemmWide` does.
   const auto launch_ref = [&]() {
-    launch_quantize();
-    if (spec.quant == kQ8_0) {
-      const int blocks = (rows + kGemmWideRowsPerBlock - 1) / kGemmWideRowsPerBlock;
-      GemmWideQ8_0Kernel<<<blocks, kThreads>>>(dev_w, dev_ref, rows, cols, row_bytes,
-                                               batch, rows);
-    } else if (spec.quant == kQ4K) {
-      GemmWideQ4KKernel<<<rows, kThreads>>>(dev_w, dev_ref, rows, cols, row_bytes, rows);
-    } else {
-      GemmWideQ6KKernel<<<rows, kThreads>>>(dev_w, dev_ref, rows, cols, row_bytes, rows);
+    for (int slice = 0; slice < batch; slice += kGemmWideBatch) {
+      launch_quantize(dev_x + static_cast<std::size_t>(slice) * cols, kGemmWideBatch);
+      float* y = dev_ref + static_cast<std::size_t>(slice) * rows;
+      if (spec.quant == kQ8_0) {
+        const int blocks = (rows + kGemmWideRowsPerBlock - 1) / kGemmWideRowsPerBlock;
+        GemmWideQ8_0Kernel<<<blocks, kThreads>>>(dev_w, y, rows, cols, row_bytes,
+                                                 kGemmWideBatch, rows);
+      } else if (spec.quant == kQ4K) {
+        GemmWideQ4KKernel<<<rows, kThreads>>>(dev_w, y, rows, cols, row_bytes, rows);
+      } else {
+        GemmWideQ6KKernel<<<rows, kThreads>>>(dev_w, y, rows, cols, row_bytes, rows);
+      }
     }
   };
   const dim3 tiled_grid((rows + kTileRows - 1) / kTileRows,
                         (batch + kGemmWmmaRows - 1) / kGemmWmmaRows);
+  const dim3 tiled128_grid((rows + kGemm128Cols - 1) / kGemm128Cols, 1);
   const dim3 tile2d_grid((rows + kTile2dCols - 1) / kTile2dCols,
                          (batch + kGemmWmmaRows - 1) / kGemmWmmaRows);
   // GEMM_BENCH_2D selects what the `tiled` column measures: 0 = the one-warp
   // 16x32 tile (master), 1 = the 2D 64x32 tile single buffered, 2 = double
   // buffered. The kernels and the grids differ, so the mode is fixed per run.
   const auto launch_tiled = [&](int mode) {
-    launch_quantize();
+    if (batch == kGemm128Batch) {
+      launch_quantize(dev_x, batch);
+      switch (spec.quant) {
+        case kQ8_0:
+          GemmVwmma128Kernel<kQ8_0><<<tiled128_grid, kGemm128Threads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+          break;
+        case kQ4K:
+          GemmVwmma128Kernel<kQ4K><<<tiled128_grid, kGemm128Threads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+          break;
+        default:
+          GemmVwmma128Kernel<kQ6K><<<tiled128_grid, kGemm128Threads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+          break;
+      }
+      return;
+    }
+    launch_quantize(dev_x, batch);
     if (mode == 0) {
       switch (spec.quant) {
         case kQ8_0:
@@ -710,12 +744,15 @@ int main(int argc, char** argv) {
   const int reps = argc > 1 ? std::atoi(argv[1]) : 5;
   const char* mode_env = std::getenv("GEMM_BENCH_2D");
   g_tile2d_mode = mode_env != nullptr ? std::atoi(mode_env) : 0;
-  std::printf("tile: %s\n", g_tile2d_mode == 0   ? "one warp per 16 columns x 32 rows"
+  const char* use128_env = std::getenv("GEMM_BENCH_128");
+  g_use128 = use128_env != nullptr && use128_env[0] == '1';
+  std::printf("tile: %s\n", g_use128            ? "128 rows x 64 columns, 8x16-row MMA slices"
+                          : g_tile2d_mode == 0   ? "one warp per 16 columns x 32 rows"
                           : g_tile2d_mode == 1 ? "2D 64 columns x 32 rows, single buffered"
                                                : "2D 64 columns x 32 rows, double buffered");
   std::mt19937 rng(12345);
   std::printf("== tiled int8 dense GEMM vs the wide GEMM (gfx1151, chunk %d) ==\n",
-              kGemmWideBatch);
+              g_use128 ? kGemm128Batch : kGemmWideBatch);
   std::printf(
       "%-15s %-5s %9s %9s %7s %8s %8s %9s %9s %8s\n", "shape", "quant", "rows", "cols",
       "wide_ms", "tiled_ms", "speedup", "wide GB/s", "tiled GB/s", "rel");
@@ -723,8 +760,13 @@ int main(int argc, char** argv) {
   for (const Shape& shape : kShapes) {
     for (const QuantSpec& spec : kQuants) {
       const Result result = RunCase(shape, spec, reps, rng);
-      const double bytes =
-          static_cast<double>(shape.rows) * RowBytes(spec.quant, shape.cols);
+      // Weight bytes moved per row tile: one launch's weights, times the number
+      // of 32-row slices the batch covers, so the column is comparable between
+      // the 32-row and 128-row rows of the table.
+      const double bytes = static_cast<double>(shape.rows) *
+                           RowBytes(spec.quant, shape.cols) *
+                           (static_cast<double>(g_use128 ? kGemm128Batch : kGemmWideBatch) /
+                            kGemmWideBatch);
       const double gbps_ref = bytes / (result.ref_ms * 1e6);
       const double gbps_tiled = bytes / (result.tiled_ms * 1e6);
       std::printf("%-15s %-5s %9d %9d %9.3f %9.3f %6.2fx %9.1f %10.1f %9.2e\n",

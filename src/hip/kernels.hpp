@@ -167,6 +167,18 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                                    std::size_t batch, std::size_t x_stride, float* y,
                                    std::size_t y_stride, hipStream_t stream);
 
+/// Tiled int8 GEMM with a 128-row activation tile (LING3_GEMM_128): the same prepared
+/// activations and the same fold as `LaunchGemmVwmma`, but a block owns 64 output columns
+/// and stages its weight block once per 128 tokens, then runs eight 16-row MMA slices over
+/// it, so the weight traffic per token falls 4x. Batches are processed in 128-row slices
+/// with `LaunchGemmWide` for the tail; returns false for a storage or shape it does not
+/// stage, and the caller keeps the wide GEMM for those.
+[[nodiscard]] bool LaunchGemmVwmma128(const void* weights, StorageType type,
+                                      std::size_t rows, std::size_t cols,
+                                      const float* x, std::size_t batch,
+                                      std::size_t x_stride, float* y,
+                                      std::size_t y_stride, hipStream_t stream);
+
 /// Quantizes `cols` activations in 256-wide blocks into `values` (cols int8s)
 /// and `scales` (cols/256 floats). Powers the prepared-activation GEMV path.
 void LaunchQuantizeActivations(const float* x, std::size_t cols,

@@ -417,3 +417,188 @@ __global__ void GemmTile2dKernel(const std::uint8_t* weights, float* y, int rows
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 128-row tile (LING3_GEMM_128): one block owns kGemm128Cols output columns and a
+// whole kGemm128Batch-row activation tile, and stages the block's weight rows for
+// one 256-code K-block in LDS once per tile. Every warp then loops the eight
+// 16-row MMA slices over that one staged weight tile, so a weight block is read
+// once per 128 tokens instead of once per 32 -- the traffic per token falls 4x
+// with the tile's LDS footprint unchanged in kind (16 KB for 64 weight rows x 256
+// codes, against the one-warp tile's 4 KB for 16 rows: per weight row staged it is
+// the same 256 bytes, and 16 KB still leaves 4 blocks per CU).
+//
+// The weight tile is the thing that must be shared: the activation slice for a
+// 16-row MMA is streamed from global (L2) per fragment, as in the one-warp tile,
+// and every warp of the block reads the same fragments, so L1 serves the block's
+// 4 warps.
+constexpr int kGemm128Warps = 4;
+constexpr int kGemm128Threads = kGemm128Warps * 32;
+constexpr int kGemm128Cols = kGemm128Warps * kTileRows;  // 64 output columns
+constexpr int kGemm128Rows = 8 * kTileRows;              // 128 activation rows
+static_assert(kGemm128Rows == kGemm128Batch, "one tile per 128-row slice");
+
+template <int QT>
+__global__ void GemmVwmma128Kernel(const std::uint8_t* weights, float* y, int rows,
+                                   int cols, int row_bytes, int batch, int y_stride) {
+  constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
+                         : QT == kQ5K ? sizeof(BlockQ5K)
+                         : QT == kQ8_0 ? 8 * sizeof(BlockQ8_0)  // one 256-code group
+                                       : sizeof(BlockQ6K);
+  constexpr bool kPairFold = QT != kQ6K;
+  constexpr bool kMinTerm = QT == kQ4K || QT == kQ5K;
+  __shared__ std::uint32_t lds[kGemm128Cols * kTileDwords];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int col = lane & 15;       // B operand: weight row n0 + 16*warp + col
+  const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of a 16-row slice
+  // A operand: row r sits in lane 2r (r < 8) or 2r + 1 (r >= 8), k = byte index.
+  const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
+  const int n0 = blockIdx.x * kGemm128Cols;
+  const int m0 = blockIdx.y * kGemm128Rows;
+  const int kblocks = cols / 256;
+  const int scale_stride = kPreparedCols / 256;  // per-256-block scales
+  const int group_stride = kPreparedCols / 32;   // per-32 sums and Q8_0 scales
+
+  // Two weight rows per lane: the staging row (this lane dequantises tile row
+  // tid/2) and the reading row (this lane holds column col of D, so it carries
+  // that weight row's block scales). Tail tiles clamp instead of reading past the
+  // matrix.
+  const int w_tile_row = kTileRows * warp + col;
+  const int stage_n = n0 + (tid >> 1) < rows ? n0 + (tid >> 1) : rows - 1;
+  const int read_n = n0 + w_tile_row < rows ? n0 + w_tile_row : rows - 1;
+  const std::uint8_t* const stage_row =
+      weights + static_cast<std::size_t>(stage_n) * row_bytes;
+  const std::uint8_t* const read_row =
+      weights + static_cast<std::size_t>(read_n) * row_bytes;
+
+  // This lane's A fragment row in each of the eight slices, and the activation
+  // row behind each of its D elements. A tail slice clamps into the prepared
+  // buffer and its results are not stored.
+  const std::uint8_t* a_rows[kGemm128Rows / kTileRows];
+#pragma unroll
+  for (int mt = 0; mt < kGemm128Rows / kTileRows; ++mt) {
+    const int token = m0 + kTileRows * mt + act_row;
+    a_rows[mt] = reinterpret_cast<const std::uint8_t*>(g_gemm_q) +
+                 static_cast<std::size_t>(token < batch ? token : batch - 1) *
+                     kPreparedCols;
+  }
+
+  float accf[kGemm128Rows / kTileRows][8];
+#pragma unroll
+  for (int mt = 0; mt < kGemm128Rows / kTileRows; ++mt) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) accf[mt][j] = 0.0f;
+  }
+  v8i zero;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) zero[j] = 0;
+
+  for (int b = 0; b < kblocks; ++b) {
+    __threadfence_block();
+    StageTile<QT>(stage_row + b * kBytes, lds, tid >> 1, tid & 1);
+    __syncthreads();
+    const std::uint8_t* block = read_row + b * kBytes;
+
+    float block_scale = 0.0f;
+    float block_min = 0.0f;
+    if constexpr (QT == kQ6K) {
+      block_scale = HalfToFloat(reinterpret_cast<const BlockQ6K*>(block)->d);
+    } else if constexpr (QT != kQ8_0) {
+      block_scale = HalfToFloat(reinterpret_cast<const BlockQ4K*>(block)->d);
+      if constexpr (QT == kQ5K) {
+        block_min = HalfToFloat(reinterpret_cast<const BlockQ5K*>(block)->dmin);
+      } else {
+        block_min = HalfToFloat(reinterpret_cast<const BlockQ4K*>(block)->dmin);
+      }
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < kGemm128Rows / kTileRows; ++mt) {
+      float act_scale[8];
+      if constexpr (QT != kQ8_0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int token = m0 + kTileRows * mt + 8 * half_row + j;
+          const int index = token < batch ? token : batch - 1;
+          act_scale[j] = g_gemm_s[static_cast<std::size_t>(index) * scale_stride + b];
+        }
+      }
+      v8i prev = zero;
+#pragma unroll
+      for (int t = 0; t < 16; ++t) {
+        const uint4 bfrag = *reinterpret_cast<const uint4*>(
+            lds + w_tile_row * kTileDwords + 4 * (t ^ (w_tile_row & 7)));
+        float weight_scale = 0.0f;
+        float weight_bias = 0.0f;
+        if constexpr (QT == kQ6K) {
+          weight_scale = block_scale * static_cast<float>(
+                                          reinterpret_cast<const std::int8_t*>(
+                                              reinterpret_cast<const BlockQ6K*>(block)
+                                                  ->scales)[t]);
+        } else if constexpr (QT == kQ8_0) {
+          if ((t & 1) == 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const int token = m0 + kTileRows * mt + 8 * half_row + j;
+              const int index = token < batch ? token : batch - 1;
+              act_scale[j] = g_gemm_s32[static_cast<std::size_t>(index) * group_stride +
+                                        8 * b + (t >> 1)];
+            }
+          }
+          weight_scale =
+              HalfToFloat((reinterpret_cast<const BlockQ8_0*>(block) + (t >> 1))->d);
+        } else {
+          float sc = 0.0f;
+          float m = 0.0f;
+          Q4ScaleMin(t >> 1,
+                     QT == kQ4K ? reinterpret_cast<const BlockQ4K*>(block)->scales
+                                : reinterpret_cast<const BlockQ5K*>(block)->scales,
+                     sc, m);
+          weight_scale = block_scale * sc;
+          weight_bias = block_min * m;
+        }
+        const uint4 afrag = *reinterpret_cast<const uint4*>(a_rows[mt] + 256 * b + 16 * t);
+        v8i acc;
+        if constexpr (kPairFold) {
+          acc = MmaIu8(afrag, bfrag, (t & 1) != 0 ? prev : zero);
+          prev = acc;
+        } else {
+          acc = MmaIu8(afrag, bfrag, zero);
+        }
+        if constexpr (kPairFold) {
+          if ((t & 1) == 0) continue;
+        }
+        const int group = (QT == kQ6K) ? t : (t >> 1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int token = m0 + kTileRows * mt + 8 * half_row + j;
+          const int index = token < batch ? token : batch - 1;
+          float value = weight_scale * static_cast<float>(acc[j]);
+          if constexpr (kMinTerm) {
+            value -= weight_bias * static_cast<float>(
+                                        g_gemm_sum[static_cast<std::size_t>(index) *
+                                                       group_stride +
+                                                   b * 8 + group]);
+          }
+          accf[mt][j] = fmaf(value, act_scale[j], accf[mt][j]);
+        }
+      }
+    }
+    __syncthreads();  // every warp is done with the staged tile before it is reused
+  }
+
+  if (n0 + w_tile_row >= rows) return;
+  // D: lane L, dword j -> row 8*(L/16) + j of the slice, column n0 + 16*warp + L%16.
+#pragma unroll
+  for (int mt = 0; mt < kGemm128Rows / kTileRows; ++mt) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int token = m0 + kTileRows * mt + 8 * half_row + j;
+      if (token >= batch) continue;
+      y[static_cast<std::size_t>(token) * y_stride + n0 + w_tile_row] = accf[mt][j];
+    }
+  }
+}
