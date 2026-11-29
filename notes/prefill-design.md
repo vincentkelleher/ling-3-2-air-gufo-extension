@@ -1161,3 +1161,25 @@ still selects the per-row path): 1.66x on its stage, 553 -> 608 tok/s end to end
 ctest green, decode untouched. Remaining pass at 3.98 s: the MLA stage is 0.58 s of it, so
 the wide chunk GEMM and the routed experts are now the two stages to look at. Flipping the
 default is its own commit.
+
+## 32-query MLA block: 553.4 -> 607.2 tok/s (2026-11-29)
+
+`MlaTiled32AttendKernel` runs 512 threads as two 16-row query groups scoring the same 16-key LDS
+tile, so a cache row is fetched once per 32 queries instead of once per 16. Extra rows are carried by
+threads, not wider per-thread tiles, so the register budget is unchanged: **151 VGPR, 0 scratch, 0
+spills, 47 488 B LDS**, and the per-row score/softmax/value order over the same key tiles is
+unchanged, so the output is **bit-identical** to the 16-row block (operator drift 0).
+
+| check | result |
+| --- | --- |
+| bench, 512 rows x 32 heads, cache 512/2048/2420 | tiled32 5.23/22.57/27.05 ms vs tiled16 8.03/39.75/47.74 (1.54x/1.77x/1.76x), vs the old per-row 33.87/117.94/145.43 |
+| in situ stage, chunk 512 | 973 -> **582 ms per pass (1.67x)** |
+| pp2048, chunk 512, median 3 | 553.4 -> **607.2** (3.99 s per pass) |
+| golden / decode / ctest | 4/4 with the knob on and unset / 19.39-19.40 unchanged / 12/12 |
+| live :8080, 2 414-token prompt | **609.09** `prompt_tokens_per_second` |
+| deployed | install digest `39d9b0c960db` |
+
+Remaining pass at 3.99 s: dense GEMM ~1.54 s (39 %), routed experts ~1.10 s (28 %), MLA ~0.58 s
+(15 %), the rest ~0.77 s. 1000 tok/s would need the pass at 2.42 s (1.64x); the dense tile at 256
+rows is the next measured lever, but the expert stage is latency-bound and the remaining stages are
+each within ~1.5-2x of their measured bounds.

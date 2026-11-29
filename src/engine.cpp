@@ -1682,12 +1682,13 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       const char* mla_tiled_env = std::getenv("LING3_MLA_TILED");
       const bool mla_tiled =
           !(mla_tiled_env != nullptr && mla_tiled_env[0] == '0');
-      // 32-query variant (`LING3_MLA_TILED32=1`): the same kernel with 512 threads and two
-      // 16-row query groups per block, so a cache tile is fetched once per 32 queries
-      // instead of once per 16 -- half the stage's L2 traffic. Opt-in until it is proven.
+      // 32-query block (default): 512 threads as two 16-row query groups scoring the same
+      // 16-key LDS tile, so a cache tile is fetched once per 32 queries instead of once per
+      // 16 -- 1.67x on the stage (973 -> 582 ms/pass), bit-identical to the 16-row block.
+      // LING3_MLA_TILED32=0 restores the 16-row block.
       const char* mla_tiled32_env = std::getenv("LING3_MLA_TILED32");
       const bool mla_tiled32 =
-          mla_tiled && mla_tiled32_env != nullptr && mla_tiled32_env[0] != '0';
+          mla_tiled && !(mla_tiled32_env != nullptr && mla_tiled32_env[0] == '0');
       if (mla_tiled32) {
         hip::LaunchMlaTiled32Attend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
                                     m.v_absorb[il], m.bmla_gate, rows, heads,
