@@ -378,3 +378,30 @@ dot one env var away, so the remaining lever is still the expert stage: 160 ms o
 numbers (the knob and the dot stay); (2) bucket-shaped activation gather or an MT=2
 row tile to close the 8.0 -> 4.4 ms gap; (3) the Q4_K gate's LDS staging, the same
 item that was on the list before this integration.
+
+## Tiled WMMA iu8 integrated: 71.9 -> 93.9 tok/s (2026-11-29)
+
+The wave32 IU8 fragment map is measured (tools/wmma_iu8_layout_probe.hip): A row r in lane 2r (r<8)
+or 2r+1 (r>=8) — half of A's lanes carry nothing; B column c in lanes c and c+16 (2x replication);
+D at (lane L, dword d) = row d + 8*(L/16), column L%16; and `neg_a`/`neg_b` are *signedness
+selectors*, not negation. With that map the tiled GEMM matches the engine dot to 4.6e-05..9.2e-05 abs
+in the standalone bench, and the engine dispatch (up/down from 1 row, Q4_K gate from 6 rows) gives:
+
+| check | result |
+| --- | --- |
+| pp2048, chunk 32 | dot 71.8 -> **93.86-93.88** median of 3 (25.78 s per pass) |
+| routed-MoE stage | 262.0 -> 159.8 ms/pass (1.64x) |
+| operator grouped case | 3.1e-2 abs / 1.2e-4 rel (scattered bucket rows; bench was 5e-5) |
+| golden set | **4/4** token-identical |
+| decode | 19.67/19.43 vs 19.66/19.44 (unchanged) |
+| live :8080, 2 414-token prompt | **94.45** `prompt_tokens_per_second` |
+| deployed | install digest `cf6714907c25` |
+
+Width is still flat (93.9-95.6 from 32 to 256 rows) because the buckets are heavy-tailed: a bucket of
+20 pairs needs two 16-row tiles, so its weight tile is read twice, and the activation rows a tile
+reads are scattered by pair index. The in-situ gain (5.1 ms/layer) is below the bench's 8.9 ms/layer
+for exactly that reason.
+
+**Next:** stage each bucket's activation rows contiguously (a gather into the scratch the tiled path
+already owns) and run two 16-row MMAs from one LDS weight tile, so a 32-row bucket reads its weights
+once. That is the measured gap between the bench and the engine, and the step toward 200+ tok/s.

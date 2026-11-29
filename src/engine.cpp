@@ -1803,16 +1803,17 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
             m.bpair_down,    m.bchunk_q8,      m.bchunk_scale,
             m.bchunk_sums,   m.bpair_q8,       m.bpair_scale,
             m.bpair_sums};
-        // Tiled WMMA int8 expert GEMM (`LING3_WMMA_MOE=1`, opt-in): up and down
-        // take the whole bucket schedule through the 16x16x16 matrix cores, the
-        // Q4_K gate only its buckets at or above the measured 6-row crossover.
-        // Not bit-identical to the prepared dot (integer accumulation order), so
-        // it stays opt-in until its own checks pass; the grouped dot is the default.
+        // Tiled WMMA int8 expert GEMM: up and down take the whole bucket schedule
+        // through the 16x16x16 matrix cores, the Q4_K gate only its buckets at or
+        // above the measured 6-row crossover. Not bit-identical to the prepared dot
+        // (integer accumulation order): operator grouped case 3.1e-2 abs / 1.2e-4 rel,
+        // golden 4/4, decode unchanged, pp2048 71.8 -> 93.9-95.6 tok/s.
+        // LING3_WMMA_MOE=0 restores the prepared dot.
         const char* wmma_env = std::getenv("LING3_WMMA_MOE");
         const auto launch_grouped =
-            wmma_env != nullptr && wmma_env[0] == '1'
-                ? &hip::LaunchMoeGatherGroupedWmma
-                : &hip::LaunchMoeGatherGrouped;
+            (wmma_env != nullptr && wmma_env[0] == '0')
+                ? &hip::LaunchMoeGatherGrouped
+                : &hip::LaunchMoeGatherGroupedWmma;
         grouped = launch_grouped(
             dev(layer.gate_exps), Storage(layer.gate_exps.type),
             dev(layer.up_exps), Storage(layer.up_exps.type),
