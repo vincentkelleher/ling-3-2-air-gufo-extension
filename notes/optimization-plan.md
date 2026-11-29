@@ -550,8 +550,10 @@ then the exactness evidence is the engine-level one: `ling3_air_mtp_test` 0 fail
 loop 16/16 accepted with tokens and logits delta 0 and an identical state digest over 32 tokens,
 plus the by-construction argument in §2.
 
-**Quality.** `ling3_air_mtp_test` 0 failures (16/16 drafts accepted, logits delta 0, state digest
-identical); the runner change touches no engine kernel.
+**Quality.** Golden set 4/4 token-identical (24 tokens, `plain`/`arithmetic`/`tool-call`/
+`thinking-on`), `ctest -R '^ling3_air'` 12/12 (10 run + `vision`/`image_forward` skipped as always),
+`ling3_air_mtp_test` 0 failures (16/16 drafts accepted, speculative loop tokens and logits delta 0,
+state digest identical); the runner change touches no engine kernel.
 
 **Environment note.** In this lane `/work` was absent and the pinned devshell had to be entered
 through `podman` (`d4i3/pod.sh`: `gufo-nix:/nix`, `ling32-work:/work`, this worktree at `/repo`,
