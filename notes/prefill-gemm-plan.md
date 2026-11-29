@@ -666,4 +666,45 @@ live :8080 2 414-token prompt **338.92**; deployed digest `8482ee572eb1`.
 other than Q4_0/Q5_K/Q6_K/Q8_0 to kF32, so the router `ffn_gate_inp` (512x2560, 40 layers, 0.71 s)
 and `ssm_beta` (32x2560, 35 layers, 0.21 s) never reach the wide tile; `LaunchGemm` slices F32 at
 `kMaxGemmBatch = 8`, so each weight row is read 32x per chunk (~6.7 GB at ~93 GB/s). A 32-token F32
-tile with warp-per-row keeps `DotRow<kF32>`'s lane order, so this one can be done exactly.
+tile with warp-per-row keeps `DotRow<kF32>`'s lane order, so this one can be done exactly -- it is
+now taken, see the last section (`GemmDotRowWideF32Kernel`, 338.3 -> 370.1 tok/s).
+
+## Results: the F32 wide tile -- 338.3 -> 370.1 tok/s (2026-11-29)
+
+The two projections the previous section left on the narrow tile are now on a 32-token F32 tile:
+`GemmDotRowWideF32Kernel` (`src/hip/kernels.hip`) is one warp per output row with 32 accumulators
+per lane, so lane `L` still accumulates `i = L, L+32, ...` in that order and reduces with
+`DotRow<kF32>`'s own `WarpSum` tree -- the tile only changes how many tokens share a weight read.
+`LaunchGemmWide` now routes `kF32` to it (any `cols`, since there is no prepared activation to
+match), so the `Gemm` dispatcher sends the router `ffn_gate_inp` (512 x 2560) and `ssm_beta`
+(32 x 2560) through it with no call-site change; the sub-32-token tail stays on `LaunchGemm`.
+
+**The first attempt was slower and the reason is measured.** The same kernel with the token tile
+staged in LDS (32 tokens x 128 columns, `__syncthreads()` per chunk) cost 1.000 s in 6 150 launches
+-- 162 us per launch at *both* grid shapes (the router's 64 blocks and `ssm_beta`'s 4), i.e. a
+per-launch cost that the work does not set: the block has 8 warps and every staged chunk makes all
+of them wait for one global load round behind a barrier. Reading the tile straight from global
+instead lets L1 serve the reuse (the block's warps walk the same 4 KB window per column step) and
+took the same work to 0.241 s. `rocprofv3 --kernel-trace`, one 2 420-row pass at chunk 256:
+
+| kernel | before | after |
+| --- | --- | --- |
+| `GemmDotRowKernel<0>` (F32, 8-token slices) | 0.911 s / 24 846 launches | 0.007 s / 246 (tails only) |
+| `GemmDotRowWideF32Kernel` | -- | **0.241 s / 6 150 launches** |
+| whole pass, kernel time | 7.172 s | **6.535 s** |
+
+| check | result |
+| --- | --- |
+| operator, `LaunchGemmWide` F32 vs four 8-token `LaunchGemm` slices, 33 x 2560 | **0 of 1 056 differ, worst abs 0** |
+| operator, same at 5 x 130 (inactive warps, odd width) | **0 of 160 differ, worst abs 0** |
+| pp2048, chunk 256, median of 3 (base `9635e1f`, same session) | 339.29 / 339.22 / 339.09 = **339.2 tok/s** |
+| pp2048, chunk 256, median of 3 | 368.79 / 370.12 / 370.25 = **370.1 tok/s** (earlier builds 370.0 and 372.1) = **+9.1 %** |
+| golden set, 24 steps | **4/4 token-identical** |
+| `ctest -R '^ling3_air'` | **12/12 passed** (2 vision tests skipped) |
+| decode 32 steps | 19.39-19.45 tok/s (unchanged: the per-row GEMV path, `Gemm` needs M > 1) |
+| operator suite | the **same 7** pre-existing failures as base `9635e1f`, compiled and run the same way (delta rule x2, router x2, `moe gather`, `gemm Q8_0`, `grouped moe wmma q8_0/q5_k` rel 1.509e-03) |
+
+The F32 stage is now 0.24 s of a 6.54 s pass (3.7 % of it, from 0.91 s / 12.7 %), so it is no longer
+a lever. Note the operator check has to run *last* in the suite: it draws from the shared `rng`, and
+inserting it mid-file moved the `grouped moe wmma q8_0/q5_k` relative error from 1.509e-03 to under
+its 1e-03 bound -- i.e. it would have "fixed" a pre-existing failure by changing that check's inputs.

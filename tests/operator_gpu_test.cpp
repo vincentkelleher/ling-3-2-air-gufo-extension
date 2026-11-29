@@ -1557,61 +1557,6 @@ int main() {
     HIP_CHECK(hipFree(dy_wide));
   }
 
-  // F32 wide GEMM (the router and `ssm_beta` shapes): one 32-token launch must equal four
-  // 8-token `LaunchGemm` slices bit for bit, because the wide tile keeps `DotRow<kF32>`'s
-  // lane-strided order and its shuffle tree and only widens the token tile. The odd width
-  // and row count at the end cover the guards (a block with inactive warps, a final
-  // partial LDS chunk).
-  for (const auto shape : {std::pair<int, int>{33, 2560}, std::pair<int, int>{5, 130}}) {
-    const int frows = shape.first, fcols = shape.second, fbatch = 32;
-    std::vector<float> fweights(static_cast<std::size_t>(frows) * fcols);
-    for (auto& value : fweights) value = dist(rng);
-    std::vector<float> fx(fbatch * fcols);
-    for (auto& value : fx) value = dist(rng);
-    const std::size_t fcount = static_cast<std::size_t>(fbatch) * frows;
-    void* fw = nullptr;
-    float* fdx = nullptr;
-    float* fdy_sliced = nullptr;
-    float* fdy_wide = nullptr;
-    HIP_CHECK(hipMalloc(&fw, fweights.size() * sizeof(float)));
-    HIP_CHECK(hipMalloc(&fdx, fx.size() * sizeof(float)));
-    HIP_CHECK(hipMalloc(&fdy_sliced, fcount * sizeof(float)));
-    HIP_CHECK(hipMalloc(&fdy_wide, fcount * sizeof(float)));
-    HIP_CHECK(hipMemcpy(fw, fweights.data(), fweights.size() * sizeof(float),
-                        hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(fdx, fx.data(), fx.size() * sizeof(float),
-                        hipMemcpyHostToDevice));
-    for (int slice = 0; slice < fbatch; slice += 8) {
-      hipk::LaunchGemm(fw, hipk::kF32, frows, fcols,
-                       fdx + static_cast<std::size_t>(slice) * fcols, 8, fcols,
-                       fdy_sliced + static_cast<std::size_t>(slice) * frows, frows, 0);
-    }
-    hipk::LaunchGemmWide(fw, hipk::kF32, frows, fcols, fdx, fbatch, fcols, fdy_wide,
-                         frows, 0);
-    HIP_CHECK(hipDeviceSynchronize());
-    std::vector<float> sliced(fcount), wide(fcount);
-    HIP_CHECK(hipMemcpy(sliced.data(), fdy_sliced, fcount * sizeof(float),
-                        hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(wide.data(), fdy_wide, fcount * sizeof(float),
-                        hipMemcpyDeviceToHost));
-    int mismatches = 0;
-    double worst = 0.0;
-    for (std::size_t i = 0; i < fcount; ++i) {
-      if (std::memcmp(&sliced[i], &wide[i], sizeof(float)) != 0) ++mismatches;
-      worst = std::max(worst, std::fabs(static_cast<double>(sliced[i]) - wide[i]));
-    }
-    char label[80];
-    std::snprintf(label, sizeof(label), "wide gemm vs 8-row slices F32 %dx%d", frows,
-                  fcols);
-    std::printf("     %s: %d of %zu values differ, worst abs %.9g\n", label, mismatches,
-                fcount, worst);
-    Check(mismatches == 0, label, mismatches, 0);
-    HIP_CHECK(hipFree(fw));
-    HIP_CHECK(hipFree(fdx));
-    HIP_CHECK(hipFree(fdy_sliced));
-    HIP_CHECK(hipFree(fdy_wide));
-  }
-
   // Q4_0 against an independent reference (tools/make_q40_fixture.py).
   if (const char* path = std::getenv("LING3_Q40_FIXTURE")) {
     FILE* file = std::fopen(path, "rb");
@@ -2111,6 +2056,61 @@ int main() {
     HIP_CHECK(hipFree(act_pair_scale)); HIP_CHECK(hipFree(act_pair_sums));
     HIP_CHECK(hipFree(act_x32)); HIP_CHECK(hipFree(act_x_scale32));
     HIP_CHECK(hipFree(act_pair32)); HIP_CHECK(hipFree(act_pair_scale32));
+  }
+
+  // F32 wide GEMM (the router and `ssm_beta` shapes): one 32-token launch must equal four
+  // 8-token `LaunchGemm` slices bit for bit, because the wide tile keeps `DotRow<kF32>`'s
+  // lane-strided order and its shuffle tree and only widens the token tile. The odd width
+  // and row count at the end cover the guards (a block with inactive warps, a final
+  // partial LDS chunk).
+  for (const auto shape : {std::pair<int, int>{33, 2560}, std::pair<int, int>{5, 130}}) {
+    const int frows = shape.first, fcols = shape.second, fbatch = 32;
+    std::vector<float> fweights(static_cast<std::size_t>(frows) * fcols);
+    for (auto& value : fweights) value = dist(rng);
+    std::vector<float> fx(fbatch * fcols);
+    for (auto& value : fx) value = dist(rng);
+    const std::size_t fcount = static_cast<std::size_t>(fbatch) * frows;
+    void* fw = nullptr;
+    float* fdx = nullptr;
+    float* fdy_sliced = nullptr;
+    float* fdy_wide = nullptr;
+    HIP_CHECK(hipMalloc(&fw, fweights.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&fdx, fx.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&fdy_sliced, fcount * sizeof(float)));
+    HIP_CHECK(hipMalloc(&fdy_wide, fcount * sizeof(float)));
+    HIP_CHECK(hipMemcpy(fw, fweights.data(), fweights.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(fdx, fx.data(), fx.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    for (int slice = 0; slice < fbatch; slice += 8) {
+      hipk::LaunchGemm(fw, hipk::kF32, frows, fcols,
+                       fdx + static_cast<std::size_t>(slice) * fcols, 8, fcols,
+                       fdy_sliced + static_cast<std::size_t>(slice) * frows, frows, 0);
+    }
+    hipk::LaunchGemmWide(fw, hipk::kF32, frows, fcols, fdx, fbatch, fcols, fdy_wide,
+                         frows, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> sliced(fcount), wide(fcount);
+    HIP_CHECK(hipMemcpy(sliced.data(), fdy_sliced, fcount * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(wide.data(), fdy_wide, fcount * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    int mismatches = 0;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < fcount; ++i) {
+      if (std::memcmp(&sliced[i], &wide[i], sizeof(float)) != 0) ++mismatches;
+      worst = std::max(worst, std::fabs(static_cast<double>(sliced[i]) - wide[i]));
+    }
+    char label[80];
+    std::snprintf(label, sizeof(label), "wide gemm vs 8-row slices F32 %dx%d", frows,
+                  fcols);
+    std::printf("     %s: %d of %zu values differ, worst abs %.9g\n", label, mismatches,
+                fcount, worst);
+    Check(mismatches == 0, label, mismatches, 0);
+    HIP_CHECK(hipFree(fw));
+    HIP_CHECK(hipFree(fdx));
+    HIP_CHECK(hipFree(fdy_sliced));
+    HIP_CHECK(hipFree(fdy_wide));
   }
 
   std::printf("operators: %d failures\n", Failures);
