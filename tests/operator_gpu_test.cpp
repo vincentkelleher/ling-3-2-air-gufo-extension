@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <random>
@@ -1425,9 +1426,12 @@ int main() {
 
   // Grouped expert MoE over a chunk: one launch per weight matrix, buckets built
   // on the device, must reproduce the per-row LaunchMoeGather exactly. This is
-  // the whole gate/up/down/combine pipeline, not just the dot.
+  // the whole gate/up/down/combine pipeline, not just the dot. 14 rows over 4
+  // experts with top-2 gives buckets of up to ~12 pairs, so the eight-pair block of
+  // the vectorised dot (LING3_EXPERT_DOT2) is exercised as well as its 2- and 1-pair
+  // tails.
   {
-    const int rows = 6, n_embd = 256, n_ff = 256, experts = 4, top_k = 2;
+    const int rows = 14, n_embd = 256, n_ff = 256, experts = 4, top_k = 2;
     const std::size_t q4_row = static_cast<std::size_t>(n_embd) / 256 * sizeof(BlockQ4K);
     const std::size_t q6_row = static_cast<std::size_t>(n_ff) / 256 * sizeof(BlockQ6K);
     std::vector<std::uint8_t> gate(experts * n_ff * q4_row);
@@ -1559,6 +1563,30 @@ int main() {
     }
     Check(launched, "grouped moe launched", launched ? 0.0 : 1.0, 0.0);
     Check(worst == 0.0, "grouped moe matches per-row", worst, 0.0);
+
+    // The vectorised pair dots have to reproduce both: the per-row reference and the
+    // grouped values above (same items, same order, same float ops per pair).
+    setenv("LING3_EXPERT_DOT2", "1", 1);
+    HIP_CHECK(hipMemset(dout_grouped, 0, x.size() * sizeof(float)));
+    const bool launched2 = hipk::LaunchMoeGatherGrouped(
+        dgate, hipk::kQ4K, dup, hipk::kQ4K, ddown, hipk::kQ6K, n_embd, n_ff, dx, rows,
+        top_k, dids, drouter, experts, work, dout_grouped, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    unsetenv("LING3_EXPERT_DOT2");
+    std::vector<float> dot2_out(x.size());
+    HIP_CHECK(hipMemcpy(dot2_out.data(), dout_grouped, x.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double worst2 = 0.0;
+    double worst_vs_grouped = 0.0;
+    for (std::size_t i = 0; i < row_out.size(); ++i) {
+      worst2 = std::max(worst2, std::fabs(static_cast<double>(row_out[i]) - dot2_out[i]));
+      worst_vs_grouped = std::max(worst_vs_grouped,
+                                  std::fabs(static_cast<double>(grouped_out[i]) - dot2_out[i]));
+    }
+    Check(launched2, "grouped moe dot2 launched", launched2 ? 0.0 : 1.0, 0.0);
+    Check(worst2 == 0.0, "grouped moe dot2 matches per-row", worst2, 0.0);
+    Check(worst_vs_grouped == 0.0, "grouped moe dot2 matches grouped", worst_vs_grouped,
+          0.0);
     HIP_CHECK(hipFree(dgate)); HIP_CHECK(hipFree(dup)); HIP_CHECK(hipFree(ddown));
     HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dout_row)); HIP_CHECK(hipFree(dout_grouped));
     HIP_CHECK(hipFree(dids)); HIP_CHECK(hipFree(drouter));

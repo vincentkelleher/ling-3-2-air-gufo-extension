@@ -764,3 +764,70 @@ slice, which the bench's single-call timing cannot see. Left opt-in as asked
 (`LING3_GEMM_WIDE=1`); this is the evidence a follow-up needs to make it the default, and
 the same 32-row tile is what the 256-row prefill plan in
 `notes/prefill-serving-baseline.md` 2.4 assumes.
+
+## Vectorised grouped pair dots, behind `LING3_EXPERT_DOT2`, 2026-11-29
+
+The grouped stage is dot/latency-bound (previous entry: 2.2x from grouping, then flat in
+chunk width), so this pass rewrote the dot's load shape and left its arithmetic alone.
+
+`DotRowPreGroupQ4K2`/`Q6K2` (`src/hip/kernels.hip`, selected by `LaunchGroupedExpertGemv`
+through `LING3_EXPERT_DOT2=1`):
+
+- **Activations as vectors.** A lane's item is 32 consecutive int8 values of one
+  `(block, group)`, so they are two 16-byte `uint4` loads instead of 32 scalar byte loads.
+  Each scalar load touched its own cache sector -- a warp's 32 lanes each hold a different
+  `(block, group)` item, so 32 lanes fetched 32 different sectors for one instruction. Per
+  item per pair the load count drops 32 -> 2.
+- **Packed codes as words.** The 32 Q4 codes of a group are eight 4-byte-aligned words (the
+  block is 144 bytes and the row 16-byte aligned, so `qs` at offset 4 is word-aligned) and
+  the four nibble codes per word are one shift and one `0x0F0F0F0F` mask, hoisted out of the
+  pair loop. Q6_K extracts each group's 16 codes once for all pairs rather than once per
+  pair, and reads the group's 16 activations as one `uint4` per pair.
+- **Pair batch 4** (`kGroupedPairs2`), not 8. Measured, the wider batch loses more to
+  occupancy than it gains from reloading weights less: 8 pairs 8.925 ms/row, **4 pairs
+  8.217**, 2 pairs 8.632 (one 2 420-row pass each, same binary shape).
+
+Exactness is by construction and measured: the item-to-lane mapping, the item order and the
+per-pair float expression are the ones the scalar form uses, and `sum_qa` is an exact
+integer sum, so only the code/activation products may be reordered. Operator suite (14 rows,
+4 experts, top-2, so buckets reach ~12 pairs and the 4/2/1-pair paths all run):
+
+| check | result |
+| --- | --- |
+| grouped MoE (scalar pair dots) vs per-row `LaunchMoeGather` | **worst diff 0** |
+| grouped MoE with `LING3_EXPERT_DOT2=1` vs per-row | **worst diff 0** |
+| grouped MoE with `LING3_EXPERT_DOT2=1` vs the scalar grouped path | **worst diff 0** |
+
+GPU time (`LING3_MOE_TIMING=1`, chunk 32, one 2 420-row pass, same binary, alternating):
+
+| routed-MoE stage | ms/row | |
+| --- | --- | --- |
+| scalar pair dots (default) | 9.445 | |
+| `LING3_EXPERT_DOT2=1` | **8.232** | **1.15x** |
+
+pp2048 at width 32, interleaved, one 2 420-row pass each, median of 3:
+
+| pass | run 1 | run 2 | run 3 | median |
+| --- | --- | --- | --- | --- |
+| default | 65.65 tok/s | 65.61 | 65.59 | 65.61 |
+| `LING3_EXPERT_DOT2=1` | 71.94 | 71.89 | 71.89 | **71.89** |
+
+**+9.6 %** end to end, which is the stage's share times 1.15x, so the two measurements agree.
+Golden set (chunked at width 32, 24 greedy tokens): **4/4 token-identical** with the flag on
+and off; `ctest -R '^ling3_air'` 12/12 (8 skipped without their model env, as recorded
+above).
+
+**The 1.25x stage bar was not reached, and the cause is the bucket shape at width 32, not the
+dot.** A 32-row chunk casts 256 selections over 512 experts, so the average bucket is 1.27
+pairs and 60 % of pairs sit in a bucket of one: the pair batch, which is the only thing that
+amortises a weight load, barely engages, and 60 % of the work runs in the 1-pair tail where
+the vectorised loads are the entire win. The same dot at width 256 (buckets ~4 pairs) still
+has to be measured; the pair-batch width it wants is a different trade there. What this pass
+also rules out: the byte-granular activation loads were worth 1.15x, so the remaining 8.2
+ms/row is not load *count* -- it is per-warp latency with too little work per warp (a working
+warp owns one row and ~81 items at width 32). The next lever is more parallelism per row
+(two warps over disjoint item ranges with the same reduction tree, 16 + 16 lanes folding
+`lane + lane + 16` first, which keeps every bit), not more vectorisation.
+
+Left opt-in as asked (`LING3_EXPERT_DOT2=1`); it is exact and +9.6 % on pp2048, which is the
+evidence a follow-up needs to make it the default.
