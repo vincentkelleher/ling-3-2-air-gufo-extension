@@ -481,6 +481,9 @@ double Rel(const Diff& diff) {
   return diff.max_abs / std::max(diff.ref_absmax, 1e-6);
 }
 
+/// GEMM_BENCH_2D: which tile the `tiled` column measures (see RunCase).
+int g_tile2d_mode = 0;
+
 struct Result {
   double ref_ms;
   double tiled_ms;
@@ -541,27 +544,65 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
   };
   const dim3 tiled_grid((rows + kTileRows - 1) / kTileRows,
                         (batch + kGemmWmmaRows - 1) / kGemmWmmaRows);
-  const auto launch_tiled = [&]() {
+  const dim3 tile2d_grid((rows + kTile2dCols - 1) / kTile2dCols,
+                         (batch + kGemmWmmaRows - 1) / kGemmWmmaRows);
+  // GEMM_BENCH_2D selects what the `tiled` column measures: 0 = the one-warp
+  // 16x32 tile (master), 1 = the 2D 64x32 tile single buffered, 2 = double
+  // buffered. The kernels and the grids differ, so the mode is fixed per run.
+  const auto launch_tiled = [&](int mode) {
     launch_quantize();
+    if (mode == 0) {
+      switch (spec.quant) {
+        case kQ8_0:
+          GemmVwmmaKernel<kQ8_0><<<tiled_grid, 32>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+          break;
+        case kQ4K:
+          GemmVwmmaKernel<kQ4K><<<tiled_grid, 32>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+          break;
+        default:
+          GemmVwmmaKernel<kQ6K><<<tiled_grid, 32>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+          break;
+      }
+      return;
+    }
     switch (spec.quant) {
       case kQ8_0:
-        GemmVwmmaKernel<kQ8_0><<<tiled_grid, 32>>>(
-            dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        if (mode == 2) {
+          GemmTile2dKernel<kQ8_0, true><<<tile2d_grid, kTile2dThreads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        } else {
+          GemmTile2dKernel<kQ8_0, false><<<tile2d_grid, kTile2dThreads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        }
         break;
       case kQ4K:
-        GemmVwmmaKernel<kQ4K><<<tiled_grid, 32>>>(
-            dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        if (mode == 2) {
+          GemmTile2dKernel<kQ4K, true><<<tile2d_grid, kTile2dThreads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        } else {
+          GemmTile2dKernel<kQ4K, false><<<tile2d_grid, kTile2dThreads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        }
         break;
       default:
-        GemmVwmmaKernel<kQ6K><<<tiled_grid, 32>>>(
-            dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        if (mode == 2) {
+          GemmTile2dKernel<kQ6K, true><<<tile2d_grid, kTile2dThreads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        } else {
+          GemmTile2dKernel<kQ6K, false><<<tile2d_grid, kTile2dThreads>>>(
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        }
         break;
     }
   };
 
   launch_ref();
-  launch_tiled();
-  CheckHip(hipDeviceSynchronize(), "first run");
+  CheckHip(hipDeviceSynchronize(), "ref run");
+  launch_tiled(g_tile2d_mode);
+  CheckHip(hipDeviceSynchronize(), "tiled run");
   CheckHip(hipMemcpy(y_ref.data(), dev_ref, y_ref.size() * sizeof(float),
                      hipMemcpyDeviceToHost),
            "copy y_ref");
@@ -586,7 +627,7 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
     CheckHip(hipEventElapsedTime(&elapsed, start, stop), "elapsed");
     ref_ms.push_back(elapsed);
     CheckHip(hipEventRecord(start), "record");
-    launch_tiled();
+    launch_tiled(g_tile2d_mode);
     CheckHip(hipEventRecord(stop), "record");
     CheckHip(hipEventSynchronize(stop), "sync");
     CheckHip(hipEventElapsedTime(&elapsed, start, stop), "elapsed");
@@ -667,6 +708,11 @@ bool CheckTails(const Shape& shape, std::mt19937& rng) {
 
 int main(int argc, char** argv) {
   const int reps = argc > 1 ? std::atoi(argv[1]) : 5;
+  const char* mode_env = std::getenv("GEMM_BENCH_2D");
+  g_tile2d_mode = mode_env != nullptr ? std::atoi(mode_env) : 0;
+  std::printf("tile: %s\n", g_tile2d_mode == 0   ? "one warp per 16 columns x 32 rows"
+                          : g_tile2d_mode == 1 ? "2D 64 columns x 32 rows, single buffered"
+                                               : "2D 64 columns x 32 rows, double buffered");
   std::mt19937 rng(12345);
   std::printf("== tiled int8 dense GEMM vs the wide GEMM (gfx1151, chunk %d) ==\n",
               kGemmWideBatch);

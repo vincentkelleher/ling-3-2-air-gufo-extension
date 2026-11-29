@@ -731,3 +731,55 @@ LDS-staged variant of the same kernel measured slower: 1.000 s vs 0.241 s).
 Remaining pass at 6.5 s: the Q8_0 wide GEMM 2.79 s (43 %), routed experts 1.35 s (21 %), tiled MLA
 0.95 s (15 %), everything else ~1.4 s. Next: the Q8_0 dense GEMM with a 2D block tile (32 rows x
 64 cols per block), the one stage where the earlier warp-per-16-columns tiling lost on most shapes.
+
+## Results: the 2D block tile — built, correct, and 0.45-1.21x, not 1.6x (2026-11-29)
+
+The task was to stop giving each warp its own 16-column tile and let one block own a 2D tile
+(`kTile2dCols` = 64 output columns x all 32 prepared activation rows, 4 warps, each warp 16 columns
+x two 16-row MMAs), staging the weight tile *and* the prepared activation tile in LDS once per
+256-code K-block, double buffered so the next K-block's loads run under the current one's MMAs.
+It is built (`GemmTile2dKernel<QT, kDb>` in `src/hip/gemm_wmma.hip`) and it is *correct* -- rel
+4.6e-07..8.0e-07 against the wide GEMM on all seven shapes and all three quants, batch tails
+`PASS` -- and it is **slower than the wide GEMM on every big shape**, so it is not wired into
+`LaunchGemmVwmma`: `LING3_GEMM_WMMA=1` still selects the one-warp 16x32 tile. The bench selects the
+new tile with `GEMM_BENCH_2D=1` (single buffered) or `=2` (double buffered).
+
+**Per-shape, Q8_0, chunk 32, medians of 3 paired repeats** (`tools/gemm_bench.hip`):
+
+| shape (N x K) | wide ms | 2D single ms | 2D db ms | 2D db speedup | wide GB/s | 2D db GB/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 0.206 | 0.235 | 0.263 | **0.78x** | 81 | 64 |
+| ffn down 2560x6144 | 0.171 | 0.352 | 0.239 | **0.71x** | 98 | 70 |
+| attn proj 4096x2560 | 0.142 | 0.185 | 0.180 | **0.79x** | 79 | 62 |
+| attn output 2560x4096 | 0.121 | 0.240 | 0.167 | **0.72x** | 92 | 67 |
+| shexp gate/up 768x2560 | 0.038 | 0.092 | 0.068 | **0.57x** | 54 | 31 |
+| shexp down 2560x768 | 0.045 | 0.050 | 0.037 | **1.21x** | 46 | 56 |
+| mla kv_a 576x2560 | 0.031 | 0.093 | 0.069 | **0.45x** | 51 | 23 |
+
+Q4_K/Q6_K through the same 2D tile stay correct but are irrelevant to this GGUF (no dense K-quant):
+Q6_K reaches 91-101 GB/s on the big shapes (the wide K-quant tile runs at 0.8-1.0 GB/s, so 96-112x
+faster), Q4_K 28-31 GB/s.
+
+**Why the 2D tile loses, measured.** Double buffering is worth a lot exactly where the block count
+is low (ffn down 0.48 -> 0.71x, attn output 0.50 -> 0.72x, kv_a 0.33 -> 0.45x: the previous K-block's
+DRAM latency was exposed), so the staging/overlap half of the design works. What it cannot fix is
+occupancy: the tile costs 16 KB of LDS for the weight block and 8 KB for the activation tile, so
+double buffered it is 48 KB per block = **one block, 4 warps, per CU**, and 64-column blocks leave
+only 96 blocks for ffn gate/up and 40 for ffn down against 40 CUs. The one-warp tile holds 4 KB and
+gets 4-10 blocks -- 4-10 independent load streams -- per CU. The 2D tile trades independent streams
+for reuse it already had (32 rows per staged weight byte either way), and the result is 0.45-1.21x of
+a kernel that is itself at 80-98 GB/s of weight reads.
+
+**The ceiling this records.** Every dense shape is bandwidth bound at 32 tokens per weight read
+(traffic is `rows x row_bytes` per launch for *both* kernels; the tile's shape cannot change it), the
+wide GEMM already runs at 80-98 GB/s isolated and ~150 GB/s in situ (L2), and the best this tile
+reaches is 70 GB/s. A 1.6x dense-stage win therefore needs either (a) >= 240 GB/s of weight reads —
+not reachable at this occupancy, and not in the 2D tile's control — or (b) fewer weight bytes, i.e.
+64/128/256 tokens per staged tile, which needs `kGemmWideBatch` and the quantiser grid to grow past
+32 rows. (b) is the measured lever and it is shared engine state, out of this change's scope; the
+knob stays opt-in, and the 2D tile stays bench-selectable until a traffic win exists to carry it.
+
+Not run in this lane: the in-situ stage timing, pp2048, golden, decode and ctest -- the tile is not on
+any engine path (the wide GEMM and the one-warp tile that `LING3_GEMM_WMMA=1` selects are untouched),
+so those numbers cannot have moved; `ling3_air_forward_test` and `ctest -R '^ling3_air'` are what
+confirm the new kernel compiles into the engine translation unit.

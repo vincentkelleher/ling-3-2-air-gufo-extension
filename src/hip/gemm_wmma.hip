@@ -208,3 +208,212 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 2D block tile: one block owns kTile2dCols output columns and both 16-row tiles
+// of the 32 prepared activation rows, and each warp owns 16 of those columns.
+// The weight tile (kTile2dCols rows x one 256-code K-block) and the activation
+// tile (32 rows x one 256-code K-block) are staged in LDS once per K-block and
+// read by every warp of the block, so the block's column count -- not the number
+// of warps per column -- sets the grid, and the next K-block's staging runs while
+// the current one's MMAs do (`kDb`, double buffered).
+constexpr int kTile2dWarps = 4;
+constexpr int kTile2dThreads = kTile2dWarps * 32;
+constexpr int kTile2dCols = kTile2dWarps * kTileRows;  // 64 output columns
+
+template <int QT, bool kDb>
+__global__ void GemmTile2dKernel(const std::uint8_t* weights, float* y, int rows,
+                                 int cols, int row_bytes, int batch, int y_stride) {
+  constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
+                         : QT == kQ5K ? sizeof(BlockQ5K)
+                         : QT == kQ8_0 ? 8 * sizeof(BlockQ8_0)  // one 256-code group
+                                       : sizeof(BlockQ6K);
+  constexpr bool kPairFold = QT != kQ6K;
+  constexpr bool kMinTerm = QT == kQ4K || QT == kQ5K;
+  constexpr int kBufs = kDb ? 2 : 1;
+  __shared__ std::uint32_t lds_w[kBufs][kTile2dCols * kTileDwords];
+  __shared__ std::uint32_t lds_a[kBufs][kGemmWmmaRows * kTileDwords];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int col = lane & 15;       // B operand: weight row n0 + 16*warp + col
+  const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of a 16-row tile
+  const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
+  const int n0 = blockIdx.x * kTile2dCols;
+  const int m0 = blockIdx.y * kGemmWmmaRows;
+  const int kblocks = cols / 256;
+  const int scale_stride = kPreparedCols / 256;  // per-256-block scales
+  const int group_stride = kPreparedCols / 32;   // per-32 sums and Q8_0 scales
+
+  // The lane's weight tile row (its output column inside the block) and, for the
+  // staging, the weight row it dequantises. A tail tile clamps instead of reading
+  // past the matrix.
+  const int w_tile_row = kTileRows * warp + col;
+  const int stage_n = n0 + (tid >> 1) < rows ? n0 + (tid >> 1) : rows - 1;
+  const int read_n = n0 + w_tile_row < rows ? n0 + w_tile_row : rows - 1;
+  const std::uint8_t* const stage_row =
+      weights + static_cast<std::size_t>(stage_n) * row_bytes;
+  const std::uint8_t* const read_row =
+      weights + static_cast<std::size_t>(read_n) * row_bytes;
+
+  // This lane's A fragment row inside each 16-row tile, and the activation row
+  // behind each of its D elements. The staged activation tile holds rows
+  // m0..m0+31, so the fragment row is clamped into it.
+  int a_tile[2];
+  int d_index[2][8];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    const int token = m0 + kTileRows * mt + act_row;
+    a_tile[mt] = (token < batch ? token : batch - 1) - m0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int t = m0 + kTileRows * mt + 8 * half_row + j;
+      d_index[mt][j] = t < batch ? t : batch - 1;
+    }
+  }
+
+  // Stage one 256-code K-block of the block's weight tile and of the activation
+  // tile. The weight staging keeps StageTile's contract (thread -> tile row
+  // tid/2, half tid%2), so four warps cover kTile2dCols = 64 rows; the activation
+  // copy walks the same swizzle the fragment read uses.
+  const auto stage = [&](int buf, int b) {
+    if (tid < kTile2dCols * 2) {
+      StageTile<QT>(stage_row + b * kBytes, lds_w[buf], tid >> 1, tid & 1);
+    }
+    std::uint32_t* tile = lds_a[buf];
+#pragma unroll
+    for (int i = tid; i < kGemmWmmaRows * 16; i += kTile2dThreads) {
+      const int row = i >> 4;   // activation row of the tile
+      const int quad = i & 15;  // 16-byte quad inside the 256-code block
+      const int token = m0 + row < batch ? m0 + row : batch - 1;
+      const uint4 v = *reinterpret_cast<const uint4*>(
+          g_gemm_q + static_cast<std::size_t>(token) * kPreparedCols + 256 * b +
+          16 * quad);
+      *reinterpret_cast<uint4*>(tile + Swzl(row, 4 * quad)) = v;
+    }
+  };
+
+  float accf[2][8];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) accf[mt][j] = 0.0f;
+  }
+  v8i zero;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) zero[j] = 0;
+
+  stage(0, 0);
+  __syncthreads();
+  for (int b = 0; b < kblocks; ++b) {
+    const int cur = kDb ? (b & 1) : 0;
+    // The other buffer was last read in the previous iteration, which the barrier
+    // at the end of it closes, so this staging may start before the MMAs below.
+    if (kDb && b + 1 < kblocks) stage(cur ^ 1, b + 1);
+    const std::uint32_t* const src = lds_w[cur];
+    const std::uint32_t* const atile = lds_a[cur];
+    const std::uint8_t* const block = read_row + b * kBytes;
+
+    float block_scale = 0.0f;
+    float block_min = 0.0f;
+    if constexpr (QT == kQ6K) {
+      block_scale = HalfToFloat(reinterpret_cast<const BlockQ6K*>(block)->d);
+    } else if constexpr (QT != kQ8_0) {
+      block_scale = HalfToFloat(reinterpret_cast<const BlockQ4K*>(block)->d);
+      if constexpr (QT == kQ5K) {
+        block_min = HalfToFloat(reinterpret_cast<const BlockQ5K*>(block)->dmin);
+      } else {
+        block_min = HalfToFloat(reinterpret_cast<const BlockQ4K*>(block)->dmin);
+      }
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      float act_scale[8];
+      if constexpr (QT != kQ8_0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          act_scale[j] =
+              g_gemm_s[static_cast<std::size_t>(d_index[mt][j]) * scale_stride + b];
+        }
+      }
+      v8i prev = zero;
+#pragma unroll
+      for (int t = 0; t < 16; ++t) {
+        const uint4 bfrag = *reinterpret_cast<const uint4*>(
+            src + Swzl(w_tile_row, 4 * t));
+        const uint4 afrag = *reinterpret_cast<const uint4*>(
+            atile + Swzl(a_tile[mt], 4 * t));
+        float weight_scale = 0.0f;
+        float weight_bias = 0.0f;
+        if constexpr (QT == kQ6K) {
+          weight_scale = block_scale * static_cast<float>(
+                                          reinterpret_cast<const std::int8_t*>(
+                                              reinterpret_cast<const BlockQ6K*>(block)
+                                                  ->scales)[t]);
+        } else if constexpr (QT == kQ8_0) {
+          if ((t & 1) == 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              act_scale[j] =
+                  g_gemm_s32[static_cast<std::size_t>(d_index[mt][j]) * group_stride +
+                             8 * b + (t >> 1)];
+            }
+          }
+          weight_scale =
+              HalfToFloat((reinterpret_cast<const BlockQ8_0*>(block) + (t >> 1))->d);
+        } else {
+          float sc = 0.0f;
+          float m = 0.0f;
+          Q4ScaleMin(t >> 1,
+                     QT == kQ4K ? reinterpret_cast<const BlockQ4K*>(block)->scales
+                                : reinterpret_cast<const BlockQ5K*>(block)->scales,
+                     sc, m);
+          weight_scale = block_scale * sc;
+          weight_bias = block_min * m;
+        }
+        v8i acc;
+        if constexpr (kPairFold) {
+          acc = MmaIu8(afrag, bfrag, (t & 1) != 0 ? prev : zero);
+          prev = acc;
+        } else {
+          acc = MmaIu8(afrag, bfrag, zero);
+        }
+        if constexpr (kPairFold) {
+          if ((t & 1) == 0) continue;
+        }
+        const int group = (QT == kQ6K) ? t : (t >> 1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float value = weight_scale * static_cast<float>(acc[j]);
+          if constexpr (kMinTerm) {
+            value -= weight_bias * static_cast<float>(
+                                        g_gemm_sum[static_cast<std::size_t>(
+                                                       d_index[mt][j]) *
+                                                       group_stride +
+                                                   b * 8 + group]);
+          }
+          accf[mt][j] = fmaf(value, act_scale[j], accf[mt][j]);
+        }
+      }
+    }
+    __syncthreads();
+    if (!kDb && b + 1 < kblocks) {
+      stage(0, b + 1);
+      __syncthreads();
+    }
+  }
+
+  if (n0 + w_tile_row >= rows) return;
+  // D: lane L, dword j -> row 8*(L/16) + j of the tile, column n0 + 16*warp + L%16.
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int token = m0 + kTileRows * mt + 8 * half_row + j;
+      if (token >= batch) continue;
+      y[static_cast<std::size_t>(token) * y_stride + n0 + w_tile_row] = accf[mt][j];
+    }
+  }
+}
