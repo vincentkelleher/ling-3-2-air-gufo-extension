@@ -29,6 +29,8 @@
 // Usage: wmma_f16_layout_probe
 #include <hip/hip_runtime.h>
 
+#include "src/hip/wmma_f16.hip"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -40,7 +42,11 @@
 #include <set>
 #include <vector>
 
+namespace gufo::ext::ling3_air::hip::wmma_f16 {}  // the shipped header's namespace
+
 namespace {
+
+namespace wmma_f16 = gufo::ext::ling3_air::hip::wmma_f16;
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef _Float16 v8h __attribute__((ext_vector_type(8)));
@@ -221,6 +227,28 @@ __global__ void BenchKernel(const _Float16* __restrict__ src, long iters,
     for (int t = 0; t < kAccs; ++t) sum += static_cast<float>(acci[t][0]);
   }
   if (sum == 12345.0f) out[0] = sum;
+}
+
+/// Drives the shipped header end to end: stage a row-major A tile and a k-major B
+/// tile into LDS fragments with wmma_f16::StoreAFragment/StoreBFragment, reload
+/// them as this lane's operand registers and run the mma, writing D out in the
+/// header's D order.
+__global__ void HeaderTileKernel(const _Float16* a, int a_stride,
+                                 const _Float16* b, int b_stride,
+                                 float* d_out) {
+  __shared__ _Float16 frag[2 * wmma_f16::kFragmentHalves];
+  const int lane = threadIdx.x;
+  wmma_f16::StoreAFragment(a, a_stride, frag, lane);
+  wmma_f16::StoreBFragment(b, b_stride, frag + wmma_f16::kFragmentHalves, lane);
+  __syncwarp();
+  const wmma_f16::v16h av = wmma_f16::LoadFragment(frag, lane);
+  const wmma_f16::v16h bv =
+      wmma_f16::LoadFragment(frag + wmma_f16::kFragmentHalves, lane);
+  wmma_f16::v8f acc;
+  for (int f = 0; f < wmma_f16::kDFloats; ++f) acc[f] = 0.0f;
+  const wmma_f16::v8f d = wmma_f16::MmaF16(av, bv, acc);
+#pragma unroll
+  for (int f = 0; f < wmma_f16::kDFloats; ++f) d_out[lane * 8 + f] = d[f];
 }
 
 void Check(hipError_t status, const char* what) {
@@ -582,24 +610,80 @@ Map Extract(Device& dev, const char* label, bool verbose) {
   return m;
 }
 
-/// Pack a 16x16 A tile (row-major [r][k]) through the recovered map.
-std::vector<_Float16> PackA(const Map& m, const _Float16 a[kSide][kSide]) {
+// The map in closed form -- this is exactly what src/hip/wmma_f16.hip documents.
+// A row r lives in lane 2r (r < 8) or 2r + 1 (r >= 8); B column c owns lane c (for
+// D rows 0-7) and lane c + 16 (for D rows 8-15); D (lane L, dword d) is row
+// d + 8*(L/16), column L%16.
+int LaneOfRow(int r) { return r < 8 ? 2 * r : 2 * r + 1; }
+int SlotOfA(int r, int k) { return LaneOfRow(r) * kHalfPerLane + k; }
+int SlotOfB(int c, int k, int row_half) {
+  return (c + kSide * row_half) * kHalfPerLane + k;
+}
+int SlotOfD(int r, int c) { return (c + kSide * (r / 8)) * kDPerLane + r % 8; }
+
+/// Pack a 16x16 A tile (row-major [r][k]) by the closed-form map.
+std::vector<_Float16> PackA(const Map&, const _Float16 a[kSide][kSide]) {
   std::vector<_Float16> out(kSlots, static_cast<_Float16>(0.0f));
-  for (int q = 0; q < kSlots; ++q) {
-    if (m.row_of[q] < 0 || m.k_of_a[q] < 0) continue;
-    out[q] = a[m.row_of[q]][m.k_of_a[q]];
+  for (int r = 0; r < kSide; ++r) {
+    for (int k = 0; k < kSide; ++k) out[SlotOfA(r, k)] = a[r][k];
   }
   return out;
 }
 
-/// Pack a 16x16 B tile ([k][column]) through the recovered map.
-std::vector<_Float16> PackB(const Map& m, const _Float16 b[kSide][kSide]) {
+/// Pack a 16x16 B tile ([k][column]) by the closed-form map: the low row half goes
+/// to lane c, the high row half to lane c + 16, and the halves carry the same k.
+std::vector<_Float16> PackB(const Map&, const _Float16 b[kSide][kSide]) {
   std::vector<_Float16> out(kSlots, static_cast<_Float16>(0.0f));
-  for (int p = 0; p < kSlots; ++p) {
-    if (m.col_of[p] < 0 || m.k_of_b[p] < 0) continue;
-    out[p] = b[m.k_of_b[p]][m.col_of[p]];
+  for (int c = 0; c < kSide; ++c) {
+    for (int k = 0; k < kSide; ++k) {
+      for (int half = 0; half < 2; ++half) {
+        out[SlotOfB(c, k, half)] = b[k][c];
+      }
+    }
   }
   return out;
+}
+
+/// Does the measured map equal the closed form above?
+int CrossCheckClosedForm(const Map& m, const char* label) {
+  int diffs = 0;
+  for (int r = 0; r < kSide; ++r) {
+    for (int k = 0; k < kSide; ++k) {
+      const int q = SlotOfA(r, k);
+      if (m.row_of[q] != r || m.k_of_a[q] != k) ++diffs;
+    }
+  }
+  for (int c = 0; c < kSide; ++c) {
+    for (int k = 0; k < kSide; ++k) {
+      for (int half = 0; half < 2; ++half) {
+        const int p = SlotOfB(c, k, half);
+        if (m.col_of[p] != c || m.k_of_b[p] != k) ++diffs;
+      }
+    }
+  }
+  for (int r = 0; r < kSide; ++r) {
+    for (int c = 0; c < kSide; ++c) {
+      const int s = m.d_per_lane == kDPerLane
+                        ? SlotOfD(r, c)
+                        : (c + kSide * (r / 8)) * 16 + 2 * (r % 8);
+      if (m.row_of_d[s] != r || m.col_of_d[s] != c) ++diffs;
+    }
+  }
+  // Dead operand slots: everything the closed form does not name.
+  std::vector<int> named(kSlots, 0);
+  for (int r = 0; r < kSide; ++r) {
+    for (int k = 0; k < kSide; ++k) {
+      named[SlotOfA(r, k)] = 1;
+      named[SlotOfB(r, k, 0)] = 1;
+      named[SlotOfB(r, k, 1)] = 1;
+    }
+  }
+  for (int q = 0; q < kSlots; ++q) {
+    if (m.row_of[q] >= 0 && !named[q]) ++diffs;
+  }
+  std::printf("%s: closed-form map vs measured, %d differing entries\n", label,
+              diffs);
+  return diffs;
 }
 
 struct Validation {
@@ -661,7 +745,11 @@ Validation Validate(Device& dev, const Map& m) {
       scale = std::max(scale, std::fabs(ref));
       int readouts = 0;
       for (int s = 0; s < n_d; ++s) {
-        if (m.row_of_d[s] != r || m.col_of_d[s] != c) continue;
+        // The f32-out form puts D at (lane, dword) = SlotOfD. The f16-out form
+        // has 16 readouts per lane and keeps D in the even halves only (measured),
+        // so its index is lane*16 + 2*(r % 8).
+        const int f16_pos = (c + kSide * (r / 8)) * 16 + 2 * (r % 8);
+        if (s != (kF16Out ? f16_pos : SlotOfD(r, c))) continue;
         ++readouts;
         const double err = std::fabs(got[s] - ref);
         v.max_abs_err = std::max(v.max_abs_err, err);
@@ -672,7 +760,49 @@ Validation Validate(Device& dev, const Map& m) {
       if (readouts == 0) ++v.mismatched;
     }
   }
-  v.pass = v.all_ones_min == 16.0 && v.all_ones_max == 16.0 &&
+  // Header check: the same random tile through src/hip/wmma_f16.hip's staging,
+  // mma wrapper and D order, which must reproduce the tile kernel exactly. The
+  // header ships the f32-out form only, so this runs once.
+  int header_diffs = 0;
+  if constexpr (!kF16Out) {
+    _Float16* dev_a = nullptr;
+    _Float16* dev_b = nullptr;
+    float* dev_out = nullptr;
+    Check(hipMalloc(&dev_a, kSide * kSide * sizeof(_Float16)), "malloc header a");
+    Check(hipMalloc(&dev_b, kSide * kSide * sizeof(_Float16)), "malloc header b");
+    Check(hipMalloc(&dev_out, wmma_f16::kOutFloats * sizeof(float)), "malloc header d");
+    Check(hipMemcpy(dev_a, a, kSide * kSide * sizeof(_Float16),
+                    hipMemcpyHostToDevice),
+          "copy header a");
+    Check(hipMemcpy(dev_b, b, kSide * kSide * sizeof(_Float16),
+                    hipMemcpyHostToDevice),
+          "copy header b");
+    HeaderTileKernel<<<1, kLanes>>>(dev_a, kSide, dev_b, kSide, dev_out);
+    Check(hipGetLastError(), "launch header tile");
+    Check(hipDeviceSynchronize(), "sync header tile");
+    std::vector<float> out(wmma_f16::kOutFloats);
+    Check(hipMemcpy(out.data(), dev_out, wmma_f16::kOutFloats * sizeof(float),
+                    hipMemcpyDeviceToHost),
+          "copy header d");
+    for (int r = 0; r < kSide; ++r) {
+      for (int c = 0; c < kSide; ++c) {
+        // 16 half of A and B are packed into the vectors the header documents, so
+        // the D order is the only thing left to compare.
+        const int want = wmma_f16::DIndex(r, c);
+        if (std::fabs(static_cast<double>(out[want]) - got[SlotOfD(r, c)]) > 0.0) {
+          ++header_diffs;
+        }
+      }
+    }
+    hipFree(dev_a);
+    hipFree(dev_b);
+    hipFree(dev_out);
+  }
+  if constexpr (!kF16Out) {
+    std::printf("header staging/mma/D order vs tile kernel: %d differing "
+                "elements\n", header_diffs);
+  }
+  v.pass = header_diffs == 0 && v.all_ones_min == 16.0 && v.all_ones_max == 16.0 &&
            v.max_rel_err <= kTolerance && v.mismatched == 0;
   std::printf("all-ones D = %.1f .. %.1f (expect 16.0); random tile: max |err| "
               "= %.3g (%.3g relative, |ref| <= %.2f), %d mismatched\n",
@@ -736,9 +866,11 @@ int main() {
               "(%d values)\n", kLanes, kHalfPerLane, kLanes, kDPerLane, kDElems);
 
   const Map m32 = Extract<false>(dev, "v_wmma_f32_16x16x16_f16", true);
+  const int form32 = CrossCheckClosedForm(m32, "v_wmma_f32_16x16x16_f16");
   const Validation v32 = Validate<false>(dev, m32);
 
   const Map m16 = Extract<true>(dev, "v_wmma_f16_16x16x16_f16", true);
+  const int form16 = CrossCheckClosedForm(m16, "v_wmma_f16_16x16x16_f16");
   const Validation v16 = Validate<true>(dev, m16);
 
   int operand_diffs = 0;
@@ -787,7 +919,7 @@ int main() {
   BenchThroughput<1>(dev, "f16 in / f16 out");
   BenchThroughput<2>(dev, "iu8 in / i32 out");
 
-  const bool pass = v32.pass && v16.pass && v32.max_abs_err < 1e-2;
+  const bool pass = v32.pass && v16.pass && form32 == 0 && form16 == 0;
   std::printf("\nprobe: %s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;
 }
