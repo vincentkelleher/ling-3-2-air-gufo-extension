@@ -789,6 +789,22 @@ this block shape; that is a different decomposition (per-head-shared cache tiles
 latent accumulators and the query absorb (SIMT, 5 % of the block's work, `attn_k_b` is fp32 in
 global). Expressible as: the fp16 path is the fp32 path's arithmetic on fp16 operands.
 
+#### P1 — parent verification (2026-11-29, clean build, GPU exclusive)
+
+- A/B in this session: `LING3_MLA_F16=0` 670.88/671.15 tok/s vs `=1` **699.29/698.04** (chunk 1024,
+  pp2048), golden **4/4**, decode 23.89 (unchanged), `ctest -R '^ling3_air'` **12/12**.
+- **Perplexity parity is now measured, not assumed.** `tools/ppl_check.py` (new) tokenises a text with
+  the engine's own tokenizer, then scores chosen positions by chunked-prefilling the prefix through
+  `LING3_CHUNK_TOKEN_IDS` (new harness mode, added here) and reading the last row's logits, so the
+  fp16 path (M > 1) is what is scored, with identical ids for both settings. Paired over **192
+  positions on two texts**: mean dNLL **-0.0128 nats**, SD 0.367, SE 0.026 (t = -0.48), 95 % CI
+  [-0.065, +0.039] -- parity within measurement noise, i.e. no detectable perplexity change.
+- Logit-level: at the last position of three real-prose prompts the fp16 path differs by max |d| 1.2-1.6
+  on individual logits with top-1 identical, and the max |d| is the same at chunk 64/256/1024, so the
+  drift is fp16 operand rounding, not a chunk-size indexing bug.
+- KDA is not convertible to fp16 as written (the `e^{+-cum}` range above); it stays fp32 at 0.34 s and
+  is occupancy-bound, which is recorded here as a boundary rather than an unfinished port.
+
 **KDA: not converted, and the reason is numeric, not effort.** Every one of the four sub-chunk
 matmuls contracts over a factor of `e^{+-cum}`: `kn = k e^{-cum}` reaches `e^{80}` and
 `kc = k e^{cum}` reaches `e^{-80}` in the model's own worst case (`kda.gate_lower_bound = -5` over

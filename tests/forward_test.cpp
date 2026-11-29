@@ -275,6 +275,55 @@ int main(int argc, char** argv) {
     std::printf("token ids: %zu steps, argmax %d\n", position, static_cast<int>(engine->Argmax()));
     return out ? 0 : 1;
   }
+
+  // Chunked prefill of an explicit id list: exercises the batched kernels (M > 1)
+  // for a fixed prefix and dumps the last row's logits, which is what a perplexity
+  // check needs (one position per run, identical ids for both knob settings).
+  if (const char* ids = std::getenv("LING3_CHUNK_TOKEN_IDS")) {
+    std::vector<std::int32_t> tokens;
+    for (const char* p = ids; *p != '\0';) {
+      char* end = nullptr;
+      const long value = std::strtol(p, &end, 10);
+      if (end == p) {
+        if (*p == ',') {
+          ++p;
+          continue;
+        }
+        break;
+      }
+      tokens.push_back(static_cast<std::int32_t>(value));
+      p = end;
+    }
+    if (tokens.empty()) {
+      std::fprintf(stderr, "LING3_CHUNK_TOKEN_IDS is empty\n");
+      return 2;
+    }
+    // The engine buffers one chunk at a time (ling::Engine::kPrefillChunkRows), and the
+    // engine-level expression pins the same width: feed the prefix in those chunks,
+    // starting each one at the running position so the state is the plain prefill's.
+    for (std::size_t offset = 0; offset < tokens.size();
+         offset += ling::Engine::kPrefillChunkRows) {
+      const std::size_t count =
+          std::min(tokens.size() - offset, ling::Engine::kPrefillChunkRows);
+      if (!engine->PrefillChunk(tokens.data() + offset, count,
+                                static_cast<std::uint32_t>(offset), -1, &error)) {
+        std::fprintf(stderr, "chunk ids: %s\n", error.c_str());
+        return 1;
+      }
+    }
+    std::vector<float> logits(engine->VocabSize());
+    engine->ReadLogits(logits.data());
+    const char* out_path = std::getenv("LING3_FINAL_LOGITS_F32");
+    if (out_path == nullptr) {
+      std::fprintf(stderr, "set LING3_FINAL_LOGITS_F32\n");
+      return 2;
+    }
+    std::ofstream out(out_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+    std::printf("chunk ids: %zu rows, argmax %d\n", tokens.size(),
+                static_cast<int>(engine->Argmax()));
+    return out ? 0 : 1;
+  }
   std::int32_t token = use_prompt ? prompt_tokens.front() : 156891;
   std::vector<ling::text::TokenId> produced;
   std::size_t position = 0;
