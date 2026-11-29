@@ -1094,3 +1094,28 @@ is untouched (19.4 tok/s both widths, golden 4/4, 12/12).
 Extrapolating the same 1.65x-per-doubling: a 1024-row chunk would cut the routed stage to ~1.03 s,
 ~585 tok/s, for +267 MiB. That is the whole remaining headroom from width alone; the expert dot's
 per-row latency is what still has to change.
+
+## 512-row chunk: 513.8 -> 553.4 tok/s (2026-11-29)
+
+`Engine::kPrefillChunkRows` is 512 now (every chunk buffer, the grouped-MoE workspace and the Q8_0
+per-32 buffers scale from it; the runner's `pass_tokens`/`prefill_alignment` read it instead of
+repeating 256). Memory delta measured: 546 408 B/row of chunk scratch, **+133.4 MiB** at 512 rows
+(peak RSS 76 926 vs 76 885 MiB - below resolution against the resident model; a 1024-row chunk would
+still fit in the 118 GiB free).
+
+| check | result |
+| --- | --- |
+| pp2048, chunk 512 vs 256 (median 3) | 513.4 -> **553.4** (4.37 s per pass, +7.7 %) |
+| live :8080, 2 414-token prompt | 500.6 -> **544.0** `prompt_tokens_per_second` |
+| golden / decode / ctest | 4/4 / unchanged / 12/12 |
+| launcher audit | no other row-width assumption (the remaining 256s are K-quant super-blocks, thread counts, the 512-expert count) |
+
+Why only +7.7 % and not the ~+13 % a traffic halving would give: the routed-expert stage costs 1.65x
+time for 2x rows, so it is **latency-bound, not traffic-bound** at this point; halving the pass count
+recovers only 18 % of that stage. This closes the chunk-width lever for the expert stage: 32 -> 256
+was flat, 256 -> 512 is +7.7 %, and the limit is per-launch latency, not bytes.
+
+Remaining pass at 4.37 s: dense GEMM ~1.54 s (35 %), routed experts ~1.1 s (25 %), tiled MLA ~0.95 s
+(22 %), the rest ~0.8 s. To reach 1000 tok/s the pass would have to halve again; each of those three
+stages is now within ~2x of its measured bound (dense 4 blocks/CU, expert latency, MLA L2 at
+~700 GB/s).
