@@ -1989,7 +1989,19 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // bit-identical.
       const char* mla_stage4_env = std::getenv("LING3_MLA_STAGE4");
       const bool mla_stage4 = !(mla_stage4_env != nullptr && mla_stage4_env[0] == '0');
-      if (mla_tiled32) {
+      // fp16 matrix-core attention (default): the same 32-query block with `Q.K^T`, `P.V`
+      // and the value absorb on `v_wmma_f32_16x16x16_f16`, fp16 operand tiles in LDS and
+      // the online-softmax state in fp32. 1.39x on the stage (13.41 -> 9.66 ms per layer at
+      // cache 2420, tools/mla_bench.hip), pp2048 668.3 -> 696.3 tok/s, decode unchanged (the
+      // decode path is per-row, M == 1). LING3_MLA_F16=0 restores the fp32 tiled block.
+      const char* mla_f16_env = std::getenv("LING3_MLA_F16");
+      const bool mla_f16 =
+          mla_tiled32 && !(mla_f16_env != nullptr && mla_f16_env[0] == '0');
+      if (mla_f16) {
+        hip::LaunchMlaF16Attend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
+                                m.v_absorb[il], m.bmla_gate, rows, heads, start_position,
+                                start_position + rows, m.bgated, v_dim, heads, stream);
+      } else if (mla_tiled32) {
         hip::LaunchMlaTiled32Attend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
                                     m.v_absorb[il], m.bmla_gate, rows, heads,
                                     start_position, start_position + rows, m.bgated, v_dim,

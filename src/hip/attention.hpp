@@ -98,4 +98,16 @@ void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float*
                             std::size_t cache_len, float* out, std::size_t out_stride,
                             std::size_t gate_stride, bool vec_stage, hipStream_t stream);
 
+/// The same 32-row tiled attention with the two big matmuls on the fp16 matrix cores,
+/// behind `LING3_MLA_F16`: `Q.K^T` and `P.V` run as `v_wmma_f32_16x16x16_f16` (see
+/// `wmma_f16.hip`) against fp16 operands staged in LDS, and the value absorb runs the same
+/// way. The online-softmax max/sum, the row scales and the latent accumulators stay fp32,
+/// so this is the fp32 path's arithmetic with fp16 operands: it agrees to fp16 operand
+/// rounding (~1e-3 relative on the scores) rather than to fp32 noise.
+void LaunchMlaF16Attend(const float* q_nope, const float* q_pe, const float* wk_b,
+                        const float* cache, const float* wv_b, const float* gate,
+                        std::size_t rows, std::size_t heads, std::size_t position0,
+                        std::size_t cache_len, float* out, std::size_t out_stride,
+                        std::size_t gate_stride, hipStream_t stream);
+
 }  // namespace gufo::ext::ling3_air::hip

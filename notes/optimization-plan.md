@@ -744,6 +744,66 @@ state and the cumulative gate stay fp32 in KDA. The iu8 expert GEMM already pays
 is 2x the matrix" cost twice over (512 slots per operand), so the fp16 staging pattern -- one
 32-byte store per lane, one 32-byte load per lane in the hot loop -- is the shape to copy.
 
+#### P1 results — MLA on the fp16 cores (measured), KDA not converted
+
+**Bench** (`tools/mla_bench.hip`, 256 rows x 32 heads, median of 3 x 5 reps; f16 is
+`MlaF16AttendKernel` behind `LING3_MLA_F16`, tiled32 is the fp32 block it replaces):
+
+| cache | current (ms) | tiled32 (ms) | f16 (ms) | f16 vs tiled32 | f16 max abs | f16 max rel |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 | 19.93 | 3.13 | **2.36** | 1.33x | 1.02e-03 | 3.72e-01 |
+| 2048 | 65.91 | 11.36 | **8.22** | 1.38x | 6.96e-04 | 2.34e-01 |
+| 2420 | 78.83 | 13.41 | **9.66** | 1.39x | 6.52e-04 | 2.60e-01 |
+| **8192** | 288.65 | 45.92 | **33.37** | 1.38x | 3.65e-04 | 1.44e-01 |
+
+The `max rel` column is the bench's own `max(|ref|, 1e-3)` denominator, so it is dominated by
+outputs near zero: against an output scale of max |out| = 2.65 the absolute 6.5e-04 is 2.5e-04
+relative, i.e. ~fp16 operand rounding (11 mantissa bits). The fp32 tiled block's own drift from
+the reference path is 3.6e-06 absolute -- four orders below the fp16 form, as expected. The 8 192
+row is the long-context probe P1 asked for (MLA is what an 8K prefill spends its time in).
+
+**In situ** (pp2048 = 2 420 tokens, `LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=1024`, GPU exclusive,
+server stopped): **696.64 / 696.25 / 695.98 tok/s, median 696.25**, against 669.12 / 668.12 with
+`LING3_MLA_F16=0` in the same session (+4.1 %; the stage is 0.52 -> 0.375 s per pass). Decode
+(steps 16) 25.84 / 25.92 with `LING3_MLA_F16` on against 25.90 / 25.82 with it off -- unchanged,
+as it must be: the decode path is per-row (M == 1) and never reaches this kernel. Golden set **4/4 token-identical** for 24 tokens (`tools/golden_set_ids.py`, plain /
+arithmetic / tool-call / thinking-on) with the fp16 path on by default. Perplexity: there is no
+perplexity tool in this tree, so parity is carried by the golden set plus the recorded logit-scale
+diff above; the plan's "ppl parity" line is still open for a proper fixed-text harness.
+
+**Why only 1.39x and not the 4x the 44.6 TFLOP/s headroom suggests.** The stage stopped being
+compute-bound: `MlaTiled32AttendKernel` already ran at ~3.1 TFLOP/s of the ~10 TFLOP/s VALU peak,
+and what the fp16 form removes is arithmetic that was overlapping the real limit. Per (q_tile, head)
+block the kernel re-reads the whole causal key range from the cache: at 32 queries per block that is
+**12.8 GB of L2 reads per 2 420-row pass per MLA layer**, and the measured 9.66 ms for 12.8 GB is
+**1.3 TB/s** -- the L2 ceiling. The staging alone accounts for essentially the whole stage now.
+Cutting it needs more query rows per block, and the LDS budget is what stops that: the fp16 query
+tile is 32 x 576 halves = 36 KB, and the key/value tile needs **two** layouts (key-major for
+`Q.K^T`'s B operand, latent-major for `P.V`'s k = key contraction); both plus the tile is 77 KB
+against the 64 KB per-workgroup limit, so `P.V` gathers its B operand out of the key-major tile
+(16 stride-576 half loads per lane per output tile) and 32 queries is the most that fits. 64
+queries (6.4 GB, the plan's 4x) needs a 72 KB query tile and is unreachable with fp16 operands in
+this block shape; that is a different decomposition (per-head-shared cache tiles), not a knob.
+
+**What was kept in fp32**: the online-softmax running max/sum, the per-row rescale factors, the
+latent accumulators and the query absorb (SIMT, 5 % of the block's work, `attn_k_b` is fp32 in
+global). Expressible as: the fp16 path is the fp32 path's arithmetic on fp16 operands.
+
+**KDA: not converted, and the reason is numeric, not effort.** Every one of the four sub-chunk
+matmuls contracts over a factor of `e^{+-cum}`: `kn = k e^{-cum}` reaches `e^{80}` and
+`kc = k e^{cum}` reaches `e^{-80}` in the model's own worst case (`kda.gate_lower_bound = -5` over
+`kSub = 16` rows, the bound `src/hip/layers.hip` documents), while fp16 covers 6e-08 .. 6.5e+04
+(~e^27 with denormals). A per-state-column scale cancels out of `M.kc`, `M.qc`, `kn^T.delta`, the A
+and B Grams *simultaneously* (scale `M[:,i]` and `kc[:,i], qc[:,i]` by `alpha[i]` and
+`kn[:,i]` by `1/alpha[i]`: dot, acc2, A and B are all invariant), but `kn` and `kc` then still each
+span `e^{80}` across the sub-chunk, which no single `alpha` fixes. So a straightforward fp16 cast of
+those operands is not representable, and converting KDA needs either a per-row-and-column rescaling
+that the delta rule's UT substitution does not factorise through, or a data-dependent split of the
+sub-chunk. That is a design change, not a port: **KDA stays fp32 SIMT and no knob was added**; the
+0.34 s stage is untouched. (Its measured 0.98 ms per 256 rows is far from any compute ceiling -- the
+128-thread, 32-block shape runs 4 warps per CU on 20 CUs -- so the win there is occupancy, not
+matrix cores.)
+
 ### P2 — WMMA-native repacked dense projections, zero-spill tile, fused QKV/gate-up, FP16 router
 
 **Expected: 850 → 1 100–1 250 tok/s (saves ~0.85–1.0 s; crosses 1 000).**
@@ -820,7 +880,7 @@ unchanged.
 | 3 | D2 decode expert lane map + launch bounds | decode | **38–41 tok/s** | operator + golden + depth 0/512/2048 |
 | 4 | D4 MTP root cause + light rollback + 2-token verify | decode | **60–70 effective** | acceptance >60 %, greedy identical |
 | 5 | D3 HIP graphs | decode | **not worth it** (measured ≤0.2 %, see D3 results) | probe: graph replay saves 0.04 ms per 1 665 launches |
-| 6 | P1 fp16 WMMA MLA + KDA | prefill | **830–880 tok/s** | bench diffs, golden, ppl, 8K MLA |
+| 6 | P1 fp16 WMMA MLA + KDA | prefill | **830–880** (MLA only: **696 measured**, see P1 results) | bench diffs, golden, ppl, 8K MLA |
 | 7 | P2 repacked dense GEMM + fused QKV + FP16 router | prefill | **1 100–1 250** | golden, top-5, ctest, live >1 050 |
 | 8 | P3 32-row bucket tile + 2 048 chunk | prefill | **1 300–1 450** | no spills, golden, decode unchanged |
 | 9 | P4 fusion + graphs | both | **~1 450–1 600** | live soak, multi-turn restore |
