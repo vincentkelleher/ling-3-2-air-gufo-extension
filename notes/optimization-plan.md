@@ -466,6 +466,94 @@ stage 3 of this card was meant to remove.
 `tests/mtp_test.cpp` 0 failures (restore round-trip, `VerifyDrafts` rows and the state digest still
 bit-exact).
 
+#### D4 iteration 2 results (measured 2026-11-29, GPU exclusive, one session)
+
+**Verdict: the remaining divergence was a third block-42 defect, found by the numerical reference
+and fixed. Acceptance is now 94 % on the probe, 88.9 % over three 64-token engine probes and
+64.7 % over the same three requests through HTTP, so the 60 % gate is met; greedy output is
+byte-identical at the engine level (32-token speculative loop, logits delta 0). Speculation is
+still ~2x slower than plain decode with the existing checkpoint-and-re-feed verify, so it stays
+opt-in. Stage 3 (cheap rollback + keep the verify state) was attempted and reverted: the chunked
+verify pass's state is not bit-identical to the token path's, so keeping it broke byte identity.**
+
+**The reference.** `tools/mtp_reference.py` reads block 42's weights straight out of the three GGUF
+shards (its own Q4_0/Q8_0/F32 dequantisers) and recomputes one `ForwardMtp` call in float64:
+`enorm(embed) | hnorm(h)` -> `eh_proj` -> `attn_norm` -> `mla_q`/rope -> absorbed q -> the block's
+own `kv_a`/norm/rope cache row -> scores/softmax/latent over all cache rows -> v-absorb *
+sigmoid(gate) -> `mla_out` -> residual -> `ffn_norm` -> router -> 8 routed experts + shared expert ->
+`layer_output_norm` -> `output.weight` -> logits. Every quantised dot reproduces the engine's
+per-32 activation rounding, so a correct stage agrees to ~1e-3 relative and a wrong one does not.
+The dump side is `LING3_MTP_DUMP=<dir>` in `Engine::ForwardMtp` (`mtp_<position>_<stage>.bin`, one
+file per stage, plus `_meta.txt`); `LING3_MTP_PROBE=1` also records the trunk's own logit row, so
+the tool reports the block's inherent agreement with the trunk, not just engine-vs-reference.
+
+Stage-by-stage diff at position 25 (26 cache rows), before the fix:
+
+| stage | max abs diff | relative | verdict |
+| --- | --- | --- | --- |
+| `embed`, `zip` (enorm+hnorm) | 0 / 6e-08 | 0 / 8e-08 | ok |
+| `eh_proj` (Q4_0), `attn_norm` | 3.4e-04 / 2.7e-04 | 5e-05 / 2e-04 | ok |
+| `q` (Q4_0), `q_nope`, `q_rope` | 5.6e-03 / 5.6e-03 / 5.1e-03 | 7e-04 / 1e-03 / 6e-04 | ok |
+| `gate_pre`, `q_abs` (`attn_k_b` Q4_0) | 6.3e-04 / 7.1e-03 | 2e-04 / 1e-03 | ok |
+| `kv_norm`, `kv_rope`, cache row | 4.4e-03 | 6e-04 | ok |
+| `scores`, `probs`, `latent` | 8.8e-03 / 8.9e-04 / 2.1e-03 | 9e-04 / 1e-03 / 1e-03 | ok |
+| `mla_out`, `attn_out`, `x_resid` | 4.4e-04 / 3.2e-03 / 3.2e-03 | 6e-04 / 8e-04 / 3e-04 | ok |
+| `ffn_norm`, `moe_logits`, router `moe_ids`/`moe_weights` | 2e-03 / 3.3e-03 / 2.5e-04 | 1e-03 / 4e-04 / 5e-04 | ok, ids exact |
+| `expert_up` (**the divergence**) | 7.10 | **1.02** | FAIL |
+| `expert_gate`, `expert_down` | 19.2 / 21.0 | 5.8 / 4.8 | FAIL |
+| `x_moe`, `x_ffn`, `head_norm`, `logits` | 9.3 / 9.3 / 8.9 / 11.5 | 0.72 / 0.47 / 1.26 / 0.51 | FAIL (cascade) |
+| engine argmax vs reference argmax | 156904 vs 2838 | - | diverged |
+
+So the block's attention, ridge of quantised projections, absorb matrices, router, gate and weights
+were already right; only the **routed expert FFN** was wrong. `LaunchGemvExperts`' storage switch had
+cases for F32/Q8_0/Q4_K/Q5_K/Q6_K and **no `kQ4_0`**, so for block 42's expert tables it launched
+*no kernel at all* and `expert_gate`/`expert_up`/`expert_down` kept stale scratch. Block 42 is the
+file's only Q4_0 block, so no trunk path could show it, and unlike the absorb bug (which produced
+noise) this one silently did nothing. One `case kQ4_0:` fixed it; the reference then passes at every
+stage (`PASS`, engine and reference argmax identical) on positions 25-27, with the remaining
+sub-percent differences being int8 activation-rounding ties.
+
+**Acceptance before/after.**
+
+| measure | before (iteration 1) | after |
+| --- | --- | --- |
+| `LING3_MTP_PROBE=1`, 16 steps | 1/16 (6 %), KL 5.58 bits, top-5 1.25/5 | **15/16 (94 %)**, KL 0.176 bits, top-5 3.50/5 |
+| engine, 64 greedy steps x3 prompts (`LING3_MTP=1`) | 3/61, 1/62, 4/59 = 8/182 (4.4 %) | **51/63, 58/63, 59/63 = 168/189 (88.9 %)** |
+| HTTP, 64-token greedy x3 (`usage.draft_tokens*`) | 8/182 (4.4 %) | **31/32, 20/44, 24/40 = 75/116 (64.7 %)** |
+| `tests/mtp_test.cpp` speculative loop, 32 tokens | 1/30 | **16/16 accepted, tokens and logits delta 0 vs plain greedy** |
+
+**Rate.** Plain decode is unchanged: 26.20 tok/s at depth 0 (`tools/bench_report.py --depths 0
+--steps 16 --runs 3 --chunked-prefill 1024`), 26.2 tok/s through HTTP. Speculation is still slower:
+12.3-14.7 tok/s through HTTP (the same three 64-token requests) and 32 tokens in 2.24 s (14.3 tok/s)
+in `tests/mtp_test.cpp`, against 7.1-7.3 tok/s before the three fixes. The step still pays one draft
+(block 42 only, ~8.8 MB), one full trunk verify pass and one or two re-feed token passes, plus the
+155 MB `SnapshotState`/`RestoreState` pair; at 65 % acceptance that is ~1.4 trunk passes per emitted
+token, i.e. why it loses to plain decode.
+
+**Stage 3, attempted and reverted.** The cheap version needs no rollback: keep the verify pass's
+state when the draft is accepted (the pass has already consumed both tokens and left the last row's
+logits, hidden and MTP carry in place) and drop the draft's own checkpoint (`ForwardMtp` only writes
+block 42's row for the token the trunk is about to consume). That was implemented in
+`Engine::VerifyDrafts` (warm block 42's rows and carry `m.h` into `m.base_hidden`), in
+`Ling3Runner::DecodeStep` and in `tests/mtp_test.cpp`, and it is **wrong**: the chunked verify pass's
+state is not bit-identical to two `ForwardToken` calls (the speculative loop diverges at token 25,
+max logit delta 30.5), so keeping it breaks greedy identity. Reverted; the honest cost is that
+stage 3 needs the one-step KDA rollback the design card asks for (double-buffered conv/delta, MLA
+position decrement) rather than state reuse. That is the next step, not a small edit.
+
+**Open item.** Through HTTP, spec-on and spec-off completions are byte-identical for 1 of the 3
+64-token prompts and differ for the other 2, at acceptance levels the old 4.4 % never reached. The
+engine-level loop is exact, so the difference is in the runner's speculative bookkeeping (position,
+sampler or piece assembly) and must be found before speculation can ship: until then MTP stays
+opt-in and the serving path is not proven lossless.
+
+**Quality.** Golden set 4/4 token-identical (24 tokens: `plain`/`arithmetic`/`tool-call`/
+`thinking-on`), `ctest -R '^ling3_air'` 10 passed + 2 skipped (`vision`, `image_forward`, as
+always), `tests/mtp_test.cpp` 0 failures (restore round-trip, `VerifyDrafts` rows, state digest and
+the 32-token speculative loop all bit-exact). `usage.draft_tokens` / `usage.draft_tokens_accepted`
+report 116 / 75 over the three HTTP requests and the server log's `acceptance_pct` matches each
+request (45.5 / 60.0 / 96.9).
+
 ### D5 (optional, gated) — Attention re-quantisation
 
 Only if D1–D4 land and more single-token decode is wanted: Q8_0 attention → Q6_K (bytes -25 %) or
