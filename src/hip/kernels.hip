@@ -2142,6 +2142,85 @@ __global__ void SiluMulKernel(const float* x, const float* gate, float* y,
   }
 }
 
+/// The routed Mixture-of-Experts epilogue in one launch: `Silu(gate)` times `up`, the fp32
+/// product itself, and the per-slot quantisations the down matrix's readers need. The three
+/// separate launches read and wrote the same pair rows three times (`LaunchSilu` in place,
+/// `LaunchMulInto` in place, then `LaunchQuantizeActivationBatch` and, for a Q8_0 down
+/// matrix, `LaunchQuantizeActivation32Batch`); here a value is computed once and every
+/// buffer is written from it. The arithmetic is theirs element for element --
+/// `v / (1 + expf(-v)) * up` with the same operand order, amax over the same 256-value
+/// block (or 32-value group), `__float2int_rn(v * (1/scale))`, the same clamp -- so the
+/// codes, scales, integer sums and fp32 product are bit-identical; the block maximum and
+/// the integer sums are order-independent reductions over the same values.
+///
+/// One warp per 256-value block, lane `l` owning the eight values `8l .. 8l+7`: the block
+/// maximum is one warp reduction, and the eight 32-value groups (four lanes each) are a
+/// quad shuffle, which is also where the per-256 integer sums come from.
+template <bool kQ8_0>
+__global__ void SiluMulQuantizeBatchKernel(const float* gate, const float* up, float* act,
+                                           int cols, std::int8_t* q, float* scales,
+                                           int* sums, std::int8_t* q32, float* scales32) {
+  const int blocks = cols / 256;
+  const int b = blockIdx.x;
+  const int slot = blockIdx.y;
+  if (b >= blocks) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+  const std::size_t base = static_cast<std::size_t>(slot) * cols + b * 256;
+  float value[8];
+  float amax = 0.0f;
+  float quad_amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int i = 8 * lane + j;
+    const float g = gate[base + i];
+    const float product = (g / (1.0f + expf(-g))) * up[base + i];
+    value[j] = product;
+    act[base + i] = product;
+    const float magnitude = fabsf(product);
+    amax = fmaxf(amax, magnitude);
+    quad_amax = fmaxf(quad_amax, magnitude);
+  }
+  const float block_amax = WarpMax(amax);
+  const float scale = block_amax > 0.0f ? block_amax / 127.0f : 1.0f;
+  const float inverse = 1.0f / scale;
+  if (lane == 0) {
+    scales[static_cast<std::size_t>(slot) * blocks + b] = scale;
+  }
+  int code_sum = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    int a = __float2int_rn(value[j] * inverse);
+    a = a > 127 ? 127 : (a < -127 ? -127 : a);
+    q[base + 8 * lane + j] = static_cast<std::int8_t>(a);
+    code_sum += a;
+  }
+  if constexpr (kQ8_0) {
+    // Q8_0's granularity: the four lanes that own a 32-value group reduce within it.
+    quad_amax = fmaxf(quad_amax, __shfl_xor(quad_amax, 1));
+    quad_amax = fmaxf(quad_amax, __shfl_xor(quad_amax, 2));
+    const float group_scale = quad_amax > 0.0f ? quad_amax / 127.0f : 1.0f;
+    const float group_inverse = 1.0f / group_scale;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      int a = __float2int_rn(value[j] * group_inverse);
+      a = a > 127 ? 127 : (a < -127 ? -127 : a);
+      q32[base + 8 * lane + j] = static_cast<std::int8_t>(a);
+    }
+    if ((lane & 3) == 0) {
+      scales32[static_cast<std::size_t>(slot) * (cols / 32) + b * 8 + (lane >> 2)] =
+          group_scale;
+    }
+  }
+  // The per-256 integer sums are over the codes just written, group `lane >> 2` per lane.
+  code_sum += __shfl_xor(code_sum, 1);
+  code_sum += __shfl_xor(code_sum, 2);
+  if ((lane & 3) == 0) {
+    sums[(static_cast<std::size_t>(slot) * blocks + b) * 8 + (lane >> 2)] = code_sum;
+  }
+}
+
 
 }  // namespace
 
@@ -3163,6 +3242,28 @@ void LaunchSiluMul(const float* x, const float* gate, float* y, std::size_t coun
                    hipStream_t stream) {
   const int blocks = static_cast<int>((count + kThreads - 1) / kThreads);
   SiluMulKernel<<<blocks, kThreads, 0, stream>>>(x, gate, y, count);
+}
+
+bool LaunchSiluMulQuantizeBatch(const float* gate, const float* up, float* act,
+                                std::size_t cols, std::size_t slots, std::int8_t* q,
+                                float* scales, int* sums, std::int8_t* q32,
+                                float* scales32, hipStream_t stream) {
+  // The kernel owns whole 256-value blocks; a width that is not a multiple of 256 keeps
+  // the three-launch path (nothing in this model is that shape).
+  const int blocks = static_cast<int>(cols / 256);
+  if (blocks == 0 || cols % 256 != 0 || slots == 0) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(slots));
+  if (q32 != nullptr) {
+    SiluMulQuantizeBatchKernel<true><<<grid, 32, 0, stream>>>(gate, up, act,
+                                                             static_cast<int>(cols), q,
+                                                             scales, sums, q32, scales32);
+  } else {
+    SiluMulQuantizeBatchKernel<false><<<grid, 32, 0, stream>>>(
+        gate, up, act, static_cast<int>(cols), q, scales, sums, nullptr, nullptr);
+  }
+  return true;
 }
 
 }  // namespace gufo::ext::ling3_air::hip

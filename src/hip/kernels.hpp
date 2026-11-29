@@ -279,4 +279,17 @@ void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream)
 void LaunchSiluMul(const float* x, const float* gate, float* y, std::size_t count,
                    hipStream_t stream);
 
+/// The routed MoE's gate/up epilogue in one launch: `act = silu(gate) * up` (the same fp32
+/// value `LaunchSilu` + `LaunchMulInto` write), plus the per-slot quantisation of `act` at
+/// both granularities `LaunchQuantizeActivationBatch` (256-value blocks, with the integer
+/// group sums) and, when `q32 != nullptr`, `LaunchQuantizeActivation32Batch` (Q8_0's 32
+/// values). Every buffer is bit-identical to those four launches; `cols` must be a multiple
+/// of 256, and a width that is not returns false with nothing launched.
+[[nodiscard]] bool LaunchSiluMulQuantizeBatch(const float* gate, const float* up,
+                                              float* act, std::size_t cols,
+                                              std::size_t slots, std::int8_t* q,
+                                              float* scales, int* sums,
+                                              std::int8_t* q32, float* scales32,
+                                              hipStream_t stream);
+
 }  // namespace gufo::ext::ling3_air::hip

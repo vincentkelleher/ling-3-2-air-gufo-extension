@@ -496,13 +496,31 @@ bool LaunchMoeGatherGroupedImpl(const void* gate_exps, StorageType gate_type,
                      work.act_x_scale, work.act_x_sums, work.act_x32,
                      work.act_x_scale32, x, work.pair_up, n_ff, /*min_rows=*/1,
                      stream);
-  LaunchSilu(work.pair_gate, work.pair_gate, pairs * n_ff, stream);
-  LaunchMulInto(work.pair_gate, work.pair_up, work.pair_gate, pairs * n_ff, stream);
-  LaunchQuantizeActivationBatch(work.pair_gate, n_ff, pairs, work.act_pair,
-                                work.act_pair_scale, work.act_pair_sums, stream);
-  if (down_type == kQ8_0) {
-    LaunchQuantizeActivation32Batch(work.pair_gate, n_ff, pairs, work.act_pair32,
-                                    work.act_pair_scale32, stream);
+  // The gate/up epilogue -- silu(gate) * up, the fp32 product the dot fallback reads, and
+  // the down matrix's per-slot quantisation at both granularities -- in one launch. The
+  // fused kernel writes the same values as the four launches it replaces, so the codes, the
+  // scales and the sums are bit-identical; it is opt-in (`LING3_MOE_FUSE_EPILOGUE=1`)
+  // because on pp2048 it measured 821.0 tok/s against 824.1 for the four launches -- the
+  // one-warp-per-block shape loses more to the concatenated epilogue's occupancy than the
+  // launch count and the two skipped buffer round trips give back (notes/optimization-plan.md
+  // P4 results).
+  static const bool fuse_epilogue = std::getenv("LING3_MOE_FUSE_EPILOGUE") != nullptr &&
+                                    std::atoi(std::getenv("LING3_MOE_FUSE_EPILOGUE")) != 0;
+  const bool fused = fuse_epilogue &&
+                     LaunchSiluMulQuantizeBatch(
+                         work.pair_gate, work.pair_up, work.pair_gate, n_ff, pairs,
+                         work.act_pair, work.act_pair_scale, work.act_pair_sums,
+                         down_type == kQ8_0 ? work.act_pair32 : nullptr,
+                         down_type == kQ8_0 ? work.act_pair_scale32 : nullptr, stream);
+  if (!fused) {
+    LaunchSilu(work.pair_gate, work.pair_gate, pairs * n_ff, stream);
+    LaunchMulInto(work.pair_gate, work.pair_up, work.pair_gate, pairs * n_ff, stream);
+    LaunchQuantizeActivationBatch(work.pair_gate, n_ff, pairs, work.act_pair,
+                                  work.act_pair_scale, work.act_pair_sums, stream);
+    if (down_type == kQ8_0) {
+      LaunchQuantizeActivation32Batch(work.pair_gate, n_ff, pairs, work.act_pair32,
+                                      work.act_pair_scale32, stream);
+    }
   }
   // The down matmul's activation is per pair, so the slot index is the pair itself.
   LaunchRoutedMatrix(wmma, down_exps, down_type, n_expert, n_embd, n_ff, work.counts,

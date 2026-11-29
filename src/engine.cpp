@@ -1851,6 +1851,21 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     if (error != nullptr) *error = "engine: chunk size out of range";
     return false;
   }
+  // Measurement knob (`LING3_CHUNK_TIMING=1`): the pass's host wall against its GPU span,
+  // the prefill counterpart of `LING3_STEP_TIMING`'s decode line. The difference is what a
+  // HIP graph of the pass could reclaim -- it is host submission plus the dispatch bubbles
+  // between launches, not kernel time -- so it is what decides whether capturing the pass
+  // pays at all.
+  const bool chunk_timing = std::getenv("LING3_CHUNK_TIMING") != nullptr;
+  std::chrono::steady_clock::time_point chunk_host_start{};
+  if (chunk_timing) {
+    if (m.step_start == nullptr) {
+      hipEventCreateWithFlags(&m.step_start, hipEventDefault);
+      hipEventCreateWithFlags(&m.step_stop, hipEventDefault);
+    }
+    chunk_host_start = std::chrono::steady_clock::now();
+    hipEventRecord(m.step_start, stream);
+  }
   // Measurement knob: accumulate the routed-MoE stage's GPU time per chunk.
   const bool moe_timing = std::getenv("LING3_MOE_TIMING") != nullptr;
   double chunk_moe_ms = 0.0;
@@ -2444,6 +2459,21 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   }
   if (mla_timing) {
     std::fprintf(stderr, "[mla] rows %d mla_ms %.3f\n", M, chunk_mla_ms);
+  }
+  if (chunk_timing) {
+    const double host_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - chunk_host_start)
+                               .count();
+    float span_ms = 0.0f;
+    hipEventRecord(m.step_stop, stream);
+    hipEventSynchronize(m.step_stop);
+    hipEventElapsedTime(&span_ms, m.step_start, m.step_stop);
+    std::fprintf(stderr,
+                 "[chunk] rows %d host_ms %.3f gpu_span_ms %.3f gap_ms %.3f "
+                 "(%.2f %% of host)\n",
+                 M, host_ms, static_cast<double>(span_ms),
+                 host_ms - static_cast<double>(span_ms),
+                 100.0 * (host_ms - static_cast<double>(span_ms)) / host_ms);
   }
   return true;
 }
