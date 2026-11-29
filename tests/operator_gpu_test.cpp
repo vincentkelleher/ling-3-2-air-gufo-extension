@@ -1847,6 +1847,224 @@ int main() {
     HIP_CHECK(hipFree(dy_wide));
   }
 
+  // Tile vs wide Q8_0 fold (P2 stage 2). The multi-slice tile folds every 32-code
+  // group as `(d * integer sum) * activation scale` (the activation scale folded in by
+  // `fmaf`), while the prepared wide dot and `DotRow<kQ8_0>` fold the same integer sum
+  // as `(d * activation scale) * sum`. Same integers, two roundings in a different
+  // place. This ladder runs the shipped widths over one matrix and one activation tile
+  // (128- and 256-row tiles, the 32-row wide dot, the 8-row GEMM, the per-row GEMV) and
+  // reports every path against a double-precision fold of the *same* quantised
+  // activations, so a big difference (real arithmetic error or a different activation
+  // quantisation) is separated from a last-bit one (summation order).
+  {
+    const int frows = 576, fcols = 2560, fbatch = 256;
+    const std::size_t row_bytes = static_cast<std::size_t>(fcols) / 32 * sizeof(BlockQ8_0);
+    std::vector<std::uint8_t> weights(row_bytes * frows);
+    for (auto& value : weights) value = static_cast<std::uint8_t>(byte(rng));
+    for (int row = 0; row < frows; ++row) {
+      auto* blocks = reinterpret_cast<BlockQ8_0*>(weights.data() + row * row_bytes);
+      for (int b = 0; b < fcols / 32; ++b) {
+        blocks[b].d = FloatToHalf(0.01f + 0.001f * static_cast<float>(b));
+      }
+    }
+    std::vector<float> fx(fbatch * fcols);
+    for (auto& value : fx) value = dist(rng);
+    // The reference: quantise the activations exactly as the launchers do (one scale
+    // per 32 values), take the exact integer per-group sums, and fold them in double.
+    std::vector<float> fscale(fbatch * fcols / 32);
+    std::vector<signed char> fq(fbatch * fcols);
+    for (int m = 0; m < fbatch; ++m) {
+      for (int b = 0; b < fcols / 32; ++b) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(fx[m * fcols + b * 32 + j]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+        const float inverse = 1.0f / scale;
+        fscale[m * (fcols / 32) + b] = scale;
+        for (int j = 0; j < 32; ++j) {
+          int a = static_cast<int>(std::lrint(fx[m * fcols + b * 32 + j] * inverse));
+          a = a > 127 ? 127 : (a < -127 ? -127 : a);
+          fq[m * fcols + b * 32 + j] = static_cast<signed char>(a);
+        }
+      }
+    }
+    std::vector<double> fref(static_cast<std::size_t>(fbatch) * frows, 0.0);
+    for (int m = 0; m < fbatch; ++m) {
+      for (int row = 0; row < frows; ++row) {
+        const auto* blocks =
+            reinterpret_cast<const BlockQ8_0*>(weights.data() + row * row_bytes);
+        double sum = 0.0;
+        for (int b = 0; b < fcols / 32; ++b) {
+          long long total = 0;
+          for (int j = 0; j < 32; ++j) {
+            total += static_cast<long long>(blocks[b].qs[j]) *
+                     static_cast<long long>(fq[m * fcols + b * 32 + j]);
+          }
+          sum += static_cast<double>(HalfToFloat(blocks[b].d)) *
+                 static_cast<double>(fscale[m * (fcols / 32) + b]) *
+                 static_cast<double>(total);
+        }
+        fref[static_cast<std::size_t>(m) * frows + row] = sum;
+      }
+    }
+    void* dw = nullptr;
+    float* dx = nullptr;
+    const std::size_t count = static_cast<std::size_t>(fbatch) * frows;
+    float* dy_wide = nullptr;
+    float* dy_128 = nullptr;
+    float* dy_256 = nullptr;
+    float* dy_narrow = nullptr;
+    float* dy_row = nullptr;
+    HIP_CHECK(hipMalloc(&dw, weights.size()));
+    HIP_CHECK(hipMalloc(&dx, fx.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_wide, count * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_128, count * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_256, count * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_narrow, count * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_row, count * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dw, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dx, fx.data(), fx.size() * sizeof(float), hipMemcpyHostToDevice));
+    hipk::LaunchGemmWide(dw, hipk::kQ8_0, frows, fcols, dx, fbatch, fcols, dy_wide, frows,
+                         0);
+    const bool tile128 = hipk::LaunchGemmVwmma128(dw, hipk::kQ8_0, frows, fcols, dx,
+                                                 fbatch, fcols, dy_128, frows, 0, {},
+                                                 false);
+    const bool tile256 = hipk::LaunchGemmVwmma256(dw, hipk::kQ8_0, frows, fcols, dx,
+                                                 fbatch, fcols, dy_256, frows, 0, {},
+                                                 false);
+    for (int slice = 0; slice < fbatch; slice += 8) {
+      hipk::LaunchGemm(dw, hipk::kQ8_0, frows, fcols, dx + static_cast<std::size_t>(slice) * fcols,
+                       8, fcols, dy_narrow + static_cast<std::size_t>(slice) * frows, frows, 0);
+    }
+    for (int m = 0; m < fbatch; ++m) {
+      hipk::LaunchGemv(dw, hipk::kQ8_0, frows, fcols, dx + static_cast<std::size_t>(m) * fcols,
+                       dy_row + static_cast<std::size_t>(m) * frows, 0);
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> wide(count), t128(count), t256(count), narrow(count), row(count);
+    HIP_CHECK(hipMemcpy(wide.data(), dy_wide, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(t128.data(), dy_128, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(t256.data(), dy_256, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(narrow.data(), dy_narrow, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(row.data(), dy_row, count * sizeof(float), hipMemcpyDeviceToHost));
+    Check(tile128 && tile256, "fold ladder: tiles ran", tile128 && tile256, 1);
+    double magnitude = 0.0;
+    for (const auto& value : wide) magnitude = std::max(magnitude, std::fabs(static_cast<double>(value)));
+    std::printf("     fold ladder %dx%d batch %d, values up to %.6g\n", frows, fcols, fbatch,
+                magnitude);
+    struct Path {
+      const char* name;
+      const std::vector<float>* values;
+    };
+    const Path paths[] = {{"wide 32-row", &wide},  {"tile 128-row", &t128},
+                          {"tile 256-row", &t256}, {"8-row gemm", &narrow},
+                          {"per-row gemv", &row}};
+    for (const auto& path : paths) {
+      std::size_t bit_differing = 0, far = 0;
+      double worst_abs = 0.0, worst_rel = 0.0;
+      for (std::size_t i = 0; i < count; ++i) {
+        const float got = (*path.values)[i];
+        if (std::memcmp(&got, &wide[i], sizeof(float)) != 0) ++bit_differing;
+        const double want = fref[i];
+        const double error = std::fabs(static_cast<double>(got) - want);
+        worst_abs = std::max(worst_abs, error);
+        if (std::fabs(want) > 1e-3) worst_rel = std::max(worst_rel, error / std::fabs(want));
+        if (error > 1e-5 * std::max(1.0, std::fabs(want))) ++far;
+      }
+      std::printf("     %-13s vs double fold: %zu of %zu far (>1e-5 rel), worst abs %.3g, "
+                  "worst rel %.3g; %zu bit-differ from the wide dot\n",
+                  path.name, far, count, worst_abs, worst_rel, bit_differing);
+    }
+    auto describe = [&](const char* label, const std::vector<float>& a,
+                        const std::vector<float>& b) {
+      std::size_t differing = 0;
+      double worst = 0.0;
+      std::size_t shown = 0;
+      for (std::size_t i = 0; i < count; ++i) {
+        const double diff = std::fabs(static_cast<double>(a[i]) - b[i]);
+        if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) ++differing;
+        worst = std::max(worst, diff);
+        if (diff > 0.0 && shown < 4) {
+          const std::size_t m = i / frows;
+          const int r = static_cast<int>(i % frows);
+          std::printf("     %s [%zu][%d] %.9g vs %.9g (double %.12g)\n", label, m, r, a[i],
+                      b[i], fref[i]);
+          ++shown;
+        }
+      }
+      std::printf("     %s: %zu of %zu bit-differ, worst abs %.3g (max value %.3g)\n", label,
+                  differing, count, worst, magnitude);
+      return worst;
+    };
+    const double worst_128 = describe("tile128 vs wide", t128, wide);
+    const double worst_256 = describe("tile256 vs wide", t256, wide);
+    describe("8-row vs wide", narrow, wide);
+    describe("gemv vs wide", row, wide);
+    // The 8-row `LaunchGemm` and the per-row GEMV fold an integer sum per 32-code group as
+    // `(d * activation scale) * sum` and must reproduce the wide dot bit for bit; that also
+    // proves the prepared per-32 activation quantisation equals `DotRow`'s inline one.
+    Check(CountDiffering(narrow, wide) == 0, "8-row gemm bit-identical to wide dot",
+          static_cast<double>(CountDiffering(narrow, wide)), 0.0);
+    Check(CountDiffering(row, wide) == 0, "per-row gemv bit-identical to wide dot",
+          static_cast<double>(CountDiffering(row, wide)), 0.0);
+    // The tile cannot be bit-identical to the wide dot: it accumulates a row's 80 per-group
+    // terms in one ascending chain, the wide dot sums 32 lane-strided partials and reduces
+    // them with `DotRow`'s shuffle tree, and float addition is not associative. What the
+    // gate holds is that the order is the only remaining difference: the integers, the
+    // prepared per-32 activation (the GEMV comparison above) and the per-group fold agree,
+    // so the tile sits within a few ulp of the wide dot (measured 3e-7 of the matrix's
+    // largest value). An integer or quantisation divergence -- a wrong scale, a dropped
+    // group -- is orders of magnitude larger and fails here.
+    Check(worst_128 <= 1e-6 * magnitude, "tile128 within ulp of the wide dot",
+          worst_128 / magnitude, 1e-6);
+    Check(worst_256 <= 1e-6 * magnitude, "tile256 within ulp of the wide dot",
+          worst_256 / magnitude, 1e-6);
+    // The tail: the last chunk of a 2 420-row prefill is 116 rows, which is what
+    // `LING3_GEMM_TAILS` moves from the wide dot to a partial tile.
+    {
+      const int tail = 116;
+      float* dy_tail_tile = nullptr;
+      float* dy_tail_wide = nullptr;
+      HIP_CHECK(hipMalloc(&dy_tail_tile, static_cast<std::size_t>(tail) * frows * sizeof(float)));
+      HIP_CHECK(hipMalloc(&dy_tail_wide, static_cast<std::size_t>(tail) * frows * sizeof(float)));
+      const bool ran = hipk::LaunchGemmVwmma128(dw, hipk::kQ8_0, frows, fcols, dx, tail, fcols,
+                                                dy_tail_tile, frows, 0, {}, true);
+      hipk::LaunchGemmWide(dw, hipk::kQ8_0, frows, fcols, dx, tail, fcols, dy_tail_wide,
+                           frows, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      const std::size_t tail_count = static_cast<std::size_t>(tail) * frows;
+      std::vector<float> tail_tile(tail_count), tail_wide(tail_count);
+      HIP_CHECK(hipMemcpy(tail_tile.data(), dy_tail_tile, tail_count * sizeof(float),
+                          hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(tail_wide.data(), dy_tail_wide, tail_count * sizeof(float),
+                          hipMemcpyDeviceToHost));
+      std::size_t differing = 0, far = 0;
+      double worst = 0.0, worst_rel = 0.0;
+      for (std::size_t i = 0; i < tail_count; ++i) {
+        if (std::memcmp(&tail_tile[i], &tail_wide[i], sizeof(float)) != 0) ++differing;
+        worst = std::max(worst, std::fabs(static_cast<double>(tail_tile[i]) - tail_wide[i]));
+        const double error = std::fabs(static_cast<double>(tail_tile[i]) - fref[i]);
+        if (std::fabs(fref[i]) > 1e-3) worst_rel = std::max(worst_rel, error / std::fabs(fref[i]));
+        if (error > 1e-5 * std::max(1.0, std::fabs(fref[i]))) ++far;
+      }
+      std::printf("     tail (%d rows through the tile): %zu of %zu bit-differ from the "
+                  "wide dot, worst abs %.3g; %zu of %zu far from the double fold "
+                  "(worst rel %.3g), ran=%d\n",
+                  tail, differing, tail_count, worst, far, tail_count, worst_rel,
+                  static_cast<int>(ran));
+      Check(worst <= 1e-6 * magnitude, "tail tile within ulp of the wide dot",
+            worst / magnitude, 1e-6);
+      HIP_CHECK(hipFree(dy_tail_tile));
+      HIP_CHECK(hipFree(dy_tail_wide));
+    }
+    HIP_CHECK(hipFree(dw));
+    HIP_CHECK(hipFree(dx));
+    HIP_CHECK(hipFree(dy_wide));
+    HIP_CHECK(hipFree(dy_128));
+    HIP_CHECK(hipFree(dy_256));
+    HIP_CHECK(hipFree(dy_narrow));
+    HIP_CHECK(hipFree(dy_row));
+  }
+
   // Q4_0 against an independent reference (tools/make_q40_fixture.py).
   if (const char* path = std::getenv("LING3_Q40_FIXTURE")) {
     FILE* file = std::fopen(path, "rb");

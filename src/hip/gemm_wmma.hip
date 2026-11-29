@@ -661,14 +661,26 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
           for (int j = 0; j < 8; ++j) {
             const int token = m0 + kTileRows * slice + 8 * half_row + j;
             const int index = token < batch ? token : batch - 1;
-            float value = weight_scale * static_cast<float>(acc[j]);
-            if constexpr (kMinTerm) {
-              value -= weight_bias * static_cast<float>(
-                                          g_gemm_sum[static_cast<std::size_t>(index) *
-                                                         group_stride +
-                                                     b * 8 + group_id]);
+            if constexpr (QT == kQ8_0) {
+              // Same association as `DotRow<kQ8_0>`, `GemmWideQ8_0Kernel` and
+              // `GemvPreparedKernel<kQ8_0>`: the two scales pair before the integer sum
+              // is scaled. Folding the other way round -- `(d * sum) * activation scale`,
+              // which is what the tile did -- rounds the big intermediate instead, so a
+              // group's term moved by up to an ulp and a row's value depended on which
+              // path took it (`tests/operator_gpu_test.cpp`, the Q8_0 fold ladder). The
+              // fused multiply keeps this at the old instruction count.
+              accf[mt][j] =
+                  fmaf(weight_scale * act_scale[j], static_cast<float>(acc[j]), accf[mt][j]);
+            } else {
+              float value = weight_scale * static_cast<float>(acc[j]);
+              if constexpr (kMinTerm) {
+                value -= weight_bias * static_cast<float>(
+                                            g_gemm_sum[static_cast<std::size_t>(index) *
+                                                           group_stride +
+                                                       b * 8 + group_id]);
+              }
+              accf[mt][j] = fmaf(value, act_scale[j], accf[mt][j]);
             }
-            accf[mt][j] = fmaf(value, act_scale[j], accf[mt][j]);
           }
         }
       }

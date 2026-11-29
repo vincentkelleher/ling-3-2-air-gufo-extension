@@ -183,8 +183,8 @@ struct PreswzQ8_0 {
 /// and stages its weight block once per 128 tokens, then runs eight 16-row MMA slices over
 /// it, so the weight traffic per token falls 4x. Batches are processed in 128-row slices;
 /// `tails` also runs a shorter last slice through the tile instead of the 32-row wide GEMM
-/// (`LING3_GEMM_TAILS`, measured off -- see src/engine.cpp). Returns false for a storage or
-/// shape it does not stage, and the caller keeps the wide GEMM for those.
+/// (`LING3_GEMM_TAILS`, on -- see src/engine.cpp). Returns false for a storage or shape it
+/// does not stage, and the caller keeps the wide GEMM for those.
 [[nodiscard]] bool LaunchGemmVwmma128(const void* weights, StorageType type,
                                       std::size_t rows, std::size_t cols,
                                       const float* x, std::size_t batch,
@@ -195,7 +195,7 @@ struct PreswzQ8_0 {
 /// The same tile at 256 activation rows (LING3_GEMM_256): the same 32 output columns, the
 /// same weight block staged once, but sixteen 16-row MMA slices over it -- eight warps,
 /// four slices per lane -- so the weight traffic per token halves again. Batches are
-/// processed in 256-row slices with `LaunchGemmWide` for the tail.
+/// processed in 256-row slices, with `tails` deciding the last one.
 [[nodiscard]] bool LaunchGemmVwmma256(const void* weights, StorageType type,
                                       std::size_t rows, std::size_t cols,
                                       const float* x, std::size_t batch,
