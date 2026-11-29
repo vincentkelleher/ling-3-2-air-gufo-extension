@@ -2303,6 +2303,13 @@ void LaunchGemvExperts(const void* weights, StorageType type,
       GemvExpertsKernel<kQ6K><<<blocks, kThreads, 0, stream>>>(
           data, ids, x, y, rows_int, cols_int, row_bytes, experts_int, batch_int, out_int);
       break;
+    // Block 42 (the MTP block) is the file's only Q4_0 expert table, so a missing case here
+    // launched nothing at all and every draft's routed FFN read whatever the scratch held:
+    // measured as a total draft/trunk disagreement (notes/optimization-plan.md D4).
+    case kQ4_0:
+      GemvExpertsKernel<kQ4_0><<<blocks, kThreads, 0, stream>>>(
+          data, ids, x, y, rows_int, cols_int, row_bytes, experts_int, batch_int, out_int);
+      break;
   }
 }
 
