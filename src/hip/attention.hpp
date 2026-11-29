@@ -96,6 +96,6 @@ void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float*
                             const float* cache, const float* wv_b, const float* gate,
                             std::size_t rows, std::size_t heads, std::size_t position0,
                             std::size_t cache_len, float* out, std::size_t out_stride,
-                            std::size_t gate_stride, hipStream_t stream);
+                            std::size_t gate_stride, bool vec_stage, hipStream_t stream);
 
 }  // namespace gufo::ext::ling3_air::hip

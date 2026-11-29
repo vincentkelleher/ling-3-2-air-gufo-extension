@@ -579,8 +579,8 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
                                        const float* wk_b, const float* cache,
                                        const float* wv_b, const float* gate, int heads,
                                        int position0, int cache_len, int rows, float* out,
-                                       std::size_t out_stride,
-                                       std::size_t gate_stride) {
+                                       std::size_t out_stride, std::size_t gate_stride,
+                                       int vec_stage) {
   const int head = blockIdx.x % heads;
   const int row0 = (blockIdx.x / heads) * kTiled32Queries;
   if (row0 >= rows) {
@@ -661,11 +661,19 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
     }
     __syncthreads();
     // This group's lanes take their own query dims into registers, reused by every key tile.
+    // 36 dims = nine 128-bit reads of the tile row (36 floats = 144 B, still 16-byte
+    // aligned), which is the whole per-tile prologue this lane has.
     if (qr_row / kTiledQueries == g) {
       const int r = qr_row - g * kTiledQueries;
+      const float4* const q4 = reinterpret_cast<const float4*>(
+          tile + r * kTiledDim + kTiledScoreDims * qr_chunk);
 #pragma unroll
-      for (int i = 0; i < kTiledScoreDims; ++i) {
-        qreg[i] = tile[r * kTiledDim + kTiledScoreDims * qr_chunk + i];
+      for (int i = 0; i < kTiledScoreDims / 4; ++i) {
+        const float4 v = q4[i];
+        qreg[4 * i] = v.x;
+        qreg[4 * i + 1] = v.y;
+        qreg[4 * i + 2] = v.z;
+        qreg[4 * i + 3] = v.w;
       }
     }
     __syncthreads();  // the tile buffer is rewritten by the next group, then by the keys
@@ -685,13 +693,31 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
   const float4* key4 = reinterpret_cast<const float4*>(tile + kTiledScoreDims * qr_chunk);
   for (int k0 = 0; k0 <= max_limit; k0 += kTiledKeys) {
     // One fetch of the key tile for both query groups: this is the traffic the 32-row block
-    // halves. 512 threads cover the 16 x 576 tile in 18 float reads each.
-    for (int idx = lane; idx < kTiledKeys * kTiledDim; idx += kTiled32Threads) {
-      const int r = idx / kTiledDim;
-      const int d = idx % kTiledDim;
-      const int p = k0 + r;
-      tile[idx] =
-          p < cache_len ? cache[static_cast<std::size_t>(p) * kMlaCacheStride + d] : 0.0f;
+    // halves. A cache row and a tile row are both `kTiledDim` floats wide and 16-byte
+    // aligned (576 floats, 2 304 B), so a float4 index maps to the same (row, dim) in both
+    // and one 128-bit load stages four elements: 512 threads cover the 16 x 576 tile in 4.5
+    // float4 reads each instead of 18 scalar ones, and the staged LDS layout is unchanged.
+    if (vec_stage != 0) {
+      const float4* const cache4 = reinterpret_cast<const float4*>(cache);
+      float4* const tile4 = reinterpret_cast<float4*>(tile);
+      constexpr int kVecsPerKey = kTiledDim / 4;  // 144 float4 per row
+      for (int v = lane; v < kTiledKeys * kVecsPerKey; v += kTiled32Threads) {
+        const int r = v / kVecsPerKey;
+        const int c = v % kVecsPerKey;
+        const int p = k0 + r;
+        tile4[v] = p < cache_len
+                       ? cache4[static_cast<std::size_t>(p) * (kMlaCacheStride / 4) + c]
+                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    } else {
+      // The scalar staging this replaces: one cache load per element per lane.
+      for (int idx = lane; idx < kTiledKeys * kTiledDim; idx += kTiled32Threads) {
+        const int r = idx / kTiledDim;
+        const int d = idx % kTiledDim;
+        const int p = k0 + r;
+        tile[idx] =
+            p < cache_len ? cache[static_cast<std::size_t>(p) * kMlaCacheStride + d] : 0.0f;
+      }
     }
     __syncthreads();
 
@@ -913,7 +939,7 @@ void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float*
                             const float* cache, const float* wv_b, const float* gate,
                             std::size_t rows, std::size_t heads, std::size_t position0,
                             std::size_t cache_len, float* out, std::size_t out_stride,
-                            std::size_t gate_stride, hipStream_t stream) {
+                            std::size_t gate_stride, bool vec_stage, hipStream_t stream) {
   const std::size_t q_tiles = (rows + kTiled32Queries - 1) / kTiled32Queries;
   // 46 KB: the 16-row query/key tile, the 16-row raw query staging, the 32-row
   // probabilities and their three per-row scalars. Under the 48 KB dynamic-LDS default.
@@ -923,7 +949,7 @@ void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float*
                            shared_floats * sizeof(float), stream>>>(
       q_nope, q_pe, wk_b, cache, wv_b, gate, static_cast<int>(heads),
       static_cast<int>(position0), static_cast<int>(cache_len), static_cast<int>(rows),
-      out, out_stride, gate_stride);
+      out, out_stride, gate_stride, vec_stage ? 1 : 0);
 }
 
 }  // namespace gufo::ext::ling3_air::hip

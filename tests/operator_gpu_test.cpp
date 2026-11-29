@@ -1120,9 +1120,9 @@ int main() {
     const std::size_t row_out_len = static_cast<std::size_t>(heads) * vdim;
     const std::size_t out_len = static_cast<std::size_t>(rows) * row_out_len;
     std::vector<float> expected(out_len), tiled16_out(out_len, 0.0f),
-        tiled32_out(out_len, 0.0f);
+        tiled32_out(out_len, 0.0f), scalar_stage_out(out_len, 0.0f);
 
-    float *dq, *dqr, *dwk, *dwv, *dg, *dcache, *dqa, *dout, *d16, *d32;
+    float *dq, *dqr, *dwk, *dwv, *dg, *dcache, *dqa, *dout, *d16, *d32, *dscalar;
     HIP_CHECK(hipMalloc(&dq, q_nope.size() * sizeof(float)));
     HIP_CHECK(hipMalloc(&dqr, q_pe.size() * sizeof(float)));
     HIP_CHECK(hipMalloc(&dwk, wk_b.size() * sizeof(float)));
@@ -1133,6 +1133,7 @@ int main() {
     HIP_CHECK(hipMalloc(&dout, out_len * sizeof(float)));
     HIP_CHECK(hipMalloc(&d16, out_len * sizeof(float)));
     HIP_CHECK(hipMalloc(&d32, out_len * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dscalar, out_len * sizeof(float)));
     HIP_CHECK(hipMemcpy(dq, q_nope.data(), q_nope.size() * sizeof(float), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(dqr, q_pe.data(), q_pe.size() * sizeof(float), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(dwk, wk_b.data(), wk_b.size() * sizeof(float), hipMemcpyHostToDevice));
@@ -1155,8 +1156,12 @@ int main() {
     }
     hipk::LaunchMlaTiledAttend(dq, dqr, dwk, dcache, dwv, dg, rows, heads, position0, len,
                                d16, row_out_len, heads, 0);
+    // Both key-tile staging modes: the 128-bit one (`LING3_MLA_STAGE4`, the default) and
+    // the scalar one it replaced, which must stage exactly the same values.
     hipk::LaunchMlaTiled32Attend(dq, dqr, dwk, dcache, dwv, dg, rows, heads, position0, len,
-                                 d32, row_out_len, heads, 0);
+                                 d32, row_out_len, heads, true, 0);
+    hipk::LaunchMlaTiled32Attend(dq, dqr, dwk, dcache, dwv, dg, rows, heads, position0, len,
+                                 dscalar, row_out_len, heads, false, 0);
     HIP_CHECK(hipDeviceSynchronize());
     HIP_CHECK(hipMemcpy(tiled16_out.data(), d16, out_len * sizeof(float),
                         hipMemcpyDeviceToHost));
@@ -1172,10 +1177,16 @@ int main() {
     Check(worst32 <= 1e-5, "mla tiled32 attend max abs", worst32, 1e-5);
     Check(CountDiffering(tiled32_out, tiled16_out) == 0, "mla tiled32 identical to tiled16",
           static_cast<double>(CountDiffering(tiled32_out, tiled16_out)), 0.0);
+    HIP_CHECK(hipMemcpy(scalar_stage_out.data(), dscalar, out_len * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    Check(CountDiffering(scalar_stage_out, tiled32_out) == 0,
+          "mla scalar key staging identical",
+          static_cast<double>(CountDiffering(scalar_stage_out, tiled32_out)), 0.0);
     HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dqr)); HIP_CHECK(hipFree(dwk));
     HIP_CHECK(hipFree(dwv)); HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(dcache));
     HIP_CHECK(hipFree(dqa)); HIP_CHECK(hipFree(dout)); HIP_CHECK(hipFree(d16));
     HIP_CHECK(hipFree(d32));
+    HIP_CHECK(hipFree(dscalar));
   }
 
   // Router: group-limited top-k on the model's real shape.

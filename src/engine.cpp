@@ -1699,11 +1699,17 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       const char* mla_tiled32_env = std::getenv("LING3_MLA_TILED32");
       const bool mla_tiled32 =
           mla_tiled && !(mla_tiled32_env != nullptr && mla_tiled32_env[0] == '0');
+      // Key-tile staging in 128-bit loads (`LING3_MLA_STAGE4=0` restores the scalar one):
+      // 512 threads cover the 16 x 576 tile in 4.5 float4 reads each instead of 18 scalar
+      // ones. The staged LDS layout and every value in it are unchanged, so the output is
+      // bit-identical.
+      const char* mla_stage4_env = std::getenv("LING3_MLA_STAGE4");
+      const bool mla_stage4 = !(mla_stage4_env != nullptr && mla_stage4_env[0] == '0');
       if (mla_tiled32) {
         hip::LaunchMlaTiled32Attend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
                                     m.v_absorb[il], m.bmla_gate, rows, heads,
                                     start_position, start_position + rows, m.bgated, v_dim,
-                                    heads, stream);
+                                    heads, mla_stage4, stream);
       } else if (mla_tiled) {
         hip::LaunchMlaTiledAttend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
                                   m.v_absorb[il], m.bmla_gate, rows, heads, start_position,
