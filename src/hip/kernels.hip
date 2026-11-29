@@ -15,8 +15,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace gufo::ext::ling3_air::hip {
 namespace {
@@ -1237,27 +1239,39 @@ __device__ int g_gemm_sum[kGemmTileBatch * (kPreparedCols / 32)];
 // flight to stop the 128 B lines being re-fetched from DRAM. Measured 1.10-1.25x on
 // the stage with bitwise-identical output; 2, 3 and 4 blocks per CU land within 1 %.
 constexpr int kExpertWmmaMinBlocks = 2;
+/// The routed expert kernel's wide bucket tile: two 16-row MMA slices over one staged
+/// weight tile (`GroupedExpertWmmaGemvKernel<QT, 2>`), one block per 64 output columns
+/// and 32 activation rows.
+constexpr int kExpertWmmaTileRows = 2 * kTileRows;
 
-/// One bucket's rows through the tiled GEMM: Y[pair][n] = sum_k A[row][k] *
-/// W[expert][n][k], int8 x int8 -> int32 matrix cores with the prepared dot's
-/// per-(block, group) float scaling. Weights are addressed column (output row)
-/// major, as the tower stores them; the bucket's slots come from offsets/counts
-/// like the grouped dot's, and `divisor` maps a pair to its activation row. Only
-/// buckets with `count >= min_rows` are handled here, so a matrix that loses on
-/// small buckets (the Q4_K gate below 6 rows) can keep the dot for those.
-/// Buckets wider than one 16-row tile loop over row tiles and re-stage the
-/// weight tiles per tile (the bench's flat-up-to-16-rows result). The launch bound
-/// (`kExpertWmmaMinBlocks`) is part of the kernel: it is what fixes the stage's
-/// memory-level parallelism, not an occupancy hint.
-template <int QT>
-__global__ void __launch_bounds__(kWmmaThreads, kExpertWmmaMinBlocks)
+/// One bucket through the tiled GEMM: Y[pair][n] = sum_k A[row][k] * W[expert][n][k],
+/// int8 x int8 -> int32 matrix cores with the prepared dot's per-(block, group) float
+/// scaling. Weights are addressed column (output row) major, as the tower stores
+/// them; the bucket's slots come from offsets/counts like the grouped dot's, and
+/// `divisor` maps a pair to its activation row. Only buckets with
+/// `count >= min_rows` are handled here, so a matrix that loses on small buckets can
+/// keep the dot for those.
+///
+/// `kSlices` sets the bucket tile's row width: the block runs `kSlices` copies of the
+/// warp set, copy `s` owning activation rows `s * kTileRows` of the tile and every
+/// copy reading the same staged weight tile, so the tile is read from DRAM once for
+/// `kSlices * kTileRows` rows instead of once per 16 (the dense tile's "stage once,
+/// sweep more slices"). `kSlices == 1` is the original 16-row path; the launcher
+/// sends a bucket to the 32-row form only when it is wider than one slice, because a
+/// bucket that does not fill the second slice would pay its MMAs for nothing. The
+/// per-thread work is the same in both, which is why the wider tile costs no
+/// registers. The launch bound (`kExpertWmmaMinBlocks`) is part of the kernel: it is
+/// what fixes the stage's memory-level parallelism, not an occupancy hint.
+template <int QT, int kSlices>
+__global__ void __launch_bounds__(kWmmaThreads * kSlices,
+                                 kSlices == 1 ? kExpertWmmaMinBlocks : 1)
 GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
                             const std::int32_t* counts,
                             const std::int32_t* offsets,
                             const std::int32_t* pair_slots,
                             int experts, int out_rows, int cols,
                             int row_bytes, int pairs, int divisor,
-                            int max_rows, int min_rows,
+                            int max_rows, int min_rows, int count_limit,
                             const std::int8_t* q, const float* scales,
                             const int* sums, const std::int8_t* q32,
                             const float* scales32, float* y,
@@ -1274,6 +1288,10 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
 
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
+  // The block is `kSlices` copies of the 4-warp, 64-column set, and every copy reads
+  // the same per-warp weight tile.
+  const int group = warp % kWmmaWarps;    // this warp's 16 output columns
+  const int slice = warp / kWmmaWarps;    // this warp's 16-row slice of the tile
   const int expert = blockIdx.y;
   // Every exit below is uniform across the block (expert and the column tile are
   // block-wide), and the warps that fall off the end of out_rows keep looping so
@@ -1281,15 +1299,20 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
   if (expert >= experts) return;
   const int count = counts[expert];
   if (count < min_rows || count <= 0) return;
+  // The two tile widths split the schedule between them: a bucket at or below one
+  // slice's rows belongs to the narrow launch, a wider one to the wide launch.
+  // `count_limit` is the narrow launch's ceiling, so a single launch covers every
+  // bucket when the wide form is off.
+  if (kSlices == 1 ? count > count_limit : count <= kTileRows) return;
   const int slot_base = offsets[expert];
   if (slot_base < 0 || count > pairs - slot_base) return;
   const int rows = count < max_rows ? count : max_rows;
-  const int n0 = blockIdx.x * kWmmaColumns + warp * 16;
+  const int n0 = blockIdx.x * kWmmaColumns + group * 16;
   const bool warp_active = n0 < out_rows;
   const int n_base = warp_active ? n0 : 0;
 
   const int col = lane & 15;       // B operand: weight row n0 + col
-  const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of this lane
+  const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of this warp's slice
   // A operand: row r sits in lane 2r (r < 8) or 2r + 1 (r >= 8); the other lanes
   // are ignored by the hardware, so they may load any in-range row.
   const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
@@ -1305,9 +1328,10 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
       weights +
       (static_cast<std::size_t>(expert) * out_rows + n_base + col) * row_bytes;
 
-  std::uint32_t* tile = lds[warp];
+  std::uint32_t* tile = lds[group];
 
-  for (int row_base = 0; row_base < rows; row_base += kTileRows) {
+  for (int row_base = kTileRows * slice; row_base < rows;
+       row_base += kTileRows * kSlices) {
     float accf[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) accf[j] = 0.0f;
@@ -1341,7 +1365,14 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
 
     for (int b = 0; b < kblocks; ++b) {
       __threadfence_block();
-      StageTile<QT>(stage_row + b * kBytes, tile, lane >> 1, lane & 1);
+      if constexpr (kSlices == 1) {
+        StageTile<QT>(stage_row + b * kBytes, tile, lane >> 1, lane & 1);
+      } else {
+        // This warp stages its half of the K range for all 16 tile rows, so the two
+        // warps of a group together stage the whole tile with every lane busy.
+        StageTilePart<QT>(stage_row + b * kBytes, tile, lane >> 1, slice, 0);
+        StageTilePart<QT>(stage_row + b * kBytes, tile, lane >> 1, slice, 1);
+      }
       __syncthreads();
       const std::uint32_t* src = tile;
       const std::uint8_t* block = read_row + b * kBytes;
@@ -1380,7 +1411,11 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
       // codes) and carry the first half's integer accumulation into the second
       // mma, so the folded integer is the exact 32-code sum.
       v8i acc_prev = zero;
-#pragma unroll
+      // The wide tile's second slice already keeps the load pipeline full, so its
+      // k-steps are unrolled half as deep: at the 16-row tile's depth the allocator
+      // runs out of the 256 VGPRs a 256-thread block leaves and spills.
+      constexpr int kStepUnroll = kSlices == 1 ? 16 : 8;
+#pragma unroll kStepUnroll
       for (int t = 0; t < 16; ++t) {
         const uint4 bfrag = *reinterpret_cast<const uint4*>(
             src + col * kTileDwords + 4 * (t ^ (col & 7)));
@@ -1396,13 +1431,13 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
         } else if constexpr (QT == kQ8_0) {
           // One Q8_0 block per 32 codes, i.e. per pair of mmas: its own d and its
           // own activation scale, so the pair is folded like a K-quant group.
-          const std::size_t group = static_cast<std::size_t>(8 * b + (t >> 1));
+          const std::size_t group_index = static_cast<std::size_t>(8 * b + (t >> 1));
           if ((t & 1) == 0) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
               act_scale[j] = scales32[static_cast<std::size_t>(d_index[j]) *
                                           (cols / 32) +
-                                      group];
+                                      group_index];
             }
           }
           weight_scale =
@@ -1429,12 +1464,12 @@ GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
         }
         if (!fold) continue;
 
-        const int group = (QT == kQ6K) ? t : (t >> 1);
+        const int group_index = (QT == kQ6K) ? t : (t >> 1);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           float value = weight_scale * static_cast<float>(acc[j]);
           if constexpr (QT == kQ4K || QT == kQ5K) {
-            value -= weight_bias * static_cast<float>(d_sums[j][b * 8 + group]);
+            value -= weight_bias * static_cast<float>(d_sums[j][b * 8 + group_index]);
           }
           accf[j] = fmaf(value, act_scale[j], accf[j]);
         }
@@ -2110,6 +2145,58 @@ __global__ void SiluMulKernel(const float* x, const float* gate, float* y,
 
 }  // namespace
 
+/// Measurement knob (`LING3_EXPERT_HIST=1` in the caller): one line per chunk with the
+/// routed bucket-width histogram in the row-tile terms the expert GEMM dispatches on --
+/// how many buckets fit one 16-row MMA slice, how many take the 32-row tile, and the
+/// tile counts those widths add up to. A bucket wider than its tile re-reads its
+/// expert's weights once per tile, so `buckets` against `tiles32` says whether the wide
+/// tile covers the schedule. It syncs the stream, so it is a profiling path only.
+void ReportGroupedExpertBuckets(const std::int32_t* counts, std::size_t experts,
+                                std::size_t pairs, hipStream_t stream) {
+  if (experts == 0 || experts > 4096) {
+    return;
+  }
+  std::vector<std::int32_t> host(experts, 0);
+  if (hipMemcpyAsync(host.data(), counts, experts * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, stream) != hipSuccess) {
+    return;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return;
+  }
+  int up_to_16 = 0;
+  int seventeenth_to_32 = 0;
+  int wider = 0;
+  std::size_t buckets = 0;
+  std::size_t occupied = 0;
+  std::size_t tiles16 = 0;
+  std::size_t tiles32 = 0;
+  for (std::size_t e = 0; e < experts; ++e) {
+    const int count = host[e];
+    if (count <= 0) {
+      continue;
+    }
+    ++buckets;
+    occupied += static_cast<std::size_t>(count);
+    const std::size_t width = static_cast<std::size_t>(count);
+    tiles16 += (width + kTileRows - 1) / kTileRows;
+    tiles32 += (width + kExpertWmmaTileRows - 1) / kExpertWmmaTileRows;
+    if (count <= kTileRows) {
+      ++up_to_16;
+    } else if (count <= kExpertWmmaTileRows) {
+      ++seventeenth_to_32;
+    } else {
+      ++wider;
+    }
+  }
+  std::fprintf(stderr,
+               "[buckets] pairs=%zu occupied=%zu buckets=%zu mean=%.2f rows "
+               "1-16=%d 17-32=%d >32=%d tiles16=%zu tiles32=%zu\n",
+               pairs, occupied, buckets,
+               buckets > 0 ? static_cast<double>(occupied) / buckets : 0.0, up_to_16,
+               seventeenth_to_32, wider, tiles16, tiles32);
+}
+
 
 
 std::size_t RowBytes(StorageType type, std::size_t cols) {
@@ -2487,6 +2574,41 @@ bool LaunchGroupedExpertGemv(const void* weights, StorageType type,
   return true;
 }
 
+namespace {
+
+/// The two bucket-width launches of one routed matmul: the 32-row tile for the buckets
+/// wider than a 16-row slice, then the 16-row tile for the rest (every bucket when
+/// `wide` is off). They write disjoint rows of `y`, so their order does not matter;
+/// the narrow launch carries `pairs` as its count ceiling when nothing else ran, which
+/// is what makes it take every bucket.
+template <int QT>
+void LaunchGroupedExpertWmmaSlices(bool wide, const std::uint8_t* data, dim3 grid,
+                                   const std::int32_t* counts,
+                                   const std::int32_t* offsets,
+                                   const std::int32_t* pair_slots, int experts_int,
+                                   int rows_int, int cols_int, int row_bytes,
+                                   int pairs_int, int divisor_int, int max_rows_int,
+                                   int min_rows_int, const std::int8_t* activation,
+                                   const float* scales, const int* sums,
+                                   const std::int8_t* activation32,
+                                   const float* scales32, float* y, int out_int,
+                                   hipStream_t stream) {
+  if (wide) {
+    GroupedExpertWmmaGemvKernel<QT, 2>
+        <<<grid, kWmmaThreads * 2, 0, stream>>>(
+            data, counts, offsets, pair_slots, experts_int, rows_int, cols_int,
+            row_bytes, pairs_int, divisor_int, max_rows_int, min_rows_int, kTileRows,
+            activation, scales, sums, activation32, scales32, y, out_int);
+  }
+  GroupedExpertWmmaGemvKernel<QT, 1><<<grid, kWmmaThreads, 0, stream>>>(
+      data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+      pairs_int, divisor_int, max_rows_int, min_rows_int,
+      wide ? kTileRows : pairs_int, activation, scales, sums, activation32, scales32, y,
+      out_int);
+}
+
+}  // namespace
+
 bool LaunchGroupedExpertGemmWmma(const void* weights, StorageType type,
                                  std::size_t experts, std::size_t rows_per_expert,
                                  std::size_t cols, const std::int32_t* counts,
@@ -2525,30 +2647,36 @@ bool LaunchGroupedExpertGemmWmma(const void* weights, StorageType type,
   const int max_rows_int = static_cast<int>(pairs);
   const int min_rows_int = static_cast<int>(min_rows);
   const int out_int = static_cast<int>(out_stride);
+  // Bucket-aware tile width (`LING3_WMMA_TILE32=0` restores the 16-row tile for every
+  // bucket): the wide launch takes the buckets wider than one 16-row slice, the narrow
+  // one the rest, so each bucket reads its expert's weight tile once. Read per launch
+  // like the other expert knobs, so a test can select either form without a rebuild.
+  const char* tile32_env = std::getenv("LING3_WMMA_TILE32");
+  const bool wide_tile = !(tile32_env != nullptr && tile32_env[0] == '0');
   switch (type) {
     case kQ4K:
-      GroupedExpertWmmaGemvKernel<kQ4K><<<grid, kWmmaThreads, 0, stream>>>(
-          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, max_rows_int, min_rows_int, activation, scales, sums,
-          activation32, scales32, y, out_int);
+      LaunchGroupedExpertWmmaSlices<kQ4K>(
+          wide_tile, data, grid, counts, offsets, pair_slots, experts_int, rows_int,
+          cols_int, row_bytes, pairs_int, divisor_int, max_rows_int, min_rows_int,
+          activation, scales, sums, activation32, scales32, y, out_int, stream);
       break;
     case kQ5K:
-      GroupedExpertWmmaGemvKernel<kQ5K><<<grid, kWmmaThreads, 0, stream>>>(
-          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, max_rows_int, min_rows_int, activation, scales, sums,
-          activation32, scales32, y, out_int);
+      LaunchGroupedExpertWmmaSlices<kQ5K>(
+          wide_tile, data, grid, counts, offsets, pair_slots, experts_int, rows_int,
+          cols_int, row_bytes, pairs_int, divisor_int, max_rows_int, min_rows_int,
+          activation, scales, sums, activation32, scales32, y, out_int, stream);
       break;
     case kQ8_0:
-      GroupedExpertWmmaGemvKernel<kQ8_0><<<grid, kWmmaThreads, 0, stream>>>(
-          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, max_rows_int, min_rows_int, activation, scales, sums,
-          activation32, scales32, y, out_int);
+      LaunchGroupedExpertWmmaSlices<kQ8_0>(
+          wide_tile, data, grid, counts, offsets, pair_slots, experts_int, rows_int,
+          cols_int, row_bytes, pairs_int, divisor_int, max_rows_int, min_rows_int,
+          activation, scales, sums, activation32, scales32, y, out_int, stream);
       break;
     case kQ6K:
-      GroupedExpertWmmaGemvKernel<kQ6K><<<grid, kWmmaThreads, 0, stream>>>(
-          data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, max_rows_int, min_rows_int, activation, scales, sums,
-          activation32, scales32, y, out_int);
+      LaunchGroupedExpertWmmaSlices<kQ6K>(
+          wide_tile, data, grid, counts, offsets, pair_slots, experts_int, rows_int,
+          cols_int, row_bytes, pairs_int, divisor_int, max_rows_int, min_rows_int,
+          activation, scales, sums, activation32, scales32, y, out_int, stream);
       break;
     default:
       return false;

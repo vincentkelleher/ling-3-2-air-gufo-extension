@@ -119,6 +119,13 @@ void LaunchGemvExperts(const void* weights, StorageType type,
     const float* scales, const int* sums, const float* x, float* y,
     std::size_t out_stride, hipStream_t stream, std::size_t min_rows = 0);
 
+/// Measurement knob (`LING3_EXPERT_HIST=1` in the caller): one `[buckets]` line for
+/// a built bucket schedule -- the width histogram in the expert GEMM's row-tile
+/// terms (`kTileRows`, `kExpertWmmaTileRows`) and the tile counts those widths add
+/// up to. Syncs `stream`, so it is a profiling path only.
+void ReportGroupedExpertBuckets(const std::int32_t* counts, std::size_t experts,
+                                std::size_t pairs, hipStream_t stream);
+
 /// The same bucket schedule through the tiled 16x16x16 int8 WMMA GEMM
 /// (`LING3_WMMA_MOE`): one launch covers every bucket with `count >= min_rows`,
 /// weight codes dequantised into swizzled LDS tiles and the prepared dot's

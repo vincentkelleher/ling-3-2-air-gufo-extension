@@ -469,6 +469,12 @@ bool LaunchMoeGatherGroupedImpl(const void* gate_exps, StorageType gate_type,
   const std::size_t pairs = rows * top_k;
   LaunchBuildExpertBuckets(ids, rows, top_k, n_expert, work.counts, work.cursor,
                            work.offsets, work.slots, stream);
+  // `LING3_EXPERT_HIST=1` reports the chunk's routed bucket-width histogram: the
+  // distribution the expert GEMM's row-tile dispatch is chosen from, and the tile
+  // counts that say whether a bucket re-reads its expert's weights.
+  if (std::getenv("LING3_EXPERT_HIST") != nullptr) {
+    ReportGroupedExpertBuckets(work.counts, n_expert, pairs, stream);
+  }
   // One quantisation of the chunk's activations: every gate/up dot of a token
   // shares it, and the prepared integer dot is what the per-row path uses too.
   LaunchQuantizeActivationBatch(x, n_embd, rows, work.act_x, work.act_x_scale,
