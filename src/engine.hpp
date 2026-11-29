@@ -40,8 +40,11 @@ class Engine {
                                   std::string* error);
 
   /// The widest chunk one `PrefillChunk` pass may take. The chunk buffers are sized for
-  /// it, and the serving runner clamps each prefill step to it.
-  static constexpr std::size_t kPrefillChunkRows = 512;
+  /// it, and the serving runner clamps each prefill step to it. The routed experts read
+  /// every selected expert's weights once per pass, so the width is also the expert
+  /// traffic per token: at 512 rows a pass already touches 511 of 512 experts, and
+  /// halving the pass count halves that traffic.
+  static constexpr std::size_t kPrefillChunkRows = 1024;
 
   /// Runs one step from a caller-supplied embedding (`n_embd` floats, host) instead
   /// of a token id. This is how vision rows enter the trunk: everything after the
