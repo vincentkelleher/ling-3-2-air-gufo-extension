@@ -1043,3 +1043,51 @@ in the engine build) and makes every dense shape win, so the dispatcher covers t
 Remaining pass at 4.71 s: dense ~1.54 s, routed experts ~1.35 s, tiled MLA ~0.95 s, the rest ~0.9 s.
 Next: a 512-row chunk (the expert traffic per token halves again; the chunk buffers are sized for
 `Engine::kPrefillChunkRows`).
+
+## Results: 512-row chunk, 513.8 -> 555.9 harness / 544 live (2026-11-29)
+
+`Engine::kPrefillChunkRows` is 512 and the runner's `pass_tokens` / `prefill_alignment` now read
+that constant instead of repeating 256, so the chunked pass, the serving pass grid and the
+checkpoint alignment cannot drift apart again. Nothing else had to change: every chunk buffer
+(`bx/bh/bq/bk/bv/battn/bffnh/bffa/bffb/bffout`, the KDA row buffers, the MLA q/gate rows), the
+grouped-MoE workspace (`bslots`, `bpair_gate/up/down`, `bpair_q8/scale/sums/scale32`) and the Q8_0
+activation buffers (`bchunk_q8/scale/sums`, `bchunk_q8_32/scale32`) are sized from `Impl::kMaxChunk`,
+and `PrefillChunk` rejects anything wider. 512 is admitted, correct and faster; 384 was not needed.
+
+**Memory delta.** From the allocation list, chunk scratch is 546 408 B per row: 133 208 floats
+(532 832 B) plus 13 576 B of Q8_0 codes/scales and pair codes. That is 133.4 MiB at 256 rows and
+266.8 MiB at 512, so the change costs **+133.4 MiB (+139.9 MB)**. Measured, it does not resolve
+against the resident model: peak RSS 76 926 / 76 885 MiB at 256 / 512 (77 GB of mapped weights
+dominate, run-to-run reclaim noise is larger than the delta) and GTT peak 2 104 860 672 B in both.
+Against 118 GiB free that is 0.11 %, so it is not an admission question; a 1024-row chunk would
+cost another 267 MiB and still fit.
+
+| check | 256 rows | 512 rows |
+| --- | --- | --- |
+| pp2048 harness, median 3 (`LING3_PREFILL_CHUNK=1`) | 516.27 / 516.76 / 516.10 (**516.3**) | 556.06 / 555.91 / 555.62 (**555.9**) |
+| pass wall clock | 4.687 / 4.683 / 4.689 s | 4.352 / 4.353 / 4.355 s |
+| routed MoE (event-timed) | 151.5 ms/pass x 10 = 1.515 s | 249.5 ms/pass x 5 = 1.247 s |
+| tiled MLA (event-timed) | — | 194.6 ms/pass x 5 = 0.973 s |
+| golden set, 24 steps | 4/4 | **4/4 token-identical** |
+| `ctest -R '^ling3_air'` | | **12/12 passed** (2 vision tests skipped) |
+| decode 32 steps x 3 | | 19.41 / 19.39 / 19.40 tok/s |
+| live :8080, 2 422-token prompt | 4835.8 ms, **500.6** tok/s | 4452.3 / 4467.3 ms, **544.0 / 542.2** tok/s |
+
+Live reads are `prompt_tokens_per_second` from `POST /v1/chat/completions` through the
+authenticated llama-swap door on 8080, `max_tokens=1`, `cache_n=0` (a per-run nonce sentence keeps
+the component cache from serving the pass). Paris answered `Paris`; deployed install digest
+`dd230dcf43db`, module sha256 `9e3201fe8997...`, extension API unchanged (0.3.42, the 0.36.0 runtime
+in `~/Inference/ling-3-2-air/runtime/gufo`). The old tree is kept as
+`runtime/ext.bak-20261129-140938` and `runtime/ext.bak-256-c512ab`.
+
+**Reading.** +7.7 % (harness) and +8.6 % (live), which is **below the >580 the estimate predicted**
+and worth recording as a measured fact about the routed stage: doubling the rows costs **1.65x**
+MoE time, not 1x, so halving the pass count only recovers 18 % of that stage (1.515 -> 1.247 s) 
+instead of the ~50 % a weight-traffic model gives (1.515 -> 0.76 s, i.e. ~610 tok/s). The stage is
+per-row latency-bound, exactly as the standalone dot measurements said (0.6-2.3 TOPS against the
+53 TOPS matrix-core peak), and the pass composition now is dense ~1.54 s, routed 1.25 s, tiled MLA
+0.97 s, rest ~0.6 s of 4.35 s. Everything else stayed row-linear: MLA 0.973 s for 2 420 rows is
+the same per row as at 256, and decode is untouched (19.4 tok/s both widths, golden 4/4, 12/12).
+Extrapolating the same 1.65x-per-doubling: a 1024-row chunk would cut the routed stage to ~1.03 s,
+~585 tok/s, for +267 MiB. That is the whole remaining headroom from width alone; the expert dot's
+per-row latency is what still has to change.
