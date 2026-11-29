@@ -1,0 +1,479 @@
+# Optimization plan: decode and prefill to the hardware limit
+
+Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
+(harness median of 3) and **673.4 tok/s** live, with decode at **19.4–19.7 tok/s**. Every number in
+"measured" below was produced on this box with the commands in Appendix A; every "expected" is an
+estimate derived from the roofline arithmetic in Appendix D and must be re-measured before it is
+believed.
+
+This document is deliberately executable: each phase is a task card with the root cause, the evidence
+for it, the design, the files to touch, the expected gain, the acceptance gate, the risks, and a
+timebox. A future session should be able to pick a card and start without re-deriving anything.
+
+---
+
+## 1. Where we are (measured)
+
+| measurement | value | provenance |
+| --- | --- | --- |
+| prefill pp2048, 2 420 rows, chunk 1024 | **668.9 tok/s** (3.618 s per pass), median of 3 | `tools/bench_report.py` / harness, `LING3_CHUNK_SIZE=1024` |
+| prefill live, 2 414-token prompt | **673.4 `prompt_tokens_per_second`** | `:8080` with `~/.config/llama-swap/env` key |
+| decode, depth 0 | **19.4–19.7 tok/s** (~50.5 ms/token) | harness `steps=16`, `tg128` |
+| decode live | 19.5 tok/s | server log `decode_tps` |
+| chunk width | `Engine::kPrefillChunkRows = 1024` | `src/engine.hpp:47` |
+| golden set / ctest | 4/4 token-identical / 12/12 | `tools/golden_set_ids.py`, `ctest -R '^ling3_air'` |
+| deployed module | install digest `59fa43d669e3`, API 0.3.42 | `runtime/ext/installed.json` |
+
+### Prefill kernel profile at the shipped configuration (chunk 1024, one 2 420-row pass, 3.68 s traced)
+
+| kernel | time | launches | share |
+| --- | --- | --- | --- |
+| `GemmVwmmaTileKernel<1,2,2,1,8,4>` (dense int8, 128-row tile) | 0.94 s | 6 426 | 26 % |
+| `GroupedExpertWmmaGemvKernel<2>` (routed experts Q8_0/Q5_K) | 0.62 s | 288 | 17 % |
+| `MlaTiledGroupAttendKernel` (now 64-query + float4 staging: 518.6 ms) | 0.52–0.56 s | 21 | 14–15 % |
+| `DeltaRuleChunkwiseKernel` (sub-chunk 16) | 0.34 s | 105 | 9 % |
+| `GemmDotRowWideF32Kernel` (router `ffn_gate_inp`, `ssm_beta`) | 0.24 s | 6 150 | 7 % |
+| `GroupedExpertWmmaGemvKernel<3>` (Q4_K gate) | 0.13 s | 57 | 4 % |
+| `GemmDotRowKernel<1>` + `GemmWideQ8_0Kernel` (sub-128-row tails) | 0.24 s | 2 142 | 7 % |
+| `RmsNormKernel` | 0.09 s | 508 | 2 % |
+| `QuantizeGemmActivations32Kernel` | 0.09 s | 7 497 | 2 % |
+| `RouterKernel<true>` / `MoeCombineGroupedKernel` | 0.11 s | 240 | 3 % |
+| everything else (conv, silu, L2, append, copies) | ~0.30 s | — | 8 % |
+
+### Decode byte budget (depth 0, `tools/roofline.py`)
+
+4.753 GB per token: attention projections **2 598 MB (54.7 %)**, 8/512 routed experts **1 267 MB
+(26.6 %)**, LM head **428 MB (9.0 %)**, shared expert **251 MB (5.3 %)**, router **210 MB (4.4 %)**.
+At 19.6 tok/s that is **~94 GB/s** effective against a 237 GB/s probe (215 GB/s sustained in the
+best-countered kernel).
+
+---
+
+## 2. Hardware ceilings and how they are derived
+
+Constants for this box: DRAM read **237 GB/s** measured, **190–218 GB/s** sustained in the best
+kernel measured to date (`GroupedExpertWmmaGemvKernel` after the launch bound); int8 matrix cores
+**53.0 TOPS** (`v_wmma_i32_16x16x16_iu8`, measured); VALU-float peak ~10 TFLOP/s (`tools/roofline.py`).
+
+### Decode
+
+- Single-token decode must read the 4.753 GB the token touches: `237 / 4.753e-3 GB` = **49.9 tok/s**
+  theoretical, **~38–43 tok/s** at 185–205 GB/s sustained plus ~2 ms of non-GEMV work.
+- A K+1-token speculative verify reads the same 4.75 GB (the weights, not the tokens, dominate), so
+  with acceptance `a` and draft cost `d` the effective rate is `(1+a) / (1 + d)` × the 1-token rate.
+  At a = 0.65 and d = 0.25: **~2.0× → 60–70 tok/s**. This is the only way past 49.9.
+- Re-quantising the 2.6 GB of Q8_0 attention to Q6_K/Q4_K would cut bytes ~25–50 % (68–95 tok/s
+  1-token ceiling) but costs decode quality; treat as gated optional work (Phase D5), not a default.
+
+### Prefill at pp2048
+
+- **DRAM floor** (one pass over the 78.2 GB of weights): 0.36 s at 218 GB/s.
+- **Expert-table reads per pass**: at chunk 1024, three passes touch the full 74.6 GB expert table
+  once each; at chunk 2048, 1.18 passes but each 2048-row pass has ~32 rows/bucket, i.e. two 16-row
+  weight tiles (today's re-staging), hence the measured -0.5 % at 2048.
+- **int8 WMMA compute floor**: 4.70 G MACs per token × 2 420 = 22.75 TOPs ÷ 53 TOPS = **0.43 s**
+  ideal, **~0.70 s** realistic with the scale folds and epilogues.
+- Practical ceiling with weights unchanged: **1.4–1.8 s per pass → 1 350–1 700 tok/s**, i.e. a
+  realistic **1 100–1 500 tok/s** once the four stages below are fixed. 1 000 tok/s needs 2.42 s.
+
+---
+
+## 3. Measurement protocol and traps (read this before any optimisation)
+
+1. **Chunk width comes from `LING3_CHUNK_SIZE`** in the harness; `LING3_PREFILL_CHUNK` only selects
+   the chunked path. Setting only the latter measured width 32 while the width sweep "showed" flat
+   results — twice. Use `LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=<W>` together.
+2. **Runs taken immediately after heavy GPU work read ~35 % low** (18.9 vs 29.3 tok/s at the time,
+   both paths). Pair the variants, interleave, or let the GPU idle a minute and re-run.
+3. **`rocprofv3` inflates wall time ~1.5×**; shares are the signal, absolute seconds are not.
+   In `prof_kernel_trace.csv`, `Grid_Size_X` is *threads* (`grid.x * block.x`), not blocks.
+4. **Harness steps**: `steps=1` measures prefill plus one decode token; use `steps=16`/`tg128` for
+   decode. `--expect-prefill-rows` rejects a run that restored a cached prefix.
+5. **Live measurements**: `:8080` needs `Authorization: Bearer $AI_BOX_API_KEY` from
+   `~/.config/llama-swap/env`; `:8086` is the Gufo upstream. `cached_tokens=0` is required for a
+   prefill number; use a prompt file the server has not seen (`/home/ai-box/ling32-work/pp2048.txt`).
+6. **`ls-ling32` runs `--rm`**: `podman stop` removes it; always restore with
+   `sh /tmp/start-ls-ling32.sh` in a shell trap and poll `:8086/ready` to 200.
+7. **Deploy recipe**: sync the tree to `/work/ext-build`, `GUFO_SDK_DIR=/work/ext-hip/sdk
+   GUFO_EXTENSIONS_DIR=<store> /work/ext-hip/gufo extension install /work/ext-build --yes
+   --replace-builtin`, back up `runtime/ext`, copy the store, restart, verify.
+
+---
+
+## 4. Quality policy
+
+- **Bit-identical** is required only for changes that claim it (lane remaps, load-shape changes,
+  launch bounds). The corresponding operator checks must print worst diff 0.
+- **Reordered arithmetic** (WMMA tiles, fp16, online softmax) is allowed with: golden set **4/4
+  token-identical**, a recorded max abs/rel diff against the reference path, top-k logit agreement on
+  the 44-row probe, and perplexity parity on a fixed text. Keep the old path behind an env knob.
+- **No silent skips**: if a compute path is skipped or approximated, it is a knob with a recorded
+  measurement, never a default.
+- Every optimisation lands with: the bench it was chosen by, the in-situ stage time, pp2048 median of
+  3, golden, decode, `ctest -R '^ling3_air'`, and the live number when it changes the deployment.
+
+---
+
+## 5. Decode plan: 19.6 → 38–43 tok/s single-token, 60–70 with MTP
+
+### D1 — Load-time SoA repack of the 3.5 GB dense/head weights + coalesced `v_dot4` GEMV + norm/quant fusion
+
+**Expected: 19.6 → 30–33 tok/s (saves ~16–18 ms/token). Highest-value decode change.**
+
+Root cause (measured and read from the code):
+- `GemvPreparedKernel<kQ8_0>` (`src/hip/kernels.hip:1692-1702`) covers 3 277 MB of the 4 753 MB a
+  decode token reads (2 598 MB attention + 428 MB head + 251 MB shared). Each lane walks
+  `blocks[b].qs[j]` byte by byte
+  with a **34-byte cross-lane stride** (`sizeof(BlockQ8_0)`), i.e. ~9 cache lines touched per scalar
+  load, scalar `int8×int8` multiplies, and 16 of 32 lanes idle on the tail (`2560/32 = 80` blocks).
+- `IMPROVEMENTS.md` closed `sdot4` only because `__builtin_amdgcn_sdot4` is absent from this
+  toolchain. The expert probe (`tools/expert_gemm_bench.hip`, lane a679c991) proved that inline-asm
+  `v_dot4_i32_i8` compiles, disassembles (261 instances) and executes correctly on `gfx1151`.
+- `src/engine.cpp:753-775` calls `LaunchQuantizeActivations32(m.h, ...)` three to five times per layer
+  on the same normalised vector (Q, K, V, f_a, g_a).
+
+Design:
+1. **Repack at load, dense only** (attention projections, shared expert, LM head, router = 3.49 GB,
+   +<3 % of the 120 GiB free, <0.5 s): separate per-block `fp16 d` from `int8 qs`; pack `qs` into
+   16-byte-aligned `uint4` stripes (SoA) so a warp issues one 128-byte coalesced load per step.
+   The 74.6 GB expert table is **not** touched by this phase.
+2. **`GemvPreparedDot4`**: inline `v_dot4_i32_i8` over the packed stripes, `__launch_bounds__` with
+   `Scratch == 0`, four independent accumulator chains per lane (the dependency-stall fix recorded as
+   neutral before is required now that each instruction does 4 MACs).
+3. **Fuse `RmsNorm + Quantize32`** into one launch and **fuse Q+K+V** (and shared `gate+up`) into
+   single multi-output GEMVs that read the quantised activation once.
+
+Files: `src/hip/kernels.hip` (`GemvPreparedKernel`, add `GemvPreparedDot4Kernel`),
+`src/hip/ops.hip/.hpp` (norm+quant fusion), `src/engine.cpp` (projection call sites, `ForwardToken`),
+`src/weights.cpp` (load-time repack), `tools/bench_report.py` unaffected.
+
+Gate: `ling3_air.dot` 0 failures on the repacked layout; golden 4/4; decode depth 0/512/2048 up;
+prefill unchanged.
+
+Risks: the repack must be byte-faithful (store the per-block `d` as fp16 and the int8 codes verbatim);
+memory headroom is fine but the load path must not copy the model twice at once.
+
+### D2 — Decode routed-expert lane map + `v_dot4` + launch bounds
+
+**Expected: 31 → 38–41 tok/s (saves ~6–8 ms/token).**
+
+Root cause: the per-token MoE gather (1 267 MB/token) runs at 40–85 GB/s.
+- Q5_K/Q6_K `down` has `cols = 768` = 3 K-blocks; one block per lane leaves **29 of 32 lanes idle**
+  (measured 35 GB/s in the standalone bench).
+- Q4_K/Q5_K/Q6_K gate/up has `cols = 2560` = 10 K-blocks; 22 of 32 lanes idle.
+- The float prepared dot re-reads the activation per row and unpacks K-quant codes field by field.
+
+Design:
+1. Sub-block lane map: 8 lanes per 256-element K-block (80 items at 2 560 cols, 24 at 768) with
+   128-bit weight/activation loads and `v_dot4_i32_i8`; keep the per-row float scale fold order.
+2. Apply the counter-verified `__launch_bounds__(128, 2)` discipline (zero spills so L2 does not
+   re-fetch 128 B lines — the same effect that took the prefill expert stage from 249 to 202 ms/pass).
+3. Fuse `Silu + Mul + QuantizeActivationBatch` between gate/up and down into one launch.
+
+Gate: operator per-row match (worst diff 0 if the arithmetic order is preserved; otherwise the
+recorded tolerance), golden 4/4, decode depth 0/512/2048 up, prefill not worse.
+
+Risk: decode and prefill share `LaunchMoeGather`; keep the chunked grouped path untouched and select
+the decode path by `M == 1`.
+
+### D3 — HIP graph capture + zero-sync decode step
+
+**Expected: 39 → 41–43 tok/s (saves ~2–3 ms of ~23 ms).**
+
+Root cause: ~500 small launches per token over 42 layers; at 23 ms/token the host gap is 10–13 %.
+
+Design: capture the fixed-shape decode graph (or update only the position/token scalar from device
+memory with one 4-byte `hipMemcpyAsync` before `hipGraphLaunch`); fuse trivial elementwise chains
+but **do not** fold `expf` into `Conv1dStepKernel` (measured -0.6 %). Keep `Argmax` device-side.
+
+Gate: golden 4/4, decode up, graph replay byte-identical to the non-graph path over 32 tokens.
+
+### D4 — Fix MTP speculative decoding (the only route past the 49.9 tok/s wall)
+
+**Expected: 41 → 60–70 tok/s effective.**
+
+Root cause (`README.md:58-68`, `src/runner.cpp:61-67,845-905`): MTP is off because acceptance is
+**4.4 % (8/182)** and speed falls from 19.8 to 7.1 tok/s. A trained Ling-3.2 MTP head should accept
+60–80 %; 4.4 % is almost certainly a bug, not a property of the model.
+
+Design:
+1. **Audit `ForwardMtp`** against the reference `bailingmoe3` implementation (llama.cpp in
+   `~/ling32-work/llama-src`, HF `transformers`): the hidden-state input (pre-norm vs post
+   `output_norm`), `enorm`/`hnorm` order, the `[embed, hidden]` concatenation order into `eh_proj`,
+   the RoPE position (`pos` vs `pos+1`), and the block-42 Q4_0 dequantisation (which is checked to
+   0.25 % elsewhere, so start with the positions). A one-token acceptance test that feeds a synthetic
+   hidden state and compares the draft logits to the next-token logits localises the layer.
+2. **Replace the full-state verify**: today `DecodeStep` calls `SnapshotState()`/`RestoreState()`
+   (~155 MB). MLA rollback is a position decrement; the KDA conv1d/delta rollback needs one step of
+   delta/conv state (~40 MB) — double-buffer two state slots so a rejected draft costs **zero copy**.
+3. **Batched 2-token (K+1) verification**: verifying 2 tokens reads the 4.75 GB once, so a verify
+   pass costs ~1.05× a decode step. Keep K=1 until acceptance is proven, then K=2 if it pays.
+4. **Exact rejection sampling** for `temperature > 0` (the standard speculative-sampling correction)
+   so served sampled traffic can speculate; golden/lossless checks must pass.
+
+Gate: acceptance >60 % over the three 64-token greedy probes, greedy output byte-identical to plain
+decode, decode rate up, `usage.draft_tokens_accepted` reporting correctly.
+
+Risk: the MTP block is Q4_0, the type with the largest dequant error; if acceptance caps below ~50 %
+even when correct, keep MTP opt-in and document the ceiling.
+
+### D5 (optional, gated) — Attention re-quantisation
+
+Only if D1–D4 land and more single-token decode is wanted: Q8_0 attention → Q6_K (bytes -25 %) or
+Q4_K (-50 %), with perplexity, golden, coding/reasoning spot checks. Expected 43 → 55–60 tok/s
+single-token. **Default off** unless quality is demonstrated.
+
+---
+
+## 6. Prefill plan: 669 → 1 100–1 500 tok/s
+
+### P1 — Extract the `gfx1151` wave32 FP16 WMMA fragment map, then accelerate MLA and KDA
+
+**Expected: 669 → ~830–880 tok/s (saves ~0.65–0.75 s). Highest-ROI prefill step.**
+
+Root cause: `MlaTiledGroupAttendKernel` (0.52 s) and `DeltaRuleChunkwiseKernel` (0.34 s) are **fp32
+SIMT** — MLA achieves ~660 GFLOPS of ~10 TFLOP/s. They are fp32 because only the `iu8` WMMA layout
+has been extracted (`tools/wmma_iu8_layout_probe.hip`); `v_wmma_f32_16x16x16_f16` is verified to
+execute on `gfx1151` but its fragment map is undocumented here.
+
+Design:
+1. **Probe** (30 min): clone `tools/wmma_iu8_layout_probe.hip` into
+   `tools/wmma_f16_layout_probe.hip`; extract the A/B/D lane map with one-hot light sets plus a
+   bitplane index encoding (the method that solved IU8 in two runs), validate all-ones = 16/element
+   and a random tile against a scalar reference, and disassemble to confirm `v_wmma_f32_16x16x16_f16`.
+2. **MLA** (`0.52 → ~0.12–0.15 s`): keep the online-softmax max/sum and output accumulators in fp32;
+   cast Q, K and V tiles to fp16 in LDS and run `Q·K^T` and `P·V` on the fp16 cores; absorb Q with
+   the same tiles. This also fixes long-context prefill (8K–32K) where MLA dominates.
+3. **KDA** (`0.34 → ~0.10–0.14 s`): keep `S`, the cumulative gate and `exp(cum)` in fp32 (preserving
+   the `kSub = 16` overflow bound), and run the four inter/intra sub-chunk matmuls (`M·kc`, `M·qc`,
+   `kn^T·delta`, the A/B Grams) on fp16 cores.
+
+Gate: `tools/mla_bench.hip` / `tools/kda_bench.hip` max abs/rel vs the fp32 path recorded (expect
+1e-3-ish), golden 4/4, perplexity parity, decode unchanged, and a long-context (8K) MLA correctness
+check since that path has had no coverage.
+
+### P2 — WMMA-native repacked dense projections, zero-spill tile, fused QKV/gate-up, FP16 router
+
+**Expected: 850 → 1 100–1 250 tok/s (saves ~0.85–1.0 s; crosses 1 000).**
+
+Root cause (profile): dense `0.94 s` + tails `0.24 s` + quantise `0.09 s` + F32 `0.24 s` = 1.51 s.
+The dense matmuls over 2 420 tokens are only 13.6 TOPs (0.26 s at peak) — a **6× gap**. The tile
+kernel compiles at 192–256 VGPR with 172–588 B scratch; it unpacks unaligned 34-byte `BlockQ8_0`
+structs and swizzles them into LDS per K-block; sub-128-row tails fall back to the old dot; and
+`QuantizeGemmActivations32Kernel` runs 7 497 times because each projection quantises the same
+activation again.
+
+Design (reuses D1's 3.5 GB repack):
+1. **Store dense weights pre-swizzled in the IU8 fragment order** at load (contiguous per-32 `fp16`
+   scales + 16-byte-aligned code stripes): removes LDS swizzling and the register pressure that
+   forces spills.
+2. **Predicated tails** inside the WMMA kernel → deletes the 0.24 s fallback.
+3. **Fuse norm+quant and fuse Q+K+V / gate+up** → one quantisation per norm, activation loads shared.
+4. **Move `ffn_gate_inp` and `ssm_beta` to FP16 WMMA** (cast their weights to fp16 once at load,
+   ~210 MB → 105 MB): `0.24 → ~0.04 s`; gate on router top-k agreement + golden.
+5. Re-measure chunk width afterwards: with tails gone, 1024 vs 2048 vs 512 may shift.
+
+Gate: golden 4/4, logits top-5 agreement, `ctest` 12/12, pp2048 median of 3 > 1 050, decode unchanged.
+
+### P3 — 32-row expert bucket tile + 2 048-row chunk
+
+**Expected: 1 150 → 1 300–1 450 tok/s (saves ~0.30–0.40 s).**
+
+Root cause (recorded in `notes/prefill-gemm-plan.md`): at chunk 1024 the average bucket is 16 rows and
+half the buckets exceed it, so the kernel loops row tiles and **re-reads the expert weights** (305 ms
+per 1 024 rows vs 203 per 512 = 1.50× time for 2× rows). At 2 048 rows the average bucket is 32 rows,
+which is exactly why 2 048 measured -0.5 %.
+
+Design:
+1. A **32-row bucket tile**: two 16-row MMA slices over one staged 16 KB weight tile, with
+   `__launch_bounds__` chosen so `Scratch == 0` (the four-slice dense restructure is the template).
+2. Bucket-aware dispatch: ≤16 rows → 16-row tile (1 weight read); 17–32 → 32-row tile (still 1 read).
+3. Re-enable `Engine::kPrefillChunkRows = 2048` once buckets read once (+534 MiB chunk scratch).
+4. **Optional offline repacked expert file** (with D2): pre-interleave K-quant codes and separate
+   scales into WMMA-friendly stripes, same bit width, no accuracy change; removes nibble/qh
+   bit-twiddling from the staging loop and may lift the 190–218 GB/s ceiling toward 237.
+
+Gate: counter-check no spilled registers, golden 4/4, pp2048 at 1024 vs 2048 both recorded, decode
+unchanged.
+
+### P4 — Epilogue fusion, prefill graphs, residual host gaps
+
+**Expected: 1 350 → 1 450–1 600 tok/s (saves ~0.15–0.25 s).**
+
+- Fuse `Silu + Mul + Quantize(per-256 & per-32)` between MoE gate/up and down.
+- Fuse `RmsNorm + Quantize` at layer boundaries (with D1's fused kernel).
+- Capture HIP graphs per chunk size (2048/1024/512) to remove residual dispatch gaps.
+- Keep `pass_tokens` / `prefill_alignment` matching the winning width and re-verify the component
+  cache (checkpoints only at pass boundaries).
+
+---
+
+## 7. Shared enabling work (do these once, early)
+
+| item | why | used by |
+| --- | --- | --- |
+| FP16 WMMA fragment probe (`tools/wmma_f16_layout_probe.hip`) | unlocks all fp16 SIMT→WMMA moves | P1 (MLA, KDA), P2 (router/beta), D5 |
+| Load-time SoA repack of the 3.5 GB dense/head weights | coalesced decode GEMV + pre-swizzled dense GEMM | D1, P2 |
+| Offline repacked expert file (optional) | remove K-quant bit-twiddling from both paths | D2, P3 |
+| Fused `RmsNorm + Quantize` kernel | one quantisation per norm instead of 3–7 | D1, P2, P4 |
+
+---
+
+## 8. Execution order and milestones
+
+| # | step | path | expected | gate |
+| --- | --- | --- | --- | --- |
+| 1 | FP16 WMMA probe | shared | — | all-ones/random exact, ISA disassembled |
+| 2 | D1 repack + `v_dot4` decode GEMV + norm/quant fusion | decode | **30–33 tok/s** | dot 0 fail, golden 4/4, live Paris/391 |
+| 3 | D2 decode expert lane map + launch bounds | decode | **38–41 tok/s** | operator + golden + depth 0/512/2048 |
+| 4 | D4 MTP root cause + light rollback + 2-token verify | decode | **60–70 effective** | acceptance >60 %, greedy identical |
+| 5 | D3 HIP graphs | decode | **41–43 / 65–70** | graph replay identical, golden |
+| 6 | P1 fp16 WMMA MLA + KDA | prefill | **830–880 tok/s** | bench diffs, golden, ppl, 8K MLA |
+| 7 | P2 repacked dense GEMM + fused QKV + FP16 router | prefill | **1 100–1 250** | golden, top-5, ctest, live >1 050 |
+| 8 | P3 32-row bucket tile + 2 048 chunk | prefill | **1 300–1 450** | no spills, golden, decode unchanged |
+| 9 | P4 fusion + graphs | both | **~1 450–1 600** | live soak, multi-turn restore |
+| 10 | D5 optional attention re-quant | decode | 55–60 / 85–100 | ppl + evals, default off |
+
+Sequencing note: steps 2 and 6 both depend on step 1/repack; the decode chain (2–5) is independent of
+the prefill chain (6–9) and can run in parallel lanes **only if** they do not share `/work/ext-build`
+and never run GPU work concurrently — serialise the GPU windows.
+
+---
+
+## 9. Rejected levers — do not repeat without a new argument
+
+| lever | measurement | conclusion |
+| --- | --- | --- |
+| host-loop grouped MoE (502 buckets, ~6 launches each) | 3.4× slower | only a single device launch per matrix works |
+| chunk width 32 → 256 (pre-tile) | flat (29.4) | the stage was latency-bound then |
+| chunk 512 → 1024 | +2.3 % (expert 1.11×) | buckets >16 rows re-stage; fixed by P3 |
+| chunk 1024 → 2048 | -0.5 % | half the buckets re-stage (P3 fixes the cause) |
+| 2D 64×32 LDS block tile (dense) | 0.45–1.21× per shape | 48 KB LDS = 1 block/CU; occupancy lost more than traffic saved |
+| 128-row → 256-row dense tile | +0.9 % | extra slices need 4 warps/group; quantise grew |
+| 8 live slices per warp | 192 VGPR + 1 104 B spill | four-slice restructure fixed it (1.85×) |
+| double-buffered expert staging | removed VMEM waits, still lost | the stage waits on DRAM bandwidth, not one block's latency |
+| 32-row KDA sub-chunk with half-way rescale | 1.05× slower, overflows at gate -160 | bound is the O(kSub²) UT substitution, not state sweeps |
+| `LING3_FORCE_EXPERT=0` (locality) | identical | not TLB/locality |
+| Q8_0 → Q6_K substitution (decode bytes -16 %) | 4× slower | not bandwidth-bound at 39 % of the roofline |
+| folding `expf` into `Conv1dStepKernel` | -0.6 % decode | `expf` serialises the store |
+| `__builtin_amdgcn_sdot4` | absent in this toolchain | use inline asm, proven on gfx1151 |
+
+---
+
+## 10. Risk register
+
+| risk | mitigation |
+| --- | --- |
+| MTP acceptance stays low even when the head is corrected | cap at opt-in, document the measured ceiling; do not ship a regression |
+| fp16 MLA/KDA introduces quality drift at long context | golden 4/4 + 8K MLA probe + perplexity; keep fp32 path behind a knob |
+| repacked weights are not byte-faithful | build a byte-for-byte round-trip check into the repack tool; compare against the GGUF reader |
+| register spills reappear with wider tiles | `__launch_bounds__` + device-asm metadata check (`VGPR`, `Scratch`) in every bench |
+| host gaps after batching | HIP graphs; measure with `duration_ms` vs kernel sum |
+| decode regression while optimising prefill | every prefill change reports depth 0/512/2048 decode |
+| test suite 7 pre-existing operator failures mask a new one | diff the failure list against the recorded base before/after each change |
+
+---
+
+## 11. Open questions to resolve first
+
+1. **Why is MTP acceptance 4.4 %?** A trained head should accept 60–80 %. One synthetic hidden-state
+   test that compares the draft logits with the true next-token logits localises it. If the head is
+   correct and the model's MTP is simply weak, record it and drop the MTP target.
+2. **What is the `v_wmma_f32_16x16x16_f16` wave32 map?** Unknown here; the probe answers it in <1 h.
+3. **Does the GGUF K-quant struct layout cap decode expert bandwidth below ~185 GB/s?** Measure a
+   repacked, 16-byte-aligned expert stream against the GGUF stream at the same shape.
+4. **Is the dense GEMM bound compute or occupancy?** 13.6 TOPs in 1.51 s says neither peak; the
+   pre-swizzled zero-spill tile in P2 tests occupancy directly.
+5. **How much of decode's 50 ms is non-GEMV?** A stage-timed decode (per-layer event pairs) is missing;
+   add it before D3 so the graph's payoff is measured, not assumed.
+
+---
+
+## Appendix A — commands
+
+Harness prefill (the only correct way):
+```sh
+podman run --rm --security-opt label=disable --device /dev/kfd --device /dev/dri \
+  --group-add keep-groups -e NIX_CONFIG=$'experimental-features = nix-command flakes\nsandbox = false' \
+  -v gufo-nix:/nix -v /home/ai-box/ling32-work:/work -v /home/ai-box/Models:/models:ro \
+  -w /work/ext-gpu-test docker.io/nixos/nix:latest sh -c 'nix develop --accept-flake-config /work/gufo-src -c sh -c "
+    export LING3_PROMPT_FILE=/work/pp2048.txt LING3_CONTEXT=4096 \
+           LING3_GGUF=/models/bartowski/Ling-3.2-air-GGUF/Ling-3.2-air-Q4_K_M/Ling-3.2-air-Q4_K_M-00001-of-00003.gguf \
+           LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=1024
+    /work/ext-gpu-test/extensions/build/ling3_air/build/ling3_air_forward_test \$LING3_GGUF 1"'
+```
+
+Golden set:
+```sh
+python3 /work/ext-build/tools/golden_set_ids.py --engine <forward_test> \
+  --llama-greedy /work/llama-greedy --model <gguf> --steps 24 --workdir /work
+```
+
+Operator suite (standalone, model-backed cases skip without `LING3_GGUF`):
+```sh
+cd /work/ext-build && hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp src/hip/*.hip -I. -o /work/opgpu
+```
+
+Kernel trace:
+```sh
+rocprofv3 --kernel-trace --output-format csv -o /work/prof -- <forward_test> <gguf> 1
+```
+
+Deploy (backup first) and live check:
+```sh
+GUFO_SDK_DIR=/work/ext-hip/sdk GUFO_EXTENSIONS_DIR=<store> \
+  /work/ext-hip/gufo extension install /work/ext-build --yes --replace-builtin
+# host: back up runtime/ext, copy <store>, restart ls-ling32, poll :8086/ready
+set -a; . /home/ai-box/.config/llama-swap/env; set +a
+curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application/json' \
+  http://127.0.0.1:8080/v1/chat/completions -d '{...}'
+```
+
+## Appendix B — env knobs (all current)
+
+| knob | default | effect |
+| --- | --- | --- |
+| `LING3_CHUNK_SIZE` | harness `steps` arg | **the prefill chunk width** |
+| `LING3_PREFILL_CHUNK` | unset | non-null selects the chunked prefill path |
+| `LING3_GROUPED_MOE` | on | `=0` restores the per-row gather |
+| `LING3_WMMA_MOE` | on | `=0` restores the prepared dot for routed experts |
+| `LING3_EXPERT_DOT2` | on | `=0` scalar grouped dots |
+| `LING3_GEMM_WIDE` | on | `=0` 8-row GEMM tile |
+| `LING3_GEMM_128` | on | `=0` wide tile everywhere |
+| `LING3_GEMM_256` | **off** | opt-in 256-row dense tile (measured +0.9 %) |
+| `LING3_GEMM_WMMA` | **off** | opt-in warp-per-16-col dense tile |
+| `LING3_KDA_CHUNKWISE` | on | `=0` row-sequential delta rule |
+| `LING3_KDA_ROW` | off | `=1` forces per-row KDA |
+| `LING3_MLA_TILED` | on | `=0` per-row MLA |
+| `LING3_MLA_TILED32` | off | `=0` restores the 32-query block (default is the 4-group, 64-query block) |
+| `LING3_MLA_STAGE4` | on | `=0` scalar key staging |
+| `LING3_MLA_TIMING` / `LING3_MOE_TIMING` | off | stage event timings |
+| `LING3_ROUTED_TRACE` | off | prints routed-dot fallbacks (type/cols/pairs) |
+| `LING3_SPEC_DRAFTS` | off | opt-in MTP speculation |
+| `LING3_FORCE_EXPERT` | unset | pins every token to one expert (locality probe) |
+| `LING3_PROMPT_FILE` / `LING3_CONTEXT` / `LING3_GGUF` | — | harness inputs |
+
+## Appendix C — file map
+
+| area | files |
+| --- | --- |
+| engine orchestration, buffers, chunk constants | `src/engine.hpp` (`kPrefillChunkRows`), `src/engine.cpp` |
+| runner contract, decode step, pass width | `src/runner.cpp` |
+| dense GEMM kernels and launchers | `src/hip/kernels.hip` (`GemvPreparedKernel`, `LaunchGemmWide`, `LaunchGemmVwmma*`), `src/hip/gemm_wmma.hip`, `src/hip/wmma_iu8.hip` |
+| routed experts | `src/hip/moe.hip` (`LaunchMoeGatherGroupedImpl`, `LaunchRoutedMatrix`), `kernels.hip` (`GroupedExpertWmmaGemvKernel`) |
+| MLA | `src/hip/attention.hip` (`MlaTiledGroupAttendKernel`), `src/hip/ops.hip` |
+| KDA | `src/hip/layers.hip` (`DeltaRuleChunkwiseKernel`, `Conv1dStepKernel`) |
+| benches | `tools/expert_gemm_bench.hip`, `tools/gemm_bench.hip`, `tools/mla_bench.hip`, `tools/kda_bench.hip`, `tools/wmma_iu8_layout_probe.hip` |
+| journals | `IMPROVEMENTS.md`, `notes/prefill-gemm-plan.md`, `notes/prefill-design.md`, this file |
+
+## Appendix D — roofline arithmetic
+
+- Decode bytes/token = attention projections + 8 experts + head + shared + router = **4.753 GB**;
+  ceiling `237 / 4.753e-3` = **49.9 tok/s**; sustained 205 GB/s → 43.1 tok/s.
+- Prefill one-pass bytes = 78.234 GB; divided over 2 420 rows that is 32.3 MB/token, so
+  `237 GB/s / 32.3 MB` = **7 331 tok/s** if a chunk read every weight exactly once. The repo's
+  6 277 tok/s figure is the same byte model at 2 048 tokens (the pp2048 roofline quoted everywhere).
+- int8 compute: 4.701 G MACs/token × 2 420 = 22.75 TOPs; `/53.0 TOPS` = **0.429 s** = 5 641 tok/s
+  arithmetic ceiling. The binding constraint is whichever is smaller, per stage.
+- Expert table per chunk: 512 experts × per-expert bytes; at 1 024-row chunks it is read once per
+  pass (3 passes), at 2 048 once per pass (1.18 passes) *if* buckets stay inside one 16-row tile.
