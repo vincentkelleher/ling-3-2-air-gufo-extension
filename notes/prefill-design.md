@@ -1040,3 +1040,28 @@ golden 4/4, ctest green, decode untouched. Flipping the default is its own commi
 revert does not take the kernel with it (the KDA precedent). Next on this path: the wide
 chunk GEMM (~2.8 s of the 9.0 s pass) and the routed experts (~1.5 s); the MLA stage is now
 1.0 s.
+
+## Tiled MLA: 3.03x on the stage, 219.2 -> 271.0 tok/s (2026-11-29)
+
+`LaunchMlaTiledAttend` replaces the per-row MLA chunk attention: one block per (head, 16 query
+rows), 256 threads, absorbs its own queries with `attn_k_b` (so `LaunchMlaAbsorbQRows` leaves the
+path), then walks 16-key LDS tiles over the cache to the last row's causal limit with an online
+softmax (running max/sum, rescaled accumulators), keeping the latent sum and value absorb in the
+block and writing `bgated` directly. A cache row is read once per 16 queries instead of once per
+query: the stage was L2-bandwidth bound (~700 GB/s, 660 GFLOPS), not ALU bound. fp32 SIMT tiles,
+not fp16 matrix cores: the gfx1151 wave32 f16 fragment map is undocumented here and the iu8 map does
+not carry over.
+
+| check | result |
+| --- | --- |
+| bench (`tools/mla_bench.hip`, 256 rows) | 512 keys 20.619 -> 5.205 ms (3.96x); 2048 65.707 -> 20.732 (3.17x); 2420 78.203 -> 25.102 (3.12x); max abs 3.3e-06..4.2e-06 |
+| in situ (LING3_MLA_TIMING=1, chunk 256) | 3 028 -> **999 ms per pass (3.03x)** |
+| pp2048, chunk 256, median 3 | 219.41 -> **270.97** (8.93 s per pass) |
+| golden set | **4/4** token-identical with the knob on and off |
+| decode | 18.17-18.20 unchanged |
+| live :8080, 2 414-token prompt | **268.84** `prompt_tokens_per_second` |
+| deployed | install digest `03a0fe82d5c0` |
+
+Now default (`LING3_MLA_TILED=0` restores the per-row path). Remaining pass at 8.9 s: wide GEMM
+~2.8 s, routed experts ~1.5 s, conv/epilogues/quant ~2.5 s, KDA ~0.3 s. Next: the dense GEMM on the
+int8 tile (Q8_0 projections, the same weight reuse the expert path got).

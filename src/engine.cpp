@@ -1649,13 +1649,15 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // storage `LaunchGemm` runs the GEMV's own dot, so its values match the per-row path.
       Gemm(dev(layer.mla_gate), Storage(layer.mla_gate.type), heads, n_embd,
            m.bh, M, n_embd, m.bmla_gate, heads, stream);
-      // Tiled attention (`LING3_MLA_TILED=1`): one block per (head, 16 query rows) walks
-      // key tiles over the cache with an online softmax, absorbing the query first, so
-      // `LaunchMlaAbsorbQRows` disappears and the whole cache is read 16x less often.
-      // Same fp32 maths in a different order, so it agrees to fp32 noise rather than bit
-      // for bit; opt-in until the golden set has been re-measured.
+      // Tiled attention by default: one block per (head, 16 query rows) walks key tiles
+      // over the cache with an online softmax, absorbing the query first, so
+      // `LaunchMlaAbsorbQRows` disappears and the cache is read 16x less often.
+      // 3.03x on the stage; golden 4/4; decode unchanged. Same fp32 maths in a different
+      // order, so it agrees to fp32 noise rather than bit for bit.
+      // LING3_MLA_TILED=0 restores the per-row path.
       const char* mla_tiled_env = std::getenv("LING3_MLA_TILED");
-      const bool mla_tiled = mla_tiled_env != nullptr && mla_tiled_env[0] != '0';
+      const bool mla_tiled =
+          !(mla_tiled_env != nullptr && mla_tiled_env[0] == '0');
       if (mla_tiled) {
         hip::LaunchMlaTiledAttend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
                                   m.v_absorb[il], m.bmla_gate, rows, heads, start_position,
