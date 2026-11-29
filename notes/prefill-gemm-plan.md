@@ -1067,7 +1067,7 @@ cost another 267 MiB and still fit.
 | pp2048 harness, median 3 (`LING3_PREFILL_CHUNK=1`) | 516.27 / 516.76 / 516.10 (**516.3**) | 556.06 / 555.91 / 555.62 (**555.9**) |
 | pass wall clock | 4.687 / 4.683 / 4.689 s | 4.352 / 4.353 / 4.355 s |
 | routed MoE (event-timed) | 151.5 ms/pass x 10 = 1.515 s | 249.5 ms/pass x 5 = 1.247 s |
-| tiled MLA (event-timed) | — | 194.6 ms/pass x 5 = 0.973 s |
+| tiled MLA (event-timed) | ~0.95 s (256-row reading) | 194.6 ms/pass x 5 = 0.973 s |
 | golden set, 24 steps | 4/4 | **4/4 token-identical** |
 | `ctest -R '^ling3_air'` | | **12/12 passed** (2 vision tests skipped) |
 | decode 32 steps x 3 | | 19.41 / 19.39 / 19.40 tok/s (live :8080 19.41-19.45) |
@@ -1075,19 +1075,22 @@ cost another 267 MiB and still fit.
 
 Live reads are `prompt_tokens_per_second` from `POST /v1/chat/completions` through the
 authenticated llama-swap door on 8080, `max_tokens=1`, `cache_n=0` (a per-run nonce sentence keeps
-the component cache from serving the pass). Paris answered `Paris`; deployed install digest
-`dd230dcf43db`, module sha256 `9e3201fe8997...`, extension API unchanged (0.3.42, the 0.36.0 runtime
-in `~/Inference/ling-3-2-air/runtime/gufo`). The old tree is kept as
-`runtime/ext.bak-20261129-140938` and `runtime/ext.bak-256-c512ab`.
+the component cache from serving the pass); the server's own progress log shows the 512-row grid
+(`tokens=512/1024/1536/2048/2422`). Paris answered `Paris`; deployed install digest
+`d1b6cbba0942`, module sha256 `9e3201fe8997...`, extension API unchanged (0.3.42, the 0.36.0
+runtime in `~/Inference/ling-3-2-air/runtime/gufo`); the A/B build (`dd230dcf43db`, kept as
+`runtime/ext.bak-140938-final`) has the same module bytes, so the deployed code is the module that
+was measured. The pre-change 256-row module is `runtime/ext.bak-256-c512ab` (sha256 `416f27dd...`).
 
 **Reading.** +7.7 % (harness) and +8.6 % (live), which is **below the >580 the estimate predicted**
 and worth recording as a measured fact about the routed stage: doubling the rows costs **1.65x**
-MoE time, not 1x, so halving the pass count only recovers 18 % of that stage (1.515 -> 1.247 s) 
+MoE time, not 1x, so halving the pass count only recovers 18 % of that stage (1.515 -> 1.247 s)
 instead of the ~50 % a weight-traffic model gives (1.515 -> 0.76 s, i.e. ~610 tok/s). The stage is
 per-row latency-bound, exactly as the standalone dot measurements said (0.6-2.3 TOPS against the
 53 TOPS matrix-core peak), and the pass composition now is dense ~1.54 s (carried over: 20 tiles of
-128 rows per prompt at either width), routed 1.25 s, tiled MLA 0.97 s, rest ~0.6 s of 4.35 s. Everything else stayed row-linear: MLA 0.973 s for 2 420 rows is
-the same per row as at 256, and decode is untouched (19.4 tok/s both widths, golden 4/4, 12/12).
+128 rows per prompt at either width), routed 1.25 s, tiled MLA 0.97 s, rest ~0.6 s of 4.35 s.
+Everything else stayed row-linear: MLA is 0.973 s for 2 420 rows against ~0.95 s at 256, and decode
+is untouched (19.4 tok/s both widths, golden 4/4, 12/12).
 Extrapolating the same 1.65x-per-doubling: a 1024-row chunk would cut the routed stage to ~1.03 s,
 ~585 tok/s, for +267 MiB. That is the whole remaining headroom from width alone; the expert dot's
 per-row latency is what still has to change.
