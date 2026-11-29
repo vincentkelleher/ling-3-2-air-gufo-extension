@@ -608,22 +608,18 @@ Map Extract(Device& dev, const char* label, bool verbose) {
   return m;
 }
 
-// The map in closed form -- this is exactly what src/hip/wmma_f16.hip documents.
-// A row r lives in lane 2r (r < 8) or 2r + 1 (r >= 8); B column c owns lane c (for
-// D rows 0-7) and lane c + 16 (for D rows 8-15); D (lane L, dword d) is row
-// d + 8*(L/16), column L%16.
-int LaneOfRow(int r) { return r < 8 ? 2 * r : 2 * r + 1; }
-int SlotOfA(int r, int k) { return LaneOfRow(r) * kHalfPerLane + k; }
-int SlotOfB(int c, int k, int row_half) {
-  return (c + kSide * row_half) * kHalfPerLane + k;
-}
-int SlotOfD(int r, int c) { return (c + kSide * (r / 8)) * kDPerLane + r % 8; }
+// The map in closed form: src/hip/wmma_f16.hip's slot functions ARE the map, so
+// the packing and the cross-check below exercise the shipped header rather than a
+// copy of it.
+using wmma_f16::DIndex;
+using wmma_f16::ASlot;
+using wmma_f16::BSlot;
 
 /// Pack a 16x16 A tile (row-major [r][k]) by the closed-form map.
 std::vector<_Float16> PackA(const Map&, const _Float16 a[kSide][kSide]) {
   std::vector<_Float16> out(kSlots, static_cast<_Float16>(0.0f));
   for (int r = 0; r < kSide; ++r) {
-    for (int k = 0; k < kSide; ++k) out[SlotOfA(r, k)] = a[r][k];
+    for (int k = 0; k < kSide; ++k) out[ASlot(r, k)] = a[r][k];
   }
   return out;
 }
@@ -635,7 +631,7 @@ std::vector<_Float16> PackB(const Map&, const _Float16 b[kSide][kSide]) {
   for (int c = 0; c < kSide; ++c) {
     for (int k = 0; k < kSide; ++k) {
       for (int half = 0; half < 2; ++half) {
-        out[SlotOfB(c, k, half)] = b[k][c];
+        out[BSlot(c, k, half)] = b[k][c];
       }
     }
   }
@@ -647,14 +643,14 @@ int CrossCheckClosedForm(const Map& m, const char* label) {
   int diffs = 0;
   for (int r = 0; r < kSide; ++r) {
     for (int k = 0; k < kSide; ++k) {
-      const int q = SlotOfA(r, k);
+      const int q = ASlot(r, k);
       if (m.row_of[q] != r || m.k_of_a[q] != k) ++diffs;
     }
   }
   for (int c = 0; c < kSide; ++c) {
     for (int k = 0; k < kSide; ++k) {
       for (int half = 0; half < 2; ++half) {
-        const int p = SlotOfB(c, k, half);
+        const int p = BSlot(c, k, half);
         if (m.col_of[p] != c || m.k_of_b[p] != k) ++diffs;
       }
     }
@@ -662,7 +658,7 @@ int CrossCheckClosedForm(const Map& m, const char* label) {
   for (int r = 0; r < kSide; ++r) {
     for (int c = 0; c < kSide; ++c) {
       const int s = m.d_per_lane == kDPerLane
-                        ? SlotOfD(r, c)
+                        ? DIndex(r, c)
                         : (c + kSide * (r / 8)) * 16 + 2 * (r % 8);
       if (m.row_of_d[s] != r || m.col_of_d[s] != c) ++diffs;
     }
@@ -671,9 +667,9 @@ int CrossCheckClosedForm(const Map& m, const char* label) {
   std::vector<int> named(kSlots, 0);
   for (int r = 0; r < kSide; ++r) {
     for (int k = 0; k < kSide; ++k) {
-      named[SlotOfA(r, k)] = 1;
-      named[SlotOfB(r, k, 0)] = 1;
-      named[SlotOfB(r, k, 1)] = 1;
+      named[ASlot(r, k)] = 1;
+      named[BSlot(r, k, 0)] = 1;
+      named[BSlot(r, k, 1)] = 1;
     }
   }
   for (int q = 0; q < kSlots; ++q) {
@@ -747,7 +743,7 @@ Validation Validate(Device& dev, const Map& m) {
         // has 16 readouts per lane and keeps D in the even halves only (measured),
         // so its index is lane*16 + 2*(r % 8).
         const int f16_pos = (c + kSide * (r / 8)) * 16 + 2 * (r % 8);
-        if (s != (kF16Out ? f16_pos : SlotOfD(r, c))) continue;
+        if (s != (kF16Out ? f16_pos : DIndex(r, c))) continue;
         ++readouts;
         const double err = std::fabs(got[s] - ref);
         v.max_abs_err = std::max(v.max_abs_err, err);
@@ -786,8 +782,8 @@ Validation Validate(Device& dev, const Map& m) {
       for (int c = 0; c < kSide; ++c) {
         // 16 half of A and B are packed into the vectors the header documents, so
         // the D order is the only thing left to compare.
-        const int want = wmma_f16::DIndex(r, c);
-        if (std::fabs(static_cast<double>(out[want]) - got[SlotOfD(r, c)]) > 0.0) {
+        const int want = DIndex(r, c);
+        if (std::fabs(static_cast<double>(out[want]) - got[DIndex(r, c)]) > 0.0) {
           ++header_diffs;
         }
       }
