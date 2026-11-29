@@ -2367,9 +2367,9 @@ void LaunchGemmWmma128Tile(const std::uint8_t* data, float* y, int rows, int col
 }
 
 /// 128-row tile (LING3_GEMM_128): the same prepared activations and the same fold as
-/// `LaunchGemmVwmma`, but a block owns 64 output columns and a whole kGemm128Batch-row
-/// activation tile, so one staged weight block feeds eight 16-row MMA slices and a
-/// weight block is read once per 128 tokens. Slices the batch into kGemm128Batch-row
+/// `LaunchGemmVwmma`, but a block owns kGemm128Cols output columns and a whole
+/// kGemm128Batch-row activation tile, so one staged weight block feeds eight 16-row
+/// MMA slices and a weight block is read once per 128 tokens. Slices the batch into kGemm128Batch-row
 /// tiles and leaves the tail to `LaunchGemmWide`; returns false for a storage or shape
 /// it does not stage, and the caller keeps `LaunchGemmWide` for those.
 bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
@@ -2377,11 +2377,9 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
                         hipStream_t stream) {
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
-  // The 128-row tile pays where the 64-column block leaves at least a CU's worth of
-  // blocks: the 6144/4096/2560-row projections win (measured in situ: 1.71x, 1.15x and
-  // 1.95x of the wide GEMM's time at chunk 256) while the 768- and 576-row ones lose
-  // (0.66x, 0.51x -- 12 and 9 blocks, under one wave of 40 CUs, so the per-block staging
-  // is not hidden), so the short matrices keep the wide GEMM.
+  // The 128-row tile pays on the wide matrices and not on the narrow ones: at chunk 256
+  // the bench measures 1.3-2.4x for the 6144/4096/2560-row projections against 0.86x
+  // (576 rows) and 0.98x (768 rows), so the short matrices keep the wide GEMM.
   constexpr std::size_t kMinRows = 2048;
   if (!tiled || rows < kMinRows || cols == 0 || cols % 256 != 0 ||
       cols > static_cast<std::size_t>(kPreparedCols)) {
@@ -2393,7 +2391,7 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
   const int cols_int = static_cast<int>(cols);
   const int x_int = static_cast<int>(x_stride);
   const int y_int = static_cast<int>(y_stride);
-  // One block per 64 output columns and per 128-row tile, so the grid's y is 1.
+  // One block per kGemm128Cols output columns and per 128-row tile, so the grid's y is 1.
   const dim3 grid(static_cast<unsigned>((rows_int + kGemm128Cols - 1) / kGemm128Cols),
                   1);
   std::size_t offset = 0;

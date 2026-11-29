@@ -89,12 +89,13 @@ __device__ __forceinline__ std::uint32_t LoadU32(const std::uint8_t* p) {
   return value;
 }
 
-/// Dequantise one 256-code block of one weight row into the LDS tile. Lane l
-/// owns tile row l/2 and half a = l%2 of the block's K range, i.e. 128 codes =
-/// 32 dwords.
+/// Dequantise `part` (0 or 1) of the half `a` (0 or 1) of one 256-code weight
+/// block into tile row `row`: 16 of the half's 32 dwords, so two threads can
+/// share a row-half and a wider block keeps its staging time flat.
 template <int QT>
-__device__ __forceinline__ void StageTile(const std::uint8_t* block,
-                                          std::uint32_t* tile, int row, int a) {
+__device__ __forceinline__ void StageTilePart(const std::uint8_t* block,
+                                              std::uint32_t* tile, int row, int a,
+                                              int part) {
   if constexpr (QT == kQ4K || QT == kQ5K) {
     // Q5_K shares Q4_K's 4-bit `qs` layout and its 12-byte scale array; it adds a
     // fifth bit per code in `qh`, where byte `index % 32` holds bit
@@ -107,11 +108,11 @@ __device__ __forceinline__ void StageTile(const std::uint8_t* block,
         64 * a;
     const std::uint8_t* qh =
         QT == kQ5K ? reinterpret_cast<const BlockQ5K*>(block)->qh : nullptr;
+    const int p = 2 * a + part;              // Q4_K group pair
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {           // qs dwords inside the lane's half
-      const std::uint32_t word = LoadU32(packed + 4 * i);
-      const int p = 2 * a + (i >> 3);        // Q4_K group pair
-      const int d = 16 * p + (i & 7);
+    for (int i = 0; i < 8; ++i) {            // qs dwords of group pair p
+      const std::uint32_t word = LoadU32(packed + 4 * (8 * part + i));
+      const int d = 16 * p + i;
       std::uint32_t high_lo = 0;
       std::uint32_t high_hi = 0;
       if constexpr (QT == kQ5K) {
@@ -128,17 +129,20 @@ __device__ __forceinline__ void StageTile(const std::uint8_t* block,
     // 4a..4a+3 and tile dword 32a + 8*bi + i holds codes 128a + 32bi + 4i.
     const std::uint8_t* qs = block;
 #pragma unroll
-    for (int bi = 0; bi < 4; ++bi) {
-      const std::uint8_t* codes = qs + 34 * (4 * a + bi) + 2;
+    for (int bi = 0; bi < 2; ++bi) {
+      const std::uint8_t* codes = qs + 34 * (4 * a + 2 * part + bi) + 2;
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        tile[Swzl(row, 32 * a + 8 * bi + i)] = LoadU32(codes + 4 * i);
+        tile[Swzl(row, 32 * a + 8 * (2 * part + bi) + i)] = LoadU32(codes + 4 * i);
       }
     }
   } else {
     const auto* blocks = reinterpret_cast<const BlockQ6K*>(block);
     const std::uint8_t* ql = blocks->ql + 64 * a;
     const std::uint8_t* qh = blocks->qh + 32 * a;
+    // A part owns two of the four 64-code quarters `s`; both need the whole `ql`
+    // half (its low nibble for s%2 == 0, high nibble for s%2 == 1), so the split
+    // re-reads those 64 bytes rather than shrinking the load.
     std::uint32_t qlw[16];
     std::uint32_t qhw[8];
 #pragma unroll
@@ -146,16 +150,25 @@ __device__ __forceinline__ void StageTile(const std::uint8_t* block,
 #pragma unroll
     for (int i = 0; i < 8; ++i) qhw[i] = LoadU32(qh + 4 * i);
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const int ql_shift = (s >> 1) * 4;
-      const int qh_shift = 2 * s;
+    for (int si = 0; si < 2; ++si) {
+      const int ql_shift = part * 4;
+      const int qh_shift = 4 * part + 2 * si;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const std::uint32_t low = (qlw[(s & 1) * 8 + j] >> ql_shift) & 0x0F0F0F0Fu;
+        const std::uint32_t low = (qlw[si * 8 + j] >> ql_shift) & 0x0F0F0F0Fu;
         const std::uint32_t high = (qhw[j] >> qh_shift) & 0x03030303u;
-        const int d = 32 * a + 8 * s + j;
+        const int d = 32 * a + 16 * part + 8 * si + j;
         tile[Swzl(row, d)] = Centre32(low | (high << 4));
       }
     }
   }
+}
+
+/// The whole block of one weight row: lane l owns tile row l/2 and half a =
+/// l%2 of the K range, i.e. 128 codes = 32 dwords. One thread per (row, half).
+template <int QT>
+__device__ __forceinline__ void StageTile(const std::uint8_t* block,
+                                          std::uint32_t* tile, int row, int a) {
+  StageTilePart<QT>(block, tile, row, a, 0);
+  StageTilePart<QT>(block, tile, row, a, 1);
 }
