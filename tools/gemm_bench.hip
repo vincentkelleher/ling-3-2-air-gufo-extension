@@ -832,8 +832,7 @@ int main(int argc, char** argv) {
         "256 rows, 32 columns, 4 warps x 4 slices, 2 K sweeps",
         "256 rows, 32 columns, 8 warps x 4 slices, 1 block/CU"};
     g_tile_batch = (g_tile128 >= 6 ? kGemm256RowTiles : kGemm128RowTiles) * kTileRows;
-    std::printf("tile: %d rows, %s\n", g_tile_batch,
-                kTileNames[g_tile128 >= 0 && g_tile128 <= 9 ? g_tile128 : 0]);
+    std::printf("tile: %s\n", kTileNames[g_tile128 >= 0 && g_tile128 <= 9 ? g_tile128 : 0]);
   } else {
     std::printf("tile: %s\n", g_tile2d_mode == 0 ? "one warp per 16 columns x 32 rows"
                                                : g_tile2d_mode == 1
