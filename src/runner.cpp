@@ -804,6 +804,10 @@ TextDecodeSelection Ling3Runner::SelectNext(TextRunnerState& state,
                                       return std::span<const float>(logits);
                                     });
   const TextRunnerToken single = selection.token;
+  if (Trace()) {
+    std::fprintf(stderr, "[runner] select pos=%zu token=%d\n", runner_state.position(),
+                 single);
+  }
   if (runner_state.stop_at_eos() && impl_->tokenizer != nullptr &&
       (single == impl_->tokenizer->Eos() || single == kEndOfText)) {
     // Report the stop with no piece: the terminating control token is not
@@ -845,11 +849,14 @@ void Ling3Runner::Advance(TextRunnerState& state, TextRunnerToken token) const {
 TextDecodeStep Ling3Runner::DecodeStep(TextRunnerState& state, std::size_t max_tokens,
                                        sampling::SamplerState& sampler) const {
   auto& runner_state = static_cast<Ling3RunnerState&>(state);
-  // Exact only where the output is the unmodified argmax. The plain step already
-  // ignores the sampler, so the gate cannot change served output; it only decides
-  // whether the second selection is attempted.
+  // Exact only where the output is the unmodified argmax: the draft is only ever compared
+  // against the trunk's own token, so the gate cannot change served output.
+  //
+  // A speculative step advances the state twice, so it is refused at the last position the
+  // context can hold: the second feed would append rows past the caches' allocation.
   const bool speculate =
       SpecDraftsEnabled() && max_tokens >= 2 && runner_state.hidden_valid() &&
+      runner_state.position() + 2 <= impl_->max_context &&
       sampler.config().can_use_unmodified_argmax();
   if (!speculate) {
     return TextModelRunner::DecodeStep(state, max_tokens, sampler);
@@ -859,48 +866,60 @@ TextDecodeStep Ling3Runner::DecodeStep(TextRunnerState& state, std::size_t max_t
   Engine& engine = runner_state.engine();
   const auto position = static_cast<std::uint32_t>(runner_state.position());
   const std::int32_t current = engine.Argmax();
+  TextDecodeStep step;
+  // The plain step stops on the turn terminators in `SelectNext`, which returns a stop
+  // selection *without* advancing: the terminating control token is neither published nor
+  // fed. A step may not carry an embedded stop selection (the host rejects one), so a
+  // terminating token ends the step after the selections already published.
+  const auto stops = [&](std::int32_t token) {
+    return runner_state.stop_at_eos() && impl_->tokenizer != nullptr &&
+           (token == impl_->tokenizer->Eos() || token == kEndOfText);
+  };
+  if (stops(current)) {
+    step.stop = true;
+    return step;
+  }
   std::string error;
-  // The engine owns one snapshot buffer: take the draft's checkpoint, drop it, then
-  // let VerifyDrafts take its own. Neither outlives this step.
-  engine.SnapshotState();
+  // The draft reads the trunk's state but must not leave anything behind for the step it
+  // is part of: it writes block 42's cache row for `position` and the shared scratch, and
+  // the trunk feed below re-appends that same row from the same pairing, so no checkpoint
+  // is taken (`ForwardMtp` writes no state the token path does not rewrite).
   if (!engine.ForwardMtp(current, position, &error)) {
-    engine.RestoreState();
     throw std::runtime_error(error);
   }
   const std::int32_t draft = engine.Argmax();
-  engine.RestoreState();
-  const std::int32_t pair[2] = {current, draft};
-  std::int32_t rows[2] = {0, 0};
-  if (!engine.VerifyDrafts(pair, 2, position, rows, &error)) {
-    engine.RestoreState();
-    throw std::runtime_error(error);
-  }
-  const bool accepted = rows[0] == draft;
-  engine.RestoreState();
-
-  TextDecodeStep step;
-  step.draft_rounds = 1;
-  step.draft_tokens = 1;
-  step.draft_accepted_tokens = accepted ? 1 : 0;
-  runner_state.NoteSpeculation(accepted);
-  if (Trace()) {
-    std::fprintf(stderr, "[runner] spec step draft=1 accepted=%d pos=%zu\n",
-                 accepted ? 1 : 0, runner_state.position());
-  }
   const auto emit = [&](std::int32_t token) {
+    if (Trace()) {
+      std::fprintf(stderr, "[runner] emit pos=%zu token=%d\n", runner_state.position(),
+                   token);
+    }
     TextDecodeSelection selection;
     selection.token = token;
     const TextRunnerToken single = token;
     selection.piece = Decode(std::span<const TextRunnerToken>(&single, 1));
     step.selections.push_back(std::move(selection));
   };
-  // Re-feed exactly the accepted prefix. The retained state then comes only from
-  // ForwardToken at consecutive positions, which is what the equivalence tests prove.
+  // The verification is the trunk feed itself: `current` goes through the token path —
+  // exactly the pass plain decode would run — and the argmax it produces is the trunk's own
+  // next token. The draft is accepted when it matches, and only then is the second
+  // selection published and fed. Every published token is therefore the token path's own
+  // argmax, which is why the served stream is byte-identical to plain decode by
+  // construction rather than by numerical agreement.
   emit(current);
   AdvanceLocked(runner_state, current);
-  if (accepted) {
-    emit(draft);
-    AdvanceLocked(runner_state, draft);
+  const std::int32_t verified = engine.Argmax();
+  const bool accepted = verified == draft;
+  step.draft_rounds = 1;
+  step.draft_tokens = 1;
+  step.draft_accepted_tokens = accepted ? 1 : 0;
+  runner_state.NoteSpeculation(accepted);
+  if (Trace()) {
+    std::fprintf(stderr, "[runner] spec pos=%zu current=%d draft=%d verified=%d accepted=%d\n",
+                 position, current, draft, verified, accepted ? 1 : 0);
+  }
+  if (accepted && !stops(verified)) {
+    emit(verified);
+    AdvanceLocked(runner_state, verified);
   }
   return step;
 }

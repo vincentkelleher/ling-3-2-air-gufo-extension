@@ -559,6 +559,67 @@ int main(int argc, char** argv) {
                 seconds, steps);
   }
 
+  // 3b. Diagnostic (LING3_MTP_CHUNK_EQUIV=1): is one chunked multi-row pass
+  // state-equivalent to the same tokens fed one at a time? A speculative step is only
+  // cheaper than plain decode if the verify pass's state can be kept, so this compares the
+  // digest and the logits a 2-row verification leaves behind with two ForwardToken calls'.
+  if (std::getenv("LING3_MTP_CHUNK_EQUIV") != nullptr) {
+    if (!to_frontier()) return 1;
+    const std::int32_t first = engine->Argmax();
+    engine->SnapshotState();
+    if (!engine->ForwardMtp(first, start, &error)) {
+      std::fprintf(stderr, "mtp: %s\n", error.c_str());
+      return 1;
+    }
+    const std::int32_t draft = engine->Argmax();
+    engine->RestoreState();
+    // Sequential reference: exactly what two token-path steps leave behind.
+    if (!engine->ForwardToken(first, start, &error) ||
+        !engine->ForwardToken(draft, start + 1, &error)) {
+      std::fprintf(stderr, "sequential: %s\n", error.c_str());
+      return 1;
+    }
+    const std::vector<double> sequential = engine->DebugStateDigest();
+    std::vector<float> sequential_logits(engine->VocabSize());
+    engine->ReadLogits(sequential_logits.data());
+    // Chunked: what one 2-row verification pass leaves behind, unrestored.
+    if (!to_frontier()) return 1;
+    const std::int32_t pair[2] = {first, draft};
+    std::int32_t rows[2] = {0, 0};
+    if (!engine->VerifyDrafts(pair, 2, start, rows, &error)) {
+      std::fprintf(stderr, "verify: %s\n", error.c_str());
+      return 1;
+    }
+    const std::vector<double> chunked = engine->DebugStateDigest();
+    std::vector<float> chunked_logits(engine->VocabSize());
+    engine->ReadLogits(chunked_logits.data());
+    std::printf("     chunk equiv: rows %d,%d  sequential tokens %d,%d\n", rows[0], rows[1],
+                first, draft);
+    std::size_t layer_diffs = 0;
+    for (std::size_t i = 0; i < chunked.size(); ++i) {
+      if (chunked[i] == sequential[i]) continue;
+      ++layer_diffs;
+      std::printf("       layer %2zu %-3s chunked %.17g sequential %.17g\n", i,
+                  config.IsKda(static_cast<std::uint32_t>(i)) ? "kda" : "mla", chunked[i],
+                  sequential[i]);
+    }
+    std::size_t logit_diffs = 0;
+    double worst = 0.0;
+    for (std::size_t j = 0; j < chunked_logits.size(); ++j) {
+      if (chunked_logits[j] == sequential_logits[j]) continue;
+      ++logit_diffs;
+      worst = std::max(worst, std::fabs(static_cast<double>(chunked_logits[j]) -
+                                        static_cast<double>(sequential_logits[j])));
+    }
+    Check(layer_diffs == 0, "chunked 2-row state digest differs",
+          static_cast<double>(layer_diffs), 0.0);
+    Check(logit_diffs == 0, "chunked 2-row logits differ", static_cast<double>(logit_diffs),
+          0.0);
+    std::printf("     chunk equiv: %zu of %zu layers, %zu logits differ, worst %.3g\n",
+                layer_diffs, chunked.size(), logit_diffs, worst);
+    if (!to_frontier()) return 1;
+  }
+
   // 4. VerifyDrafts equivalence (design §7 row 1). One chunked pass over
   // {current, draft} must return the same argmaxes as two ForwardToken calls; undoing
   // the pass and re-feeding exactly the accepted prefix must reproduce the next four
