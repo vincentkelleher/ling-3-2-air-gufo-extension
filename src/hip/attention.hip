@@ -572,6 +572,8 @@ constexpr int kTiled32Groups = kTiled32Queries / kTiledQueries;  // 16-row query
 /// Threads per query row of an absorb group: the group's 16 rows split the block's 512.
 constexpr int kTiled32Lanes = kTiled32Threads / kTiledQueries;  // 32
 constexpr int kTiled32AbsorbPerLane = static_cast<int>(kMlaLatent) / kTiled32Lanes;  // 16
+/// Threads half the block owns: one 16-row group's scores, values and value absorb.
+constexpr int kTiled32GroupThreads = kTiled32Threads / kTiled32Groups;  // 256
 
 __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
                                        const float* wk_b, const float* cache,
@@ -786,8 +788,8 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
   // and that half of the block reads it back for the [8]-output dot it already owns.
   for (int g = 0; g < kTiled32Groups; ++g) {
     float* latent = tile;  // [16][512]
-    if (qg / 2 == g) {
-      const int r0 = 16 * g;
+    if (qg / 2 == g) {  // the two value groups whose rows [8*qg, +8) this group owns
+      const int r0 = kTiledQueries * g;
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         const float total = row_sum[8 * qg + r];
@@ -802,10 +804,10 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
       }
     }
     __syncthreads();
-    if (lane / kTiledThreads == g) {
-      const int half = lane % kTiledThreads;
-      const int r = half / 16;
-      const int o0 = (half % 16) * 8;
+    if (lane / kTiled32GroupThreads == g) {
+      const int half = lane % kTiled32GroupThreads;
+      const int r = half / kTiledQueries;          // latent row of this group
+      const int o0 = (half % kTiledQueries) * 8;   // its 8 value outputs
       float sums[8];
 #pragma unroll
       for (int o = 0; o < 8; ++o) sums[o] = 0.0f;
@@ -819,7 +821,7 @@ __global__ void MlaTiled32AttendKernel(const float* q_nope, const float* q_pe,
           sums[o] += lv.x * w.x + lv.y * w.y + lv.z * w.z + lv.w * w.w;
         }
       }
-      const int source = row0 + 16 * g + r;
+      const int source = row0 + kTiledQueries * g + r;
       if (source < rows) {
         const float sig =
             1.0f /
