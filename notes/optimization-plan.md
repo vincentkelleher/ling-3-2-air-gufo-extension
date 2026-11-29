@@ -252,8 +252,8 @@ single-token. **Default off** unless quality is demonstrated.
 
 Root cause: `MlaTiledGroupAttendKernel` (0.52 s) and `DeltaRuleChunkwiseKernel` (0.34 s) are **fp32
 SIMT** — MLA achieves ~660 GFLOPS of ~10 TFLOP/s. They are fp32 because only the `iu8` WMMA layout
-has been extracted (`tools/wmma_iu8_layout_probe.hip`); `v_wmma_f32_16x16x16_f16` is verified to
-execute on `gfx1151` but its fragment map is undocumented here.
+has been extracted (`tools/wmma_iu8_layout_probe.hip`). The fp16 map is now measured too -- see
+**P1a** below and `src/hip/wmma_f16.hip` -- so this paragraph is the pre-measurement state.
 
 Design:
 1. **Probe** (30 min): clone `tools/wmma_iu8_layout_probe.hip` into
@@ -270,6 +270,89 @@ Design:
 Gate: `tools/mla_bench.hip` / `tools/kda_bench.hip` max abs/rel vs the fp32 path recorded (expect
 1e-3-ish), golden 4/4, perplexity parity, decode unchanged, and a long-context (8K) MLA correctness
 check since that path has had no coverage.
+
+#### P1a — the `gfx1151` fp16 WMMA map, measured (tools/wmma_f16_layout_probe.hip)
+
+**Done. The fp16 path is unblocked: 44.6 TFLOP/s measured, exact to fp32 rounding, and
+`src/hip/wmma_f16.hip` ships the map + `MmaF16` + the LDS tile staging (unwired; no engine file
+includes it).**
+
+Instruction: `v_wmma_f32_16x16x16_f16`, reached through
+`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c)` with `a`, `b` = `v16f16` (32 bytes = 8 dwords
+per lane) and `c` = `v8f32` (8 floats per lane). There is no `_w64` builtin on this target.
+
+**The map** (measured, not the wave64 map and not the iu8 *operand* map):
+
+| operand | layout |
+| --- | --- |
+| A (16 rows x 16 k) | row `r < 8` in lane `2r`, row `r >= 8` in lane `2r + 1`, halves 0..15 = k 0..15. The odd lanes below 16 and the even lanes from 16 up are **dead** (256 of the 512 slots carry nothing) |
+| B (16 k x 16 columns) | all 32 lanes live, 16 halves each: lane `c` feeds D rows 0..7 of column `c`, lane `c + 16` feeds D rows 8..15 of column `c`, both halves 0..15 = k 0..15. The two lanes of a column must carry the same 16 k values -- the split is by row half, **not** replication |
+| D (fp32 out) | (lane `L`, float `f`) = row `f + 8*(L/16)`, column `L % 16`. 8 floats per lane, 256 values |
+
+D is the **iu8 mma's D map**, so a 16x16 output tile needs no repacking when a kernel alternates
+`MmaF16` and `MmaIu8`. The probe proves the map three ways: one-hot light sets classify every
+operand slot's row/column, a batched pairwise one-hot sweep (512x512 pairs in one launch) fixes the
+D element of every (row, column) and every k, and the closed form above is compared against those
+measured tables -- **0 differing entries** for both the `A`/`B` slots and the D readouts.
+
+**Validation.** All-ones: **16.0 in every D element** (exactly). Random fp16 tile in [-1, 1) against
+a double-precision scalar reference: **max |err| = 3.89e-07** (2.51e-07 relative, |ref| <= 5.16),
+0 of 256 elements outside fp32 rounding -- i.e. the products of two fp16 values are exact in fp32 and
+the 16-deep dot only rounds once per add, so this form is as usable as the fp32 SIMT path for the
+1e-3 gates P1 asks for. The header's `StoreAFragment`/`StoreBFragment`/`DIndex` path reproduces the
+reference tile kernel **0 differing elements**.
+
+**`v_wmma_f16_16x16x16_f16` (f16 in, f16 out) does encode and execute** on `gfx1151` -- the earlier
+report of it being absent is wrong. But it is the worse instruction and should not be used: its
+accumulator builtin takes `v16f16` while only the **even halves** carry D (the other 8 halves per
+lane are dead), it **accumulates in fp16** (max |err| 0.00195 = ~1.4e-03 relative on the same random
+tile, 16 rounding steps), and it is slower. Same source operands, same A/B map, different D
+positions.
+
+**Throughput** (`tools/wmma_f16_layout_probe.hip`, one warp per 16x16 tile, operands reloaded from
+LDS each iteration with 8 rotating copies so the loads stay in the hot loop, 4 independent
+accumulator chains, 40*64 blocks, 4 096 iterations, median of 3):
+
+| instruction | TFLOP/s | MMA issue rate |
+| --- | --- | --- |
+| `v_wmma_f32_16x16x16_f16` | **44.6** (44.55 / 44.62 / 44.67) | 5.44e9 mma/s |
+| `v_wmma_f16_16x16x16_f16` | 30.6 (30.15 / 30.63 / 30.67) | 3.74e9 mma/s |
+| `v_wmma_i32_16x16x16_iu8` (for comparison) | 44.6 (44.22 / 44.61 / 44.90) | 5.44e9 mma/s |
+
+One 16x16x16 mma is 8 192 flops (ops) in all three cases, so **fp16 and int8 issue at the same rate
+on this box** -- there is no int8 density bonus, and the plan's 53 TOPS int8 peak is 1.19x the
+measured 44.6. Consequences for P1: MLA's 0.52 s of fp32 SIMT at ~660 GFLOPS has ~68x of headroom
+to the instruction ceiling, and KDA's four sub-chunk matmuls likewise, so P1's 830-880 tok/s target
+is bound by LDS staging and the fp32 folds, not by the matrix cores. Note the 44.6 TFLOP/s is an
+*issue* ceiling for fp16 operands already in registers: a tile that stages fp16 into LDS per K step
+pays the conversion and the `ds_read_b128` traffic on top.
+
+**ISA evidence.** `clang -x hip --offload-arch=gfx1151 -O3 -S --cuda-device-only` on the probe emits
+7 `v_wmma_f32_16x16x16_f16`, 6 `v_wmma_f16_16x16x16_f16` and 4 `v_wmma_i32_16x16x16_iu8`; the f16
+bench's inner loop is four back-to-back MMAs on a dependency-free accumulator set, fed by four
+128-bit LDS reads:
+
+```asm
+.LBB4_9:                                ; =>This Inner Loop Header: Depth=1
+	ds_load_b128 v[33:36], v41
+	ds_load_b128 v[37:40], v41 offset:16
+	ds_load_b128 v[45:48], v41 offset:8208
+	ds_load_b128 v[41:44], v41 offset:8192
+	s_cmp_eq_u64 s[6:7], 0
+	s_waitcnt lgkmcnt(0)
+	v_wmma_f32_16x16x16_f16 v[1:8], v[33:40], v[41:48], v[1:8]
+	v_wmma_f32_16x16x16_f16 v[9:16], v[33:40], v[41:48], v[9:16]
+	v_wmma_f32_16x16x16_f16 v[17:24], v[33:40], v[41:48], v[17:24]
+	v_wmma_f32_16x16x16_f16 v[25:32], v[33:40], v[41:48], v[25:32]
+	s_cbranch_scc0 .LBB4_9
+```
+
+**What P1 should do next.** Consume `src/hip/wmma_f16.hip` in `MlaTiledGroupAttendKernel` first
+(the larger 0.52 s): clamp/scale Q and K into a 16x16 fp16 tile per (16 queries x 16 keys) step,
+`MmaF16` for Q.K^T, keep the online-softmax max/sum in fp32, then the same for P.V. The `S`/`exp`
+state and the cumulative gate stay fp32 in KDA. The iu8 expert GEMM already pays the "operand space
+is 2x the matrix" cost twice over (512 slots per operand), so the fp16 staging pattern -- one
+32-byte store per lane, one 32-byte load per lane in the hot loop -- is the shape to copy.
 
 ### P2 — WMMA-native repacked dense projections, zero-spill tile, fused QKV/gate-up, FP16 router
 
@@ -398,7 +481,9 @@ and never run GPU work concurrently — serialise the GPU windows.
 1. **Why is MTP acceptance 4.4 %?** A trained head should accept 60–80 %. One synthetic hidden-state
    test that compares the draft logits with the true next-token logits localises it. If the head is
    correct and the model's MTP is simply weak, record it and drop the MTP target.
-2. **What is the `v_wmma_f32_16x16x16_f16` wave32 map?** Unknown here; the probe answers it in <1 h.
+2. ~~**What is the `v_wmma_f32_16x16x16_f16` wave32 map?**~~ **Answered by P1a**: A row `r` in lane
+   `2r` / `2r+1`, B column `c` split by row half over lanes `c` and `c+16`, D = the iu8 D map;
+   44.6 TFLOP/s, exact to fp32 rounding.
 3. **Does the GGUF K-quant struct layout cap decode expert bandwidth below ~185 GB/s?** Measure a
    repacked, 16-byte-aligned expert stream against the GGUF stream at the same shape.
 4. **Is the dense GEMM bound compute or occupancy?** 13.6 TOPs in 1.51 s says neither peak; the
@@ -482,7 +567,8 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | routed experts | `src/hip/moe.hip` (`LaunchMoeGatherGroupedImpl`, `LaunchRoutedMatrix`), `kernels.hip` (`GroupedExpertWmmaGemvKernel`) |
 | MLA | `src/hip/attention.hip` (`MlaTiledGroupAttendKernel`), `src/hip/ops.hip` |
 | KDA | `src/hip/layers.hip` (`DeltaRuleChunkwiseKernel`, `Conv1dStepKernel`) |
-| benches | `tools/expert_gemm_bench.hip`, `tools/gemm_bench.hip`, `tools/mla_bench.hip`, `tools/kda_bench.hip`, `tools/wmma_iu8_layout_probe.hip` |
+| fp16 WMMA map, staging and mma | `src/hip/wmma_f16.hip` (unwired: no engine file includes it) |
+| benches | `tools/expert_gemm_bench.hip`, `tools/gemm_bench.hip`, `tools/mla_bench.hip`, `tools/kda_bench.hip`, `tools/wmma_iu8_layout_probe.hip`, `tools/wmma_f16_layout_probe.hip` |
 | journals | `IMPROVEMENTS.md`, `notes/prefill-gemm-plan.md`, `notes/prefill-design.md`, this file |
 
 ## Appendix D — roofline arithmetic
