@@ -7,6 +7,10 @@
 // host dot on the same bytes.
 #include "src/hip/kernels.hpp"
 
+// The measured gfx1151 fp16 fragment map and mma wrapper, at file scope as its own header
+// asks: the dense fp16 tile GEMM below is the only consumer here.
+#include "src/hip/wmma_f16.hip"
+
 #include <hip/hip_fp16.h>
 
 #include <cstddef>
@@ -1513,6 +1517,89 @@ __global__ void QuantizeGemmActivations32Kernel(const float* x, int batch, int c
   }
 }
 
+// ---------------------------------------------------------------------------
+// Dense fp16 tile GEMM (`LING3_GEMM_F16`): the router `ffn_gate_inp`, the KDA
+// `ssm_beta` and the MLA `attn_gate` projections are stored F32 in this GGUF, so the
+// chunk path ran them through `GemmDotRowWideF32Kernel`: 32 tokens per weight read, on
+// the vector ALUs, 4 bytes per weight. Their arithmetic is negligible (0.05 GFLOP of the
+// pass's 22.7 TOPs) and their weight traffic is not, so the fix is both halves of the
+// byte count: cast them to fp16 once at load (210 MB -> 105 MB) and give them a 64-row
+// activation tile, so a weight is read once per 64 tokens instead of once per 32.
+//
+// The fp16 B operand needs no repacking: lane `c` of a warp carries output column `c`'s
+// 16 k values and lane `c + 16` carries the same ones (the split is by D row half, not
+// replication -- see src/hip/wmma_f16.hip), and an fp16 weight row is contiguous in k, so
+// both lanes read the same 32 bytes of the row. The A operand is the exception: only 16
+// of 32 lanes hold a row, at 16 halves each, so each lane converts its own 16 floats out
+// of the activations. That is 4x the activation traffic per block the LDS staging would
+// use, and it is L2-resident (a 64-row tile is 0.6 MB), so the kernel keeps no LDS and no
+// barriers: every warp owns 16 output columns and 4 slices of 16 rows, and the weight
+// fragment it loads for a k-step feeds all four MMAs.
+constexpr int kF16Cols = 4 * wmma_f16::kSide;    // output columns per block (4 warps)
+constexpr int kF16Slices = 4;                    // 16-row MMA slices per warp
+constexpr int kF16Rows = kF16Slices * wmma_f16::kSide;  // activation rows per tile
+
+__global__ void GemmF16TileKernel(const std::uint16_t* weights, const float* x, float* y,
+                                  int rows, int cols, int batch, int x_stride,
+                                  int y_stride) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int col_in_tile = lane & 15;  // B: this lane's output column
+  const int row_half = lane >> 4;     // B: which half of the D rows it feeds
+  // A: row r sits in lane 2r (r < 8) and 2r + 1 (r >= 8); the other lanes are ignored by
+  // the hardware, so they may load any in-range row.
+  const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
+  const int n = blockIdx.x * kF16Cols + wmma_f16::kSide * warp + col_in_tile;
+  const int m0 = blockIdx.y * kF16Rows;
+  // A tail column tile clamps to the last row and drops its stores.
+  const int read_n = n < rows ? n : rows - 1;
+  const std::uint16_t* const wrow =
+      weights + static_cast<std::size_t>(read_n) * static_cast<std::size_t>(cols);
+
+  const float* a_rows[kF16Slices];
+  wmma_f16::v8f acc[kF16Slices];
+#pragma unroll
+  for (int s = 0; s < kF16Slices; ++s) {
+    const int token = m0 + wmma_f16::kSide * s + act_row;
+    a_rows[s] = x + static_cast<std::size_t>(token < batch ? token : batch - 1) * x_stride;
+#pragma unroll
+    for (int f = 0; f < wmma_f16::kDFloats; ++f) acc[s][f] = 0.0f;
+  }
+
+  const int ksteps = cols / wmma_f16::kSide;
+  for (int t = 0; t < ksteps; ++t) {
+    wmma_f16::v16h bfrag;
+    std::memcpy(&bfrag, wrow + wmma_f16::kHalfPerLane * t, sizeof(bfrag));
+#pragma unroll
+    for (int s = 0; s < kF16Slices; ++s) {
+      const float* source = a_rows[s] + wmma_f16::kHalfPerLane * t;
+      wmma_f16::v16h afrag;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float4 v = *reinterpret_cast<const float4*>(source + 4 * i);
+        afrag[4 * i + 0] = static_cast<_Float16>(v.x);
+        afrag[4 * i + 1] = static_cast<_Float16>(v.y);
+        afrag[4 * i + 2] = static_cast<_Float16>(v.z);
+        afrag[4 * i + 3] = static_cast<_Float16>(v.w);
+      }
+      acc[s] = wmma_f16::MmaF16(afrag, bfrag, acc[s]);
+    }
+  }
+
+  if (n >= rows) return;
+  // D: (lane L, float f) = row 8*(L/16) + f, column L % 16 of the slice.
+#pragma unroll
+  for (int s = 0; s < kF16Slices; ++s) {
+    const int token = m0 + wmma_f16::kSide * s + 8 * row_half;
+    if (token >= batch) continue;
+#pragma unroll
+    for (int f = 0; f < wmma_f16::kDFloats; ++f) {
+      if (token + f >= batch) continue;
+      y[static_cast<std::size_t>(token + f) * y_stride + n] = acc[s][f];
+    }
+  }
+}
+
 // One warp per token, all reading the same weight row. Using the GEMV dot
 // also preserves its lane-local accumulation order before the warp reduction.
 template <int TYPE>
@@ -2585,6 +2672,39 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
     LaunchGemm(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
                x_stride, y_block + offset * y_stride, y_stride, stream);
   }
+}
+
+__global__ void CastF32ToF16Kernel(const float* source, std::uint16_t* dest,
+                                std::size_t count) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  _Float16 value = static_cast<_Float16>(source[i]);
+  std::memcpy(dest + i, &value, sizeof(value));
+}
+
+void LaunchCastF32ToF16(const float* source, std::uint16_t* dest, std::size_t count,
+                        hipStream_t stream) {
+  if (count == 0) return;
+  CastF32ToF16Kernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads,
+                       0, stream>>>(source, dest, count);
+}
+
+bool LaunchGemmF16Tile(const std::uint16_t* weights, const float* x, float* y,
+                       std::size_t rows, std::size_t cols, std::size_t batch,
+                       std::size_t x_stride, std::size_t y_stride, hipStream_t stream) {
+  // The A fragment is read as float4s out of the activation row and the B fragment as one
+  // 16-half group of the weight row, so the shapes have to be whole mma steps.
+  if (rows == 0 || batch == 0 || cols == 0 || cols % wmma_f16::kSide != 0 ||
+      x_stride % 4 != 0 || cols > static_cast<std::size_t>(1) << 20) {
+    return false;
+  }
+  const int rows_int = static_cast<int>(rows);
+  const dim3 grid(static_cast<unsigned>((rows_int + kF16Cols - 1) / kF16Cols),
+                  static_cast<unsigned>((batch + kF16Rows - 1) / kF16Rows));
+  GemmF16TileKernel<<<grid, kF16Cols / wmma_f16::kSide * 32, 0, stream>>>(
+      weights, x, y, rows_int, static_cast<int>(cols), static_cast<int>(batch),
+      static_cast<int>(x_stride), static_cast<int>(y_stride));
+  return true;
 }
 
 template <int QT>

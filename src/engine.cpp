@@ -307,6 +307,29 @@ struct Engine::Impl {
   /// activation quantisation, replacing three to five re-quantisations of the same vector.
   bool fuse_norm_quant{false};
 
+  /// `LING3_GEMM_F16`: a dense F32 matrix cast once at load to fp16, so the chunk GEMM
+  /// path can run it on the fp16 matrix cores (`hip::LaunchGemmF16Tile`). The GGUF mapping
+  /// stays live for the token path and for `LING3_GEMM_F16=0`.
+  struct HalfF32 {
+    const void* source{nullptr};
+    std::uint16_t* data{nullptr};
+    std::size_t rows{0};
+    std::size_t cols{0};
+  };
+  std::vector<HalfF32> half;
+  std::size_t half_bytes{0};
+  bool gemm_f16{false};
+
+  [[nodiscard]] const HalfF32* FindHalf(const void* source, std::size_t rows,
+                                        std::size_t cols) const {
+    for (const auto& entry : half) {
+      if (entry.source == source && entry.rows == rows && entry.cols == cols) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
   [[nodiscard]] const SoaQ8_0* FindSoa(const void* source) const {
     for (const auto& entry : soa) {
       if (entry.source == source) {
@@ -723,6 +746,14 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (const char* knob = std::getenv("LING3_FUSE_NORM_QUANT")) {
     m.fuse_norm_quant = std::atoi(knob) != 0;
   }
+  // The router, beta and MLA gate projections are the GGUF's F32 dense matrices: 210 MB
+  // re-read every 32 tokens through the F32 wide tile, 0.24 s of the pass. Their fp16 copy
+  // is half the bytes and runs on the fp16 matrix cores with a 64-row tile (see
+  // `GemmF16TileKernel`); 105 MB of extra device memory.
+  m.gemm_f16 = true;
+  if (const char* knob = std::getenv("LING3_GEMM_F16")) {
+    m.gemm_f16 = std::atoi(knob) != 0;
+  }
   m.step_timing = std::getenv("LING3_STEP_TIMING") != nullptr;
   if (m.step_timing &&
       (hipEventCreateWithFlags(&m.step_start, hipEventDefault) != hipSuccess ||
@@ -764,6 +795,36 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
     }
     if (hipStreamSynchronize(m.queue) != hipSuccess) {
       return fail("engine: the repacked dense weights did not finish loading");
+    }
+  }
+  if (m.gemm_f16) {
+    std::vector<const Tensor*> dense;
+    for (const LayerWeights& layer : weights.layers) {
+      for (const Tensor* tensor : {&layer.gate_inp, &layer.kda_beta, &layer.mla_gate}) {
+        if (tensor->Valid() && tensor->type == core::GgmlType::kF32) {
+          dense.push_back(tensor);
+        }
+      }
+    }
+    for (const Tensor* tensor : dense) {
+      Impl::HalfF32 entry;
+      entry.source = tensor->data;
+      entry.rows = tensor->Rows();
+      entry.cols = tensor->Cols();
+      const std::size_t count = entry.rows * entry.cols;
+      const void* source = m.Dev(*tensor);
+      if (source == nullptr ||
+          hipMalloc(reinterpret_cast<void**>(&entry.data), count * sizeof(std::uint16_t)) !=
+              hipSuccess) {
+        return fail("engine: cannot allocate the fp16 dense weights");
+      }
+      m.half_bytes += count * sizeof(std::uint16_t);
+      hip::LaunchCastF32ToF16(static_cast<const float*>(source), entry.data, count,
+                              m.queue);
+      m.half.push_back(entry);
+    }
+    if (hipStreamSynchronize(m.queue) != hipSuccess) {
+      return fail("engine: the fp16 dense weights did not finish loading");
     }
   }
   if (error != nullptr) {
@@ -1819,6 +1880,14 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
                   hipStream_t chunk_stream) {
+    if (m.gemm_f16) {
+      const Impl::HalfF32* cast = m.FindHalf(matrix, rows, cols);
+      if (cast != nullptr &&
+          hip::LaunchGemmF16Tile(cast->data, x, y, rows, cols, batch, x_stride, y_stride,
+                                 chunk_stream)) {
+        return;
+      }
+    }
     if (gemm_256 && hip::LaunchGemmVwmma256(matrix, type, rows, cols, x, batch, x_stride,
                                            y, y_stride, chunk_stream)) {
       return;

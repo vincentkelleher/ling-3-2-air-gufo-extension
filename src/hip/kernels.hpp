@@ -217,6 +217,20 @@ void LaunchRmsNorm(const float* x, const float* weight, float* y,
                    std::size_t rows, std::size_t cols, float eps,
                    hipStream_t stream);
 
+/// Cast a dense F32 matrix to fp16 once at load (the router and gate projections), for
+/// `LaunchGemmF16Tile`. `count` is rows * cols.
+void LaunchCastF32ToF16(const float* source, std::uint16_t* dest, std::size_t count,
+                        hipStream_t stream);
+
+/// Dense fp16 tile GEMM on the fp16 matrix cores: Y[token][row] = sum_k A[token][k] *
+/// W[row][k], W the fp16 copy of a dense F32 matrix (`LaunchCastF32ToF16`), one row of
+/// `cols` halves per output unit. A 64-row activation tile and 64 output columns per block, 4 warps of
+/// four 16-row MMA slices; the arithmetic is fp16 operand / fp32 accumulate. Returns false
+/// for a shape the fragment loads do not cover, and the caller keeps its F32 path for it.
+bool LaunchGemmF16Tile(const std::uint16_t* weights, const float* x, float* y,
+                       std::size_t rows, std::size_t cols, std::size_t batch,
+                       std::size_t x_stride, std::size_t y_stride, hipStream_t stream);
+
 /// Rewrites Q8_0 rows into a structure of arrays: one fp16 scale per 32-value block in
 /// `scales` (`rows * cols/32` of them) and the int8 codes verbatim in `codes`
 /// (`rows * cols` bytes, 32 per block). `codes` must be 16-byte aligned.
