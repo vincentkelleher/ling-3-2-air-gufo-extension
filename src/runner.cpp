@@ -405,11 +405,14 @@ TextRunnerDescriptor Ling3Runner::Descriptor() const {
   // Both widths follow the chunk buffers' width: the routed experts read each selected
   // expert's weights once per pass, so a wider pass reads them fewer times per token.
   descriptor.scheduling.pass_tokens = Engine::kPrefillChunkRows;
-  // A restored frontier continues the prompt exactly only from a pass boundary: the
-  // chunked kernels accumulate per pass, so a checkpoint taken inside a pass would be
-  // continued with different chunk widths than a cold prefill uses. The cache may
-  // still continue an unchanged retry at the complete prompt.
-  descriptor.capabilities.prefill_alignment = Engine::kPrefillChunkRows;
+  // A restored frontier continues the prompt exactly only from a row multiple the
+  // chunked kernels can start on: every prefill kernel is row-parameterised (the KDA
+  // sub-chunks are 16 rows, the MLA tiles 32, the grouped MoE any count), so a resume
+  // at any 32-aligned row is the same arithmetic as a cold pass that ends there.
+  // Declaring the full pass width here (1024) made the host refuse every checkpoint a
+  // short prompt can produce -- `no_compatible_boundary` on a 72-token checkpoint of a
+  // 77-token prompt -- which broke the multi-turn cache restore (`check_http_restore`).
+  descriptor.capabilities.prefill_alignment = 32;
   descriptor.scheduling.max_layer_groups = 1;
   descriptor.scheduling.max_yield_decode_width = 1;
   return descriptor;
