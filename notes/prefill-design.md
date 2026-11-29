@@ -1264,3 +1264,24 @@ the 6 % the two stage numbers imply, because the stage is 15 % of the pass. **Th
 criterion for this pair of levers was not met**: one lever was worth 1.5 % and the other was
 rejected by measurement. The two stages that still have real headroom are the dense GEMM (940 ms)
 and the routed experts (750 ms).
+
+## 64-query MLA, 128-bit staging, and the measured plateau (2026-11-29)
+
+`MlaTiledGroupAttendKernel<kGroups>` runs four 16-row query groups (1024 threads) over the same
+16-key LDS tile (49 920 B, 155 VGPR, 0 scratch), and the key-tile staging is now 128-bit loads
+(`LING3_MLA_STAGE4`, default on; the operator suite checks both staging modes produce the same
+bytes). Stage 582.3 -> 561.6 ms with 64 queries, 548.8 -> 518.6 ms with the vector staging; pp2048
+607 -> **668.9** median of 3 at chunk 1024. Live 673.44.
+
+Rejected on measurement, both reverted: a 2048-row chunk (routed MoE 911 -> 869 ms only, pass
+3.662 -> 3.684 s, -0.5 %; a 2048-row pass puts ~32 rows in the average bucket, so half the buckets
+re-stage a second weight tile), and a 32-row KDA sub-chunk with a half-way rescale (1.05x slower and
+it still overflows at gate -160; the stage's bound is the O(kSub^2) UT substitution, not the state
+sweeps).
+
+**Where the 1.5x to 1000 tok/s would have to come from, measured:** dense GEMM 0.94 s (26 %; 128-row
+tile optimal - 256-row +0.9 %, 2D block tile 0.45-1.21x per shape, i.e. compute/occupancy bound), routed
+experts 0.75 s (21 %; at the 190-218 GB/s DRAM ceiling with the launch bound), MLA 0.52 s (14 %;
+instruction-bound - a 3.6x cut in key loads bought 6 %), KDA 0.34 s (9 %), F32 0.24 s, the rest
+0.85 s. Every lever tried in the last three lanes measured <= 10 %; reaching 1000 needs ~1.5x on
+every stage at once.
