@@ -2348,6 +2348,125 @@ int main() {
     HIP_CHECK(hipFree(act_pair32)); HIP_CHECK(hipFree(act_pair_scale32));
   }
 
+  // Decode-shaped routed MoE (one row, top-8, the model's real widths): the Q6_K
+  // sub-block lane map (`LING3_EXPERT_Q6K`, 8 lanes per 256-value block instead of one)
+  // has to reproduce the float per-row dot bit for bit. It splits the integer group sums
+  // across lanes -- exact in any order -- but keeps the block's left-to-right float fold
+  // on the lane that owned that block before, and the same warp reduction, so the whole
+  // gate/up/down/combine pipeline must match exactly. `n_ff = 768` is the 3-block `down`
+  // row that used 3 of 32 lanes, `n_embd = 2560` the 10-block `up` row.
+  {
+    const int rows = 1, n_embd = 2560, n_ff = 768, experts = 4, top_k = 8;
+    const std::size_t q4_row = static_cast<std::size_t>(n_embd) / 256 * sizeof(BlockQ4K);
+    const std::size_t q6_up_row = static_cast<std::size_t>(n_embd) / 256 * sizeof(BlockQ6K);
+    const std::size_t q6_down_row = static_cast<std::size_t>(n_ff) / 256 * sizeof(BlockQ6K);
+    std::vector<std::uint8_t> gate(experts * n_ff * q4_row);
+    std::vector<std::uint8_t> up(experts * n_ff * q6_up_row);
+    std::vector<std::uint8_t> down(experts * n_embd * q6_down_row);
+    for (auto& value : gate) value = static_cast<std::uint8_t>(byte(rng));
+    for (auto& value : up) value = static_cast<std::uint8_t>(byte(rng));
+    for (auto& value : down) value = static_cast<std::uint8_t>(byte(rng));
+    for (int row = 0; row < experts * n_ff; ++row) {
+      auto* blocks = reinterpret_cast<BlockQ4K*>(gate.data() + row * q4_row);
+      for (int b = 0; b < n_embd / 256; ++b) {
+        blocks[b].d = FloatToHalf(0.02f + 0.001f * static_cast<float>((row + b) % 7));
+        blocks[b].dmin = FloatToHalf(0.01f);
+        for (int i = 0; i < 12; ++i) blocks[b].scales[i] = static_cast<std::uint8_t>(3 + i);
+      }
+      auto* q6 = reinterpret_cast<BlockQ6K*>(up.data() + row * q6_up_row);
+      for (int b = 0; b < n_embd / 256; ++b) {
+        q6[b].d = FloatToHalf(0.02f + 0.001f * static_cast<float>((row + b) % 7));
+        for (int i = 0; i < 16; ++i) q6[b].scales[i] = static_cast<std::int8_t>(-6 + i);
+      }
+    }
+    for (int row = 0; row < experts * n_embd; ++row) {
+      auto* q6 = reinterpret_cast<BlockQ6K*>(down.data() + row * q6_down_row);
+      for (int b = 0; b < n_ff / 256; ++b) {
+        q6[b].d = FloatToHalf(0.02f + 0.001f * static_cast<float>((row + b) % 7));
+        for (int i = 0; i < 16; ++i) q6[b].scales[i] = static_cast<std::int8_t>(-6 + i);
+      }
+    }
+    std::vector<float> x(static_cast<std::size_t>(rows) * n_embd);
+    for (auto& value : x) value = dist(rng);
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(rows) * top_k);
+    std::vector<float> router_w(static_cast<std::size_t>(rows) * top_k);
+    for (std::size_t k = 0; k < ids.size(); ++k) {
+      ids[k] = static_cast<std::int32_t>(k % experts);
+      router_w[k] = 0.1f + 0.1f * static_cast<float>(byte(rng) % 8);
+    }
+
+    void* dgate = nullptr;
+    void* dup = nullptr;
+    void* ddown = nullptr;
+    float* dx = nullptr;
+    std::int32_t* dids = nullptr;
+    float* drouter = nullptr;
+    float* out_a = nullptr;
+    float* out_b = nullptr;
+    HIP_CHECK(hipMalloc(&dgate, gate.size()));
+    HIP_CHECK(hipMalloc(&dup, up.size()));
+    HIP_CHECK(hipMalloc(&ddown, down.size()));
+    HIP_CHECK(hipMalloc(&dx, x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dids, ids.size() * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&drouter, router_w.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&out_a, x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&out_b, x.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dgate, gate.data(), gate.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dup, up.data(), up.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ddown, down.data(), down.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dids, ids.data(), ids.size() * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(drouter, router_w.data(), router_w.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+
+    float* row_gate = nullptr;
+    float* row_up = nullptr;
+    float* row_down = nullptr;
+    signed char* row_q8 = nullptr;
+    float* row_scale = nullptr;
+    int* row_sums = nullptr;
+    const std::size_t row_cols = std::max(n_embd, top_k * n_ff);
+    HIP_CHECK(hipMalloc(&row_gate, top_k * n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_up, top_k * n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_down, top_k * n_embd * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_q8, row_cols));
+    HIP_CHECK(hipMalloc(&row_scale, row_cols / 256 * sizeof(float)));
+    HIP_CHECK(hipMalloc(&row_sums, row_cols / 256 * 8 * sizeof(int)));
+
+    auto run = [&](float* out, const char* knob) {
+      if (knob == nullptr) {
+        unsetenv("LING3_EXPERT_Q6K");
+      } else {
+        setenv("LING3_EXPERT_Q6K", knob, 1);
+      }
+      HIP_CHECK(hipMemset(out, 0, x.size() * sizeof(float)));
+      hipk::LaunchMoeGather(dgate, hipk::kQ4K, dup, hipk::kQ6K, ddown, hipk::kQ6K, n_embd,
+                            n_ff, dx, dids, drouter, top_k, out, row_gate, row_up,
+                            row_down, row_q8, row_scale, row_sums, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+    };
+    run(out_b, "0");
+    run(out_a, nullptr);
+    unsetenv("LING3_EXPERT_Q6K");
+    std::vector<float> float_out(x.size()), wide_out(x.size());
+    HIP_CHECK(hipMemcpy(float_out.data(), out_b, x.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(wide_out.data(), out_a, x.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double worst = 0.0;
+    for (std::size_t i = 0; i < float_out.size(); ++i) {
+      worst = std::max(worst, std::fabs(static_cast<double>(float_out[i]) - wide_out[i]));
+    }
+    std::printf("     decode-shaped moe q6_k lane map: max abs %.9g\n", worst);
+    Check(worst == 0.0, "moe gather q6_k lane map matches float dot", worst, 0.0);
+    HIP_CHECK(hipFree(dgate)); HIP_CHECK(hipFree(dup)); HIP_CHECK(hipFree(ddown));
+    HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dids)); HIP_CHECK(hipFree(drouter));
+    HIP_CHECK(hipFree(out_a)); HIP_CHECK(hipFree(out_b));
+    HIP_CHECK(hipFree(row_gate)); HIP_CHECK(hipFree(row_up)); HIP_CHECK(hipFree(row_down));
+    HIP_CHECK(hipFree(row_q8)); HIP_CHECK(hipFree(row_scale)); HIP_CHECK(hipFree(row_sums));
+  }
+
   // F32 wide GEMM (the router and `ssm_beta` shapes): one 32-token launch must equal four
   // 8-token `LaunchGemm` slices bit for bit, because the wide tile keeps `DotRow<kF32>`'s
   // lane-strided order and its shuffle tree and only widens the token tile. The second

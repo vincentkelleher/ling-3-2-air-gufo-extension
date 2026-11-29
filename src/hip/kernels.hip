@@ -489,6 +489,119 @@ __device__ __forceinline__ float DotRowQ4KPreWide(const std::uint8_t* row,
   return WarpSum(local);
 }
 
+// ---------------------------------------------------------------------------
+// Q6_K prepared dot with a sub-block lane map.
+//
+// The block-per-lane form gives a lane one whole 256-value block, so a 768-wide row
+// (the routed `down` matrix, 630 B) keeps 3 of 32 lanes busy and a 2 560-wide row
+// (`up`, 2 100 B) 10 -- measured 37 and 116 GB/s against 167 GB/s for the 2 560-wide
+// Q4_K dot, which spreads its (block, group) items. This does the same spread for
+// Q6_K: an item is one 32-value pair of 16-value groups (the pair shares its 32 `ql`
+// and 32 `qh` bytes), i.e. 8 items per 256-value block, 24 at 768 columns and 80 at
+// 2 560.
+//
+// The integer group sums are exact in any order, but the *float* fold is not: the
+// reference adds the 16 group terms of a block left to right on one lane and then
+// reduces across the warp. Splitting the fold would change the result, so instead
+// each lane publishes its two integer sums to a per-warp LDS scratch and the block's
+// owner lane (lane `b` owns block `b`, exactly as in `DotRow<kQ6K>`) performs the
+// same left-to-right fold before the same `WarpSum`. Output is therefore bit-identical
+// to the per-row float dot and to the grouped prefill dot.
+constexpr int kExpertDotWarps = kThreads / 32;
+/// Integer group sums one warp can stage: 16 per 256-value block, so 256 covers the
+/// widest expert row (2 560 columns = 160). The launchers check the bound.
+constexpr int kExpertDotScratch = 256;
+/// The routed-MoE occupancy hint that removes the spilled registers (see
+/// `kExpertWmmaMinBlocks`); the decode gather kernels are a third of the stage's
+/// time and the same 256-VGPR cap with zero scratch is what took the prefill expert
+/// stage from 249 to 202 ms a pass.
+constexpr int kExpertDotMinBlocks = 2;
+
+/// Exact Q6_K row dot with the (block, group-pair) items spread across the warp.
+/// `scratch` is this warp's `kExpertDotScratch` integers.
+__device__ __forceinline__ float DotRowQ6KPreWide(const std::uint8_t* row,
+                                                  const std::int8_t* q,
+                                                  const float* scales, int cols,
+                                                  int* scratch) {
+  const auto* blocks = reinterpret_cast<const BlockQ6K*>(row);
+  const int count = cols / 256;
+  const int lane = threadIdx.x & 31;
+  const int items = count * 8;
+  for (int item = lane; item < items; item += 32) {
+    const int b = item >> 3;
+    const int pair = item & 7;          // 32-value pair of groups within the block
+    const int half = pair / 4;          // which 128-value half of the block
+    const int segment = pair % 4;       // which 32-byte ql/qh segment of that half
+    const std::uint8_t* ql = blocks[b].ql + half * 64 + (segment % 2) * 32;
+    const int ql_shift = (segment / 2) * 4;
+    const int qh_shift = segment * 2;
+    const std::uint8_t* qh = blocks[b].qh + half * 32;
+    // The pair's 32 activations are 32 contiguous bytes, so two 128-bit loads where
+    // the 16-value form needed 16 byte loads per group.
+    const std::int8_t* act = q + static_cast<std::size_t>(b) * 256 + pair * 32;
+    const uint4 values[2] = {reinterpret_cast<const uint4*>(act)[0],
+                             reinterpret_cast<const uint4*>(act)[1]};
+    const std::uint32_t word[8] = {values[0].x, values[0].y, values[0].z, values[0].w,
+                                   values[1].x, values[1].y, values[1].z, values[1].w};
+    int total[2] = {0, 0};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int e = k * 4 + j;
+        const int low = (ql[e] >> ql_shift) & 0x0F;
+        const int high = (qh[e] >> qh_shift) & 0x03;
+        const int code = ((high << 4) | low) - 32;
+        const int a = static_cast<int>(word[k] << (24 - 8 * j)) >> 24;
+        total[e >> 4] += code * a;
+      }
+    }
+    scratch[b * 16 + pair * 2] = total[0];
+    scratch[b * 16 + pair * 2 + 1] = total[1];
+  }
+  __syncwarp();
+  float local = 0.0f;
+  if (lane < count) {
+    const float d = HalfToFloat(blocks[lane].d);
+    const float scale = scales[lane];
+    float inner = 0.0f;
+    for (int g = 0; g < 16; ++g) {
+      inner += d * static_cast<float>(blocks[lane].scales[g]) * scale *
+               static_cast<float>(scratch[lane * 16 + g]);
+    }
+    local = inner;
+  }
+  return WarpSum(local);
+}
+
+/// One warp per (expert, row); `PerSlot` selects each slot's own activation.
+template <bool PerSlot>
+__global__ void __launch_bounds__(kThreads, kExpertDotMinBlocks)
+GemvExpertsQ6KPreWideKernel(const std::uint8_t* weights, const std::int32_t* ids,
+                            const std::int8_t* q, const float* scales, float* y,
+                            int rows_per_expert, int cols, int row_bytes, int experts,
+                            int out_stride) {
+  __shared__ int scratch[kExpertDotWarps][kExpertDotScratch];
+  const int lane = threadIdx.x & 31;
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (warp >= experts * rows_per_expert) {
+    return;
+  }
+  const int expert_slot = warp / rows_per_expert;
+  const int row_in_expert = warp - expert_slot * rows_per_expert;
+  const int expert = ids[expert_slot];
+  const std::uint8_t* row = weights + (static_cast<std::size_t>(expert) * rows_per_expert +
+                                      row_in_expert) * row_bytes;
+  const std::size_t slot = PerSlot ? static_cast<std::size_t>(expert_slot) * cols : 0;
+  const float* slot_scales =
+      scales + (PerSlot ? static_cast<std::size_t>(expert_slot) * (cols / 256) : 0);
+  const float sum =
+      DotRowQ6KPreWide(row, q + slot, slot_scales, cols, scratch[threadIdx.x >> 5]);
+  if (lane == 0) {
+    y[static_cast<std::size_t>(expert_slot) * out_stride + row_in_expert] = sum;
+  }
+}
+
 /// Slot-aware wide dot: each selected expert's own quantised activation, items spread
 /// across the warp like DotRowQ4KPreWide.
 __global__ void GemvExpertsQ4KPreSlotWideKernel(const std::uint8_t* weights,
@@ -2006,12 +2119,53 @@ void LaunchQuantizeActivation(const float* x, std::size_t cols, std::int8_t* q,
                                                       scales, sums);
 }
 
+/// A prepared wide dot exists for Q4_K and Q6_K; any other K-quant (and the float
+/// storages) keep the exact float dot the per-row path falls back to. Q6_K is the
+/// one that was starved: `down` is 768 wide (3 of 32 lanes) and `up` 2 560 (10 of 32).
+namespace {
+/// `LING3_EXPERT_Q6K=0` restores the float per-row dot for Q6_K so the two can be
+/// paired in one binary; read per launch like `LING3_EXPERT_DOT2`.
+bool Q6kWideEnabled() {
+  const char* env = std::getenv("LING3_EXPERT_Q6K");
+  return !(env != nullptr && env[0] == '0');
+}
+
+bool WidePrepared(const void* weights, StorageType type, const std::int32_t* ids,
+                  std::size_t experts, std::size_t rows_per_expert, std::size_t cols,
+                  const std::int8_t* q, const float* scales, float* y,
+                  std::size_t out_stride, bool per_slot, hipStream_t stream) {
+  if (type != kQ6K || cols % 256 != 0 || cols / 256 > kExpertDotScratch / 16 ||
+      !Q6kWideEnabled()) {
+    return false;
+  }
+  const int row_bytes = static_cast<int>(RowBytes(type, cols));
+  const int total_rows = static_cast<int>(experts * rows_per_expert);
+  const int blocks = (total_rows + kExpertDotWarps - 1) / kExpertDotWarps;
+  if (per_slot) {
+    GemvExpertsQ6KPreWideKernel<true><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weights), ids, q, scales, y,
+        static_cast<int>(rows_per_expert), static_cast<int>(cols), row_bytes,
+        static_cast<int>(experts), static_cast<int>(out_stride));
+  } else {
+    GemvExpertsQ6KPreWideKernel<false><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weights), ids, q, scales, y,
+        static_cast<int>(rows_per_expert), static_cast<int>(cols), row_bytes,
+        static_cast<int>(experts), static_cast<int>(out_stride));
+  }
+  return true;
+}
+}  // namespace
+
 void LaunchGemvExpertsPreSlotsWide(const void* weights, StorageType type,
                                    const std::int32_t* ids, std::size_t experts,
                                    std::size_t rows_per_expert, std::size_t cols,
                                    const float* x, const std::int8_t* q,
                                    const float* scales, const int* sums, float* y,
                                    std::size_t out_stride, hipStream_t stream) {
+  if (WidePrepared(weights, type, ids, experts, rows_per_expert, cols, q, scales, y,
+                   out_stride, /*per_slot=*/true, stream)) {
+    return;
+  }
   if (type != kQ4K) {
     LaunchGemvExperts(weights, type, ids, experts, rows_per_expert, cols, x,
                       /*batch_stride=*/cols, y, out_stride, stream);
@@ -2076,6 +2230,10 @@ void LaunchGemvExpertsPreWide(const void* weights, StorageType type,
                               const float* x, const std::int8_t* q, const float* scales,
                               const int* sums, float* y, std::size_t out_stride,
                               hipStream_t stream) {
+  if (WidePrepared(weights, type, ids, experts, rows_per_expert, cols, q, scales, y,
+                   out_stride, /*per_slot=*/false, stream)) {
+    return;
+  }
   if (type != kQ4K) {
     LaunchGemvExperts(weights, type, ids, experts, rows_per_expert, cols, x,
                       /*batch_stride=*/0, y, out_stride, stream);
