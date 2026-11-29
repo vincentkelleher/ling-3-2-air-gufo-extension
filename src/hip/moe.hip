@@ -1,5 +1,8 @@
 #include "src/hip/moe.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "src/hip/layers.hpp"
 
 #include <hip/hip_runtime.h>
@@ -411,10 +414,11 @@ void LaunchBuildExpertBuckets(const std::int32_t* ids, std::size_t tokens,
 
 namespace {
 
-/// The measured crossover (notes/prefill-gemm-plan.md: dot 1.76 ms at 4 rows,
-/// 2.92 at 8, tiled flat at 2.22): below this many rows in a bucket the Q4_K
-/// gate's prepared dot is the cheaper of the two.
-constexpr std::size_t kGateWmmaMinRows = 6;
+/// The gate's crossover. The 32-row bench put the prepared dot ahead below 6 rows, but
+/// the 256-row full-pass profile (notes/prefill-gemm-plan.md) measured the legacy gate
+/// dot at 8.24 s of a 21.9 s pass (37.6 %) against ~0.4 s for the tiled path, so at the
+/// serving width the tiled gate owns every bucket.
+constexpr std::size_t kGateWmmaMinRows = 1;
 
 /// One routed matmul over the bucket schedule: the tiled WMMA GEMM for the
 /// buckets at or above `min_rows` when `wmma` is set and the shape is eligible,
@@ -439,6 +443,10 @@ void LaunchRoutedMatrix(bool wmma, const void* weights, StorageType type,
       }
       dot_min_rows = min_rows;
     }
+  }
+  if (std::getenv("LING3_ROUTED_TRACE") != nullptr) {
+    std::fprintf(stderr, "[routed] dot type=%d cols=%zu min=%zu pairs=%zu\n",
+                 static_cast<int>(type), cols, min_rows, pairs);
   }
   LaunchGroupedExpertGemv(weights, type, experts, out_rows, cols, counts, offsets,
                           pair_slots, pairs, divisor, activation, scales, sums, x, y,
