@@ -580,3 +580,67 @@ halves or quarters the weight bytes, which is where a 1.8-2x lives (the expert p
 `kernels.hip`, shared with `LaunchGemmWide`) and a matching quantiser grid — a change to shared
 engine state that this lane did not make unilaterally. Until then the knob stays opt-in and default
 prefill is unchanged at 268.5 tok/s.
+
+## Results: the per-row KDA launch storm, batched (2026-11-29, commit `a4fe4e2`)
+
+The batched KDA path had already replaced the delta-rule recurrence with one chunked kernel and
+the q/k/v/f_a/beta/g_a projections with chunk GEMMs, but the ten launches *per row* between them
+were still there: three conv1d steps, three SiLUs, two per-head L2 norms, the gate and the beta
+sigmoid. At 256-row chunks that is 2 560 launches per KDA layer (35 KDA layers → ~90k launches a
+chunk pass), and the fresh kernel trace of the 2 420-row pass put them at conv1d 0.31 s (254 205
+launches), SiLU 0.23 s (255 107), L2Norm 0.20 s (169 470), KdaGate 0.11 s (84 735) — 0.85 s of a
+7.84 s trace, at 1.2 us a launch, i.e. almost all of it launch overhead.
+
+**What landed** (`src/hip/layers.hip`, `src/hip/ops.hip`, `src/engine.cpp`):
+
+| per-row launch | replaced by | launches per pass |
+| --- | --- | --- |
+| 3 x `LaunchConv1dStep` | `LaunchConv1dRows`: one block per (channel tile, 32-row tile), rows convolved left to right inside the tile, the three rows before the tile read back from `x` (or the carried state for the chunk's first three) | 1 050 |
+| 3 x `LaunchSilu` | one `LaunchSilu` over the chunk's row-major `[rows][kda_inner]` buffer | 2 057 |
+| 2 x `LaunchL2Norm` | `LaunchL2NormRows`: `grid = (heads, rows)`, same 128-thread per-head reduction | 700 |
+| `LaunchKdaGate` | `LaunchKdaGateRows`: `grid.y` picks the row, per-channel bias and per-head scale indexed as before | 350 |
+| `LaunchSigmoid` (beta) | one launch over `rows * heads` | (was 84 735 with the gate) |
+
+Nothing here reorders arithmetic: the conv sums the same four window values in the same
+`k = 0..3` order, the L2 norm keeps its shuffle tree, and the gate/sigmoid are per element. The
+operator suite now *proves* it rather than asserting it — `LaunchConv1dRows` against 67 single
+steps (crossing the 32-row tile boundary twice), `LaunchL2NormRows` and `LaunchKdaGateRows`
+against their per-row kernels, all counted bitwise: **0 of 536 conv outputs and states, 0 of 512
+L2 norm values, 0 of 512 gate values differ** (`conv1d rows vs steps differ`, `l2norm rows vs
+single rows differ`, `kda gate rows vs single rows differ`). The first attempt at the batched gate
+did differ — `bias` is per channel, and indexing it by the chunk-wide element offset instead of
+the in-row index read past its end and was caught by exactly that check (384 of 512 values), so the
+test earned its keep before the benchmark did.
+
+**In situ** (`LING3_PROMPT_FILE=/work/pp2048.txt LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=256`,
+medians of 3):
+
+| check | before (this journal, `6ee3d25`) | after |
+| --- | --- | --- |
+| pp2048 | 268.5-271.0 tok/s (8.93-9.01 s) | **6.972 / 7.007 / 7.014 s = 345.4 tok/s** (+27.5 %) |
+| golden set, 24 steps | 4/4 | **4/4 token-identical** |
+| decode 32 steps | 19.37-19.39 tok/s | **19.60 / 19.38 / 19.39** (decode never enters `PrefillChunk`) |
+| `ctest -R '^ling3_air'` | 12/12 | **12/12** (2 vision tests skipped) |
+| operator suite | 7 pre-existing failures | the **same 7** with the same numbers (delta rule x2, router x2, `moe gather`, `gemm Q8_0`, `grouped moe wmma q8_0/q5_k` rel 1.509e-3) |
+| kernel trace, same pass | 7.84 s | conv1d 0.31 → **0.033** s, SiLU 0.23 → **0.027**, L2Norm 0.20 → **0.018**, KdaGate 0.11 → **0.013** |
+
+1.93 s of wall came off a 0.85 s kernel-time saving: the 90k launches per pass also cost ~1 s of
+host-side gap that the kernel trace does not show. No knob is needed — every path is bit-identical.
+
+**What `GemmDotRow<0>` actually is** (the second lever, diagnosed, not yet taken). `GemmDotRow<0>`
+is `GemmDotRowKernel<kF32>`: 0.92 s over 24 846 launches, and it is reached because
+`Storage()` maps every type outside Q8_0/Q4_K/Q5_K/Q6_K/Q4_0 to `kF32`, so two *dense* per-layer
+projections never get the wide tile: the router `ffn_gate_inp` (512 x 2 560, 40 layers) and
+`ssm_beta` (32 x 2 560, 35 layers), both stored F32 in the GGUF. `LaunchGemm` slices them at
+`kMaxGemmBatch = 8` (a 16-warp, 512-thread dot as a block is over the register budget), so each
+weight row is read once *per 8 tokens* — 32 times per 256-row chunk. Measured: the router alone is
+**0.71 s**, i.e. 512 x 2 560 x 4 B x 32 slices x 40 layers x 10 chunks ≈ 6.7 GB at ~93 GB/s of
+effective weight traffic, and `ssm_beta` another 0.21 s. Two things follow. First, a
+`kGemmWideRowsPerBlock`-style F32 tile that keeps the 32 tokens of a wide slice in one block would
+cut that traffic 4x — but it cannot keep `DotRow<kF32>`'s lane order, so it is a numerics knob
+(router argmax/top-k are downstream of it), not a free change. Second, the profiler's
+`grid_size_x` is *total threads* (`grid.x * block.x`), not blocks: the 131 072 that reads like a
+mis-sized grid is 512 blocks of 256 threads = 512 router rows, and the 8 192 is 32 blocks = the
+`ssm_beta` rows. Reading those two as row counts sent this lane hunting for an 8 192-row matrix
+that does not exist in the model; the trace's `workgroup_size_x / 32` (tokens per launch) is the
+cheaper cross-check.
