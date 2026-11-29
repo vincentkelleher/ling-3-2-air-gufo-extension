@@ -873,3 +873,35 @@ an LDS-staged activation tile halves the activation re-reads. Both are bench-vis
 kernel; neither is in this change. The 768/576-row shapes stay on the wide GEMM until a tile with
 less per-block staging work exists (they are 203 ms of the 2848 ms stage, so they are not the lever
 either).
+
+## 128-row activation tile: 370.1 -> 433.8 tok/s (2026-11-29)
+
+`GemmVwmma128Kernel<QT>` stages 64 weight rows in one 16 KB LDS tile per 256-code block and loops
+eight 16-row MMA slices over it, so each dense weight read serves 128 tokens instead of 32. Enabled
+by default only for the projections with >=2048 output rows; the smaller shapes measured 0.52-0.92x
+and stay on the wide GEMM (`LING3_GEMM_128=0` restores it everywhere).
+
+| shape (Q8_0, 128 tokens, median 3) | speedup |
+| --- | --- |
+| ffn gate/up 6144x2560 | **1.99x** |
+| attn proj 4096x2560 | **1.61x** |
+| shexp down 2560x768 | **1.53x** |
+| attn output 2560x4096 | 0.92x |
+| ffn down 2560x6144 | 0.86x |
+| shexp gate/up 768x2560 | 0.64x |
+| mla kv_a 576x2560 | 0.52x |
+
+| check | result |
+| --- | --- |
+| dense stage (trace) | 2 847.6 -> **2 030.0 ms (1.40x)**; whole-pass kernel time 6 413 -> 5 551 ms |
+| pp2048, chunk 256, median 3 | 370.1 -> **433.8** (5.58 s per pass) |
+| numerics | worst max abs / |y|max 6.3e-07, tails 4.9e-07 |
+| golden / ctest / decode | 4/4 / 12/12 / 19.39-19.41 unchanged |
+| live :8080, 2 414-token prompt | **432.51** `prompt_tokens_per_second` |
+| deployed | install digest `4d1e176f2964` |
+
+Why not 2x: the eight 16-row slices per warp need 192 VGPRs and spill 1 104 bytes of scratch, and
+in situ the dominant 4096-row bucket is already served from L2/MALL at ~970 GB/s, so the traffic
+saving is partly free already. Next: halve the accumulator set (two passes of four slices over the
+same LDS weight tile, or two warps per 16 columns) to remove the spill, and widen the dispatcher to
+the shapes that lose today.
