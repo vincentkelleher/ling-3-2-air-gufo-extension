@@ -1203,12 +1203,100 @@ syncs the stream per routed matmul, so it is a profiling path only.
 ### P4 — Epilogue fusion, prefill graphs, residual host gaps
 
 **Expected: 1 350 → 1 450–1 600 tok/s (saves ~0.15–0.25 s).**
+**Measured: it does not pay — the epilogue is ~0.4 s not 0.6 s, the fusion is 0.4 % slower, the
+prefill host gap is 0.00 %. See the P4 results below before re-attempting anything here.**
 
 - Fuse `Silu + Mul + Quantize(per-256 & per-32)` between MoE gate/up and down.
 - Fuse `RmsNorm + Quantize` at layer boundaries (with D1's fused kernel).
 - Capture HIP graphs per chunk size (2048/1024/512) to remove residual dispatch gaps.
 - Keep `pass_tokens` / `prefill_alignment` matching the winning width and re-verify the component
   cache (checkpoints only at pass boundaries).
+
+#### P4 results (measured 2026-11-29/30, pp2048, chunk 1 024, GPU exclusive)
+
+**Verdict: no stage pays. The pass is device-bound end to end, so the 1 450-1 600 target
+is not reachable by epilogue fusion or by graphs, and the epilogue is a smaller target
+than the plan assumed.**
+
+Every number below is a harness median of 3 (`ling3_air_forward_test`,
+`LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=1024`, 2 420 rows) unless stated. Master at the
+start of the session measured **844.6 / 844.8 / 842.2 tok/s**; every window after the
+first (all of them, in every configuration, 15 runs) measured **821-825**, so the A/B
+comparisons here are the in-window interleaved ones and the absolute level has to be
+compared inside one window. The two-file diff of the shipped path changes no kernel that
+runs (the fusion is opt-in, the chunk meter only records events), so the drop is the box
+(another lane on the same GPU), not the change; the delivered pp2048 for the shipped
+configuration is **824.1 tok/s (median of 3: 824.12 / 824.07 / 822.91)**.
+
+**Current kernel profile of one 2 420-row pass** (`rocprofv3 --kernel-trace`, GPU busy
+2 890 ms of the 2 870 ms wall, i.e. no idle GPU):
+
+| kernel | time | launches | share |
+| --- | --- | --- | --- |
+| `GemmVwmmaTileKernel` (dense int8, 256-row tile) | 780 ms | 3 570 | 27 % |
+| `GroupedExpertWmmaGemvKernel<2>` + `<3>` + `<1>` + `<4>` (routed experts) | 787 ms | 390 | 27 % |
+| `MlaF16AttendKernel` | 348 ms | 21 | 12 % |
+| `DeltaRuleChunkwiseKernel` | 339 ms | 105 | 12 % |
+| `QuantizeGemmActivations32Kernel` | 128 ms | 3 570 | 4.4 % |
+| `RmsNormKernel` | 93 ms | 424 | 3.2 % |
+| `RouterKernel<true>` | 68 ms | 120 | 2.4 % |
+| `GemmF16TileKernel` (router/beta/gate projections) | 53 ms | 246 | 1.8 % |
+| `MoeCombineGroupedKernel` | 44 ms | 120 | 1.5 % |
+| `Conv1dRowsKernel` | 39 ms | 315 | 1.3 % |
+| `SiluKernel` / `MulIntoKernel` / `QuantizeActivationBatchKernel` (MoE epilogue + KDA) | 70 ms | 1 314 | 2.4 % |
+| `L2NormRows` / `Axpy` / `GemvPrepared` / `KdaGateRows` / `MulSigmoid` | 83 ms | 1 026 | 2.9 % |
+| everything else | ~50 ms | — | — |
+
+The whole "epilogue + quantisation + launch" band the plan budgeted at ~0.6 s is
+**~0.4 s**, and 128 ms of that is the dense-GEMM activation quantiser, not the MoE.
+
+**Stage 1 (MoE epilogue) — implemented, does not pay, kept off.**
+`LaunchSiluMulQuantizeBatch` computes `silu(gate) * up` once and writes the fp32 product,
+the per-256 codes/scales/sums and (Q8_0 down) the per-32 codes/scales from it: four
+launches per layer per chunk become one, and two of the three buffer round trips go.
+Bit-identical by construction (same product, same block/group maxima, same rounding and
+clamp; the maxima and integer sums are order-independent) and proved: the golden set is
+token-identical with `LING3_MOE_FUSE_EPILOGUE=1` and with it off (4/4 both, IDs identical).
+Interleaved A/B, three pairs: **fused 822.5 / 821.0 / 821.0 (median 821.0) against default
+824.1 / 824.1 / 822.9 (median 824.1)**, i.e. 0.4 % slower: one warp per 256-value block
+(the shape the quantiser's layout forces) loses more occupancy than the launch count and
+the skipped round trips return. Knob default off.
+
+**Stage 2 (one prepared activation per norm) — measured, not implemented; the profile
+sizes it.** The tile path already quantises a whole 128/256-row tile in one launch, so the
+3 570 quantise launches are one per *dense tile launch*: ~12 Q8_0/K-quant matrices per
+layer each re-prepare the same norm output in 256-row slices (4 per chunk). They cost
+128 ms and their traffic is 5x what a shared window would be (float read + int8 write per
+consumer against an int8 read). Reclaiming it needs a chunk-wide prepared window
+(`g_gemm_q` at `kPrefillChunkRows` rows, ~11 MB) plus a row offset in
+`GemmVwmmaTileKernel`/`GemmWideQ8_0Kernel`/`GemmKernel`, and a host-side record of which
+rows of which activation the window holds. Estimated 60-85 ms (2-3 %); not attempted here.
+
+**Stage 3 (prefill HIP graph) — measured, no.** `LING3_CHUNK_TIMING=1` (new) prints a
+chunk's host wall against its GPU span. Three chunks of one pass:
+`host 1149.9 ms / span 1149.9 ms`, `1224.6 / 1224.6`, `570.9 / 570.9`; the host-vs-GPU gap
+is **0.001-0.023 ms per chunk (0.00 %)**, against 10-11 k launches per pass. The host is
+not merely ahead, it is *finished*: there is nothing for a graph to remove, and the
+~2.1 us/launch dispatch bubble (`tools/launch_dispatch_probe.hip`, D3) is device-side
+between kernels inside the span. Same conclusion as D3 for decode, two orders of
+magnitude more launches.
+
+**Stage 4 (live) — deployed, prompt tps recorded, restore soak fails on a boundary.**
+Module `sha256 1bfd5ba8...` installed into a scratch store, `runtime/ext` backed up
+to `/home/ai-box/ling32-work/ext-backup-before-p4.tar` and replaced, `ls-ling32`
+restarted, `/ready` 200. Live, `:8080`, 2 431-token prompt (`pp2048.txt` + the Paris
+question), greedy: answer `Paris`, **`prompt_tokens_per_second` 818.6**, decode
+`completion_tokens_per_second` 23.9. `tools/check_http_restore.py --dump` **fails** at
+request 2 of the first phase: the repeat of the original prompt gets
+`cache=miss cache_miss_reason=no_compatible_boundary nearest_checkpoint_tokens=72
+prefill_tokens=77`, so its assertion is `no successful private restore for request 2` and
+no dump is compared. The served path in this lane is byte-identical to master's (the
+fusion is off, the meter records events only), and the record above says this check passed
+before P3, where the 32-row tile note already flagged the runner's
+`pass_tokens`/`prefill_alignment` for re-testing — so this is a **cache-boundary regression
+to bisect from 7758f52**, not a prefill-throughput regression. Repro:
+`GUFO_EXTENSIONS_DIR=<store> /work/venv2/bin/python3 tools/check_http_restore.py --gufo
+/work/ext-hip/gufo --model <gguf> --port 8147 --dump /work/restore-dump`.
 
 ---
 
