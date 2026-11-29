@@ -20,9 +20,9 @@
 // prepared quantisers and the prepared buffers they write) is reproduced here,
 // and its kernels are the engine's text.
 //
-// GEMM_BENCH_128=1 measures the 128-row tile: the reference runs the same batch
-// as four 32-row wide slices and the tiled column is `GemmVwmma128Kernel`, so both
-// cover 128 tokens per row of the table.
+// GEMM_BENCH_128=1 measures the 128-row tile: the reference runs the same
+// batch as four 32-row wide slices and the tiled column is
+// `GemmVwmma128Kernel`, so both cover 128 tokens per row of the table.
 //
 // What is measured, per shape, per quant: 32-token tile, prepared activations
 // (per 32 values and scales for Q8_0, per 256 plus per-32 sums for the
