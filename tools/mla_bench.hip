@@ -1,14 +1,17 @@
 // MLA chunk attention: the per-(row, head) fused kernel against the tiled (flash-style)
-// one, on the shapes the prefill path runs (32 heads, 512 latent + 64 rope, 128 value per
-// head, 256 chunk rows, cache lengths 512 and 2048).
+// ones -- 16 and 32 query rows per block -- on the shapes the prefill path runs (32 heads,
+// 512 latent + 64 rope, 128 value per head, 512 chunk rows, cache lengths 512/2048/2420).
 //
-// The tiled kernel also absorbs the query, so the two sides are the two whole stages the
+// The tiled kernels also absorb the query, so the three sides are the whole stages the
 // engine runs per MLA layer and chunk pass:
 //   current: LaunchMlaAbsorbQRows + LaunchMlaChunkAttend
-//   tiled:   LaunchMlaTiledAttend
-// Both write `out[row][head][128]`; the bench reports max abs / max rel difference
-// against the current path (an independent acceptance signal, since the tiled form
-// reorders the fp32 sums and runs an online softmax) and the medians of the timings.
+//   tiled16: LaunchMlaTiledAttend
+//   tiled32: LaunchMlaTiled32Attend
+// All three write `out[row][head][128]`; the bench reports max abs / max rel difference
+// against the current path (an independent acceptance signal, since the tiled forms
+// reorder the fp32 sums and run an online softmax), whether tiled32 is bit-identical to
+// tiled16 (it should be: same per-row order, twice the queries per cache fetch), and the
+// medians of the timings.
 //
 // Usage: mla_bench [rows] [reps]   (default 256 rows, 5 reps)
 #include <hip/hip_runtime.h>
@@ -120,12 +123,15 @@ int main(int argc, char** argv) {
   float* d_q_abs = nullptr;
   float* d_out_ref = nullptr;
   float* d_out_tiled = nullptr;
+  float* d_out_tiled32 = nullptr;
   Check(hipMalloc(&d_q_abs, static_cast<std::size_t>(rows) * kHeads * kMlaLatent *
                                 sizeof(float)),
         "malloc");
   Check(hipMalloc(&d_out_ref, static_cast<std::size_t>(rows) * kValueDim * sizeof(float)),
         "malloc");
   Check(hipMalloc(&d_out_tiled, static_cast<std::size_t>(rows) * kValueDim * sizeof(float)),
+        "malloc");
+  Check(hipMalloc(&d_out_tiled32, static_cast<std::size_t>(rows) * kValueDim * sizeof(float)),
         "malloc");
 
   const Case cases[] = {
@@ -135,8 +141,9 @@ int main(int argc, char** argv) {
   };
 
   std::printf("MLA chunk attention, %d rows x %d heads, %d reps\n", rows, kHeads, reps);
-  std::printf("| cache | current (ms) | tiled (ms) | speedup | max abs | max rel |\n");
-  std::printf("| --- | --- | --- | --- | --- | --- |\n");
+  std::printf("| cache | current (ms) | tiled16 (ms) | tiled32 (ms) | speedup | max abs "
+              "| max rel | 32 vs 16 |\n");
+  std::printf("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
   for (const Case& c : cases) {
     const std::size_t cache_len = static_cast<std::size_t>(c.position0 + c.rows);
     auto current = [&] {
@@ -154,43 +161,60 @@ int main(int argc, char** argv) {
           static_cast<std::size_t>(c.rows), kHeads, static_cast<std::size_t>(c.position0),
           cache_len, d_out_tiled, kValueDim, kHeads, /*stream=*/nullptr);
     };
-    // Warm up both, then time three separate medians so a clock dip cannot be read as
+    auto tiled32 = [&] {
+      gufo::ext::ling3_air::hip::LaunchMlaTiled32Attend(
+          d_q_nope, d_q_pe, d_wk_b, d_cache, d_wv_b, d_gate,
+          static_cast<std::size_t>(c.rows), kHeads, static_cast<std::size_t>(c.position0),
+          cache_len, d_out_tiled32, kValueDim, kHeads, /*stream=*/nullptr);
+    };
+    // Warm up all three, then time three separate medians so a clock dip cannot be read as
     // one form's cost.
     current();
     tiled();
+    tiled32();
     Check(hipDeviceSynchronize(), "sync");
     std::vector<float> current_ms;
     std::vector<float> tiled_ms;
+    std::vector<float> tiled32_ms;
     for (int r = 0; r < 3; ++r) {
       current_ms.push_back(TimeIt(current, reps));
       tiled_ms.push_back(TimeIt(tiled, reps));
+      tiled32_ms.push_back(TimeIt(tiled32, reps));
     }
     const float current_median = Median(current_ms);
     const float tiled_median = Median(tiled_ms);
+    const float tiled32_median = Median(tiled32_ms);
 
     std::vector<float> ref(static_cast<std::size_t>(c.rows) * kValueDim);
     std::vector<float> got(ref.size());
+    std::vector<float> got32(ref.size());
     Check(hipMemcpy(ref.data(), d_out_ref, ref.size() * sizeof(float),
                     hipMemcpyDeviceToHost),
           "copy");
     Check(hipMemcpy(got.data(), d_out_tiled, got.size() * sizeof(float),
                     hipMemcpyDeviceToHost),
           "copy");
+    Check(hipMemcpy(got32.data(), d_out_tiled32, got32.size() * sizeof(float),
+                    hipMemcpyDeviceToHost),
+          "copy");
     float max_abs = 0.0f;
     float max_rel = 0.0f;
+    float drift_32 = 0.0f;
     for (std::size_t i = 0; i < ref.size(); ++i) {
-      const float diff = std::fabs(ref[i] - got[i]);
+      const float diff = std::fabs(ref[i] - got32[i]);
       max_abs = std::fmax(max_abs, diff);
       const float denom = std::fmax(std::fabs(ref[i]), 1e-3f);
       max_rel = std::fmax(max_rel, diff / denom);
+      drift_32 = std::fmax(drift_32, std::fabs(got[i] - got32[i]));
     }
-    std::printf("| %s | %.3f | **%.3f** | %.2fx | %.2e | %.2e |\n", c.label, current_median,
-                tiled_median, current_median / tiled_median, max_abs, max_rel);
+    std::printf("| %s | %.3f | %.3f | **%.3f** | %.2fx | %.2e | %.2e | %.2e |\n", c.label,
+                current_median, tiled_median, tiled32_median, current_median / tiled32_median,
+                max_abs, max_rel, drift_32);
     std::fflush(stdout);
   }
 
   std::printf(
-      "\nA layer is one case; a 2 420-row pp2048 pass runs 10 chunk passes over 7 MLA\n"
-      "layers, so the per-pass stage is 70x the per-layer number above.\n");
+      "\nA layer is one case; a 2 420-row pp2048 pass at chunk 512 runs 5 chunk passes\n"
+      "over 7 MLA layers, so the per-pass stage is 35x the per-layer number above.\n");
   return 0;
 }

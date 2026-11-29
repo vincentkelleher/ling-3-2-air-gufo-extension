@@ -85,4 +85,17 @@ void LaunchMlaTiledAttend(const float* q_nope, const float* q_pe, const float* w
                           std::size_t cache_len, float* out, std::size_t out_stride,
                           std::size_t gate_stride, hipStream_t stream);
 
+/// The same tiled attention with 32 query rows per block, behind `LING3_MLA_TILED32`: one
+/// block per (head, 32 rows), 512 threads as two 16-row query groups that both score the
+/// same 16-key LDS tile, so a cache row is read once per 32 queries instead of once per
+/// 16 -- the stage is L2-bandwidth bound and that is half its traffic. The per-thread
+/// tiles are the 16-row kernel's (36 query dims, 32 latent accumulators), and each row's
+/// scores, softmax and value accumulation run in the same order over the same key tiles,
+/// so `out` is bit-identical to `LaunchMlaTiledAttend`'s.
+void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float* wk_b,
+                            const float* cache, const float* wv_b, const float* gate,
+                            std::size_t rows, std::size_t heads, std::size_t position0,
+                            std::size_t cache_len, float* out, std::size_t out_stride,
+                            std::size_t gate_stride, hipStream_t stream);
+
 }  // namespace gufo::ext::ling3_air::hip
