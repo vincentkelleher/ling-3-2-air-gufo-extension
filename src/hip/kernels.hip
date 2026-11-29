@@ -1697,11 +1697,12 @@ bool LaunchGroupedExpertGemv(const void* weights, StorageType type,
   const int row_bytes = static_cast<int>(RowBytes(type, cols));
   const dim3 grid(static_cast<unsigned>(experts),
                   static_cast<unsigned>((rows_per_expert + 7) / 8));
-  // Measurement knob: the vectorised pair dots (notes/prefill-design.md). Opt-in until
-  // the operator suite and pp2048 both show the win, and read per launch so a test can
-  // select it without a second engine build.
+  // Vectorised pair dots by default (notes/prefill-design.md): bit-identical to the
+  // scalar grouped dots (operator suite worst diff 0 against both the per-row and the
+  // scalar grouped forms) and +9.5 % on pp2048. LING3_EXPERT_DOT2=0 restores the scalar
+  // form; read per launch so a test can select either without a second engine build.
   const char* dot2_env = std::getenv("LING3_EXPERT_DOT2");
-  const bool dot2 = dot2_env != nullptr && dot2_env[0] == '1';
+  const bool dot2 = !(dot2_env != nullptr && dot2_env[0] == '0');
   const auto* data = static_cast<const std::uint8_t*>(weights);
   const int experts_int = static_cast<int>(experts);
   const int rows_int = static_cast<int>(rows_per_expert);

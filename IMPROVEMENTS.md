@@ -1090,6 +1090,28 @@ the capability (all four built-in runners do). Live, `stop: ["5"]` on "Count fro
 `"1 2 3 4 "`, `finish_reason: "stop"`, 9 completion tokens — the matched text is excluded, as the
 OpenAI contract says. Before the change the same request was a 400.
 
+## Vectorised expert dot: 65.6 -> 71.9 tok/s (2026-11-29)
+
+The grouped pair dots now load each item's 32 int8 activations as two 16-byte vectors instead of 32
+scalar bytes, extract the packed Q4/Q6 codes once per item for all pairs, and read Q6_K groups as one
+vector per pair. The item-to-lane map, item order and per-pair float expression are unchanged, so the
+result is bit-identical (operator suite: dot2 vs per-row **0**, dot2 vs scalar grouped **0**).
+
+| check | result |
+| --- | --- |
+| expert stage (HIP events, chunk 32) | 9.445 -> **8.232 ms/row** (1.15x; pair batch 4 measured best: 8 pairs 8.93, 2 pairs 8.63) |
+| pp2048, interleaved A/B and median of 3 | 65.6 -> **71.89** tok/s (+9.6 %, 33.66 s per pass) |
+| golden set, defaults on | **4/4** token-identical |
+| live :8080, 2 414-token prompt, `cached_tokens=0` | `prompt_tokens_per_second` **73.45** |
+| deployed module | install digest `9e5d04dc1417`, API 0.3.42 |
+
+Now the expert dot is ~8.2 ms of a 33.7 s pass (~59 %), the wide GEMM ~12 %, dense GEMV ~10 %, KDA ~6 %,
+MLA ~4 %. The remaining dot cost is per-warp latency, not load count: the next step is structural
+(spread one output row over several warps with a deterministic reduction, or schedule whole
+(expert, row) tiles per block), and the bandwidth bound at the 256-row buffer is still 793 tok/s
+(notes/prefill-serving-baseline.md 2.4). The path from 71.9 to 1 000 tok/s needs those two together:
+a dot near the memory bound and a chunk wider than 327 rows.
+
 ## Wide 32-token chunk GEMM: 48 -> 65.6 tok/s (2026-11-29)
 
 `GemvPreparedKernel` tiled at 8 rows, so each weight block was reused over eight activations and the
