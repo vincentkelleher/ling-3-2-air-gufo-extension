@@ -1587,6 +1587,37 @@ int main() {
     Check(worst2 == 0.0, "grouped moe dot2 matches per-row", worst2, 0.0);
     Check(worst_vs_grouped == 0.0, "grouped moe dot2 matches grouped", worst_vs_grouped,
           0.0);
+
+    // Tiled WMMA dispatch (`LING3_WMMA_MOE`): up and down take every bucket, the Q4_K
+    // gate only its buckets at or above the measured 6-row crossover, so this
+    // 14-row/4-expert/top-2 case runs the tiled path on both sides of that split.
+    // The tiled GEMM accumulates the same integer products in a different order (32
+    // at a time on the matrix cores, then a float fold per group), so it is bounded
+    // against the per-row reference instead of matching it bit for bit. Measured on
+    // this case: max abs 3.1e-2, max rel 1.2e-4 (the abs figure is one 2^-5 step on
+    // a large-magnitude output, which is why both bounds are checked).
+    HIP_CHECK(hipMemset(dout_grouped, 0, x.size() * sizeof(float)));
+    const bool launched3 = hipk::LaunchMoeGatherGroupedWmma(
+        dgate, hipk::kQ4K, dup, hipk::kQ4K, ddown, hipk::kQ6K, n_embd, n_ff, dx, rows,
+        top_k, dids, drouter, experts, work, dout_grouped, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> wmma_out(x.size());
+    HIP_CHECK(hipMemcpy(wmma_out.data(), dout_grouped, x.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double worst_wmma = 0.0;
+    double worst_wmma_rel = 0.0;
+    for (std::size_t i = 0; i < row_out.size(); ++i) {
+      const double diff = std::fabs(static_cast<double>(row_out[i]) - wmma_out[i]);
+      worst_wmma = std::max(worst_wmma, diff);
+      if (std::fabs(row_out[i]) > 1e-3) {
+        worst_wmma_rel = std::max(worst_wmma_rel, diff / std::fabs(row_out[i]));
+      }
+    }
+    Check(launched3, "grouped moe wmma launched", launched3 ? 0.0 : 1.0, 0.0);
+    Check(worst_wmma < 1e-1, "grouped moe wmma matches per-row", worst_wmma, 1e-1);
+    Check(worst_wmma_rel < 1e-3, "grouped moe wmma relative error", worst_wmma_rel, 1e-3);
+    std::printf("     grouped moe wmma: max abs %.3e, max rel %.3e\n", worst_wmma,
+                worst_wmma_rel);
     HIP_CHECK(hipFree(dgate)); HIP_CHECK(hipFree(dup)); HIP_CHECK(hipFree(ddown));
     HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dout_row)); HIP_CHECK(hipFree(dout_grouped));
     HIP_CHECK(hipFree(dids)); HIP_CHECK(hipFree(drouter));

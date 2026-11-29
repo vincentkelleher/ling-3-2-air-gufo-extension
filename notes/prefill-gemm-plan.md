@@ -313,3 +313,68 @@ a half-integrated dispatch is worse than none):
 3. Then the acceptance set: operator grouped checks vs per-row, golden 4/4,
    `ctest -R '^ling3_air'`, and pp2048 median of 3 at chunk 32 against the
    current 71.9 tok/s, with decode unchanged at 19.6-19.9.
+
+## Results: integrated — the tiled GEMM is the routed expert path (2026-11-29, lane 4997a3a7)
+
+The tiled kernel from the previous section now runs inside the engine, behind
+`LING3_WMMA_MOE=1` (opt-in; the prepared dot stays the default until the parent
+decides to flip it).
+
+**What moved.** `GroupedExpertWmmaGemvKernel` (`src/hip/kernels.hip`) is the bench
+kernel with the engine's bucket ABI instead of the bench's packed one: it takes
+`counts`/`offsets`/`pair_slots` and `divisor`, so a bucket's activation row is
+`pair_slots[offset + row] / divisor` (the token row for gate/up, the pair row for
+down), and it writes `y[pair * out_stride + n]` like `GroupedExpertGemvKernel`.
+Two more differences from the bench: the Q4_K activation sums are read in the
+engine's per-32 layout (`sums + index * blocks * 8`, one entry per 32-code group,
+instead of the bench's per-16 layout summed in pairs), and a bucket wider than 16
+rows loops over 16-row tiles, re-staging the weight tile per tile (the bench only
+ever measured one tile per bucket). `LaunchGroupedExpertGemmWmma` is the launcher;
+`LaunchMoeGatherGroupedWmma` (`src/hip/moe.hip/.hpp`) is `LaunchMoeGatherGrouped`
+with one `bool wmma`, sharing the bucket build, the activation quantisation and the
+combine. Dispatch is per bucket: up and down take every bucket with at least one
+row, the Q4_K gate only buckets at or above its measured 6-row crossover, and
+`GroupedExpertGemvKernel` takes the rest through a new `min_rows` argument (it
+skips the buckets the tiled path owns, so no bucket is computed twice).
+Decode is untouched: the grouped path still needs `M > 1`, and every decode step
+takes the per-row loop.
+
+**Acceptance, all measured in this lane** (chunk 32, `LING3_PREFILL_CHUNK=32`,
+`LING3_PROMPT_FILE=/work/pp2048.txt`, interleaved off/on repeats, medians of 3):
+
+| check | result |
+| --- | --- |
+| operator suite, grouped tiled vs per-row (14 rows, 4 experts, top-2) | max abs **3.1e-2**, max rel **1.2e-4** (bound rel 1e-3, abs 1e-1; the abs figure is one 2^-5 step on a large output) |
+| operator suite, whole file | 6 pre-existing stale failures (delta rule x2, router x2, `moe gather`, `gemm Q8_0`), no new ones |
+| golden set, chunked off / on | **4/4 token-identical both ways** |
+| `ctest -R '^ling3_air'` | **12/12 passed** (2 vision tests skipped), knob off |
+| pp2048, knob off | 33.79 / 33.78 / 33.85 s = **71.61 tok/s** median |
+| pp2048, knob on | 25.85 / 25.87 / 25.87 s = **93.54 tok/s** median (**1.31x**) |
+| routed-MoE stage (`LING3_MOE_TIMING`) | **262.0 -> 159.8 ms per 32-row pass** (19.9 -> 12.1 s per run, **1.64x**) |
+| decode 32 steps, paired | off 19.67 / 19.43 / 19.44, on 19.66 / 19.44 / 19.44 -> **unchanged** (within 0.01 tok/s) |
+| pp2048 end-to-end | same greedy token (`678`) and same text with the knob off and on |
+
+**The 140-150 tok/s the bench predicted did not materialise: 93.5.** The bench's
+13.3 -> 4.36 ms per matrix pass became a measured **262 -> 160 ms per chunk pass**,
+i.e. 5.1 ms saved per layer-pass against the 8.9 ms predicted, and the tiled
+matmuls cost ~8.0 ms per layer-pass in situ against the 4.4 ms the bench measured.
+The gap is not the arithmetic (the operator and golden checks above bound it) and
+not the dispatch (the gate's tiled launch is empty at chunk 32 and costs a few tens
+of microseconds): the likely causes are the two the bench could not see -- the
+engine's buckets are **heavy-tailed** (the router sends 6-16 rows to hot experts, so
+`down` and `up` pay the extra weight re-read of `ceil(count/16)` row tiles where the
+bench assumed 1.28 rows) and a bucket's activation rows are **scattered** across the
+chunk's activation buffer (`pair_slots` order) where the bench read contiguous rows.
+Attacking either means one weight-staged pass per bucket for up to 32 rows (MT=2 in
+the bench's terms: measured 2.32 ms for `down` at 32 rows against 1.51 at 1 row) or
+a pre-gathered activation tile per bucket; both are bench-visible next experiments,
+not guesses.
+
+**Where it stands.** 71.6 -> 93.5 tok/s (+31 %) with decode bit-identical and the
+dot one env var away, so the remaining lever is still the expert stage: 160 ms of a
+25.9 s pass is now 47 % of it, and ~47 ms of that is still the Q4_K gate on the dot.
+
+**Next:** (1) flip `LING3_WMMA_MOE` to the default once the parent accepts these
+numbers (the knob and the dot stay); (2) bucket-shaped activation gather or an MT=2
+row tile to close the 8.0 -> 4.4 ms gap; (3) the Q4_K gate's LDS staging, the same
+item that was on the list before this integration.
