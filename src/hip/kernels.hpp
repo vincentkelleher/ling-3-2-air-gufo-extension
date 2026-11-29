@@ -111,7 +111,25 @@ void LaunchGemvExperts(const void* weights, StorageType type,
     const std::int32_t* offsets, const std::int32_t* pair_slots,
     std::size_t pairs, std::size_t divisor, const std::int8_t* activation,
     const float* scales, const int* sums, const float* x, float* y,
-    std::size_t out_stride, hipStream_t stream);
+    std::size_t out_stride, hipStream_t stream, std::size_t min_rows = 0);
+
+/// The same bucket schedule through the tiled 16x16x16 int8 WMMA GEMM
+/// (`LING3_WMMA_MOE`): one launch covers every bucket with `count >= min_rows`,
+/// weight codes dequantised into swizzled LDS tiles and the prepared dot's
+/// per-(block, group) float scaling applied after the integer accumulation.
+/// `divisor` maps a pair to its activation row exactly as in
+/// LaunchGroupedExpertGemv, and `y` is written at `pair * out_stride`. Not bit
+/// identical to the dot (integer accumulation order differs; measured 1e-4
+/// relative or better), so the dot stays for the buckets this path loses on.
+/// Returns false when the shape or storage is outside the tiled path; the caller
+/// must then cover the whole matrix with LaunchGroupedExpertGemv.
+[[nodiscard]] bool LaunchGroupedExpertGemmWmma(
+    const void* weights, StorageType type, std::size_t experts,
+    std::size_t rows_per_expert, std::size_t cols, const std::int32_t* counts,
+    const std::int32_t* offsets, const std::int32_t* pair_slots,
+    std::size_t pairs, std::size_t divisor, const std::int8_t* activation,
+    const float* scales, const int* sums, float* y, std::size_t out_stride,
+    std::size_t min_rows, hipStream_t stream);
 
 void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
                 std::size_t cols, const float* x, std::size_t batch,

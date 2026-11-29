@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace gufo::ext::ling3_air::hip {
 namespace {
@@ -971,7 +972,7 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
                                         int pairs, int divisor, const std::int8_t* q,
                                         const float* scales, const int* sums,
                                         const float* float_activation, float* y,
-                                        int y_stride) {
+                                        int y_stride, int min_rows) {
   constexpr int kWarps = 8;  // kThreads / 32
   const int expert = blockIdx.x;
   const int row_in_expert = blockIdx.y * kWarps + (threadIdx.x >> 5);
@@ -982,6 +983,12 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
   }
   const int count = counts[expert];
   if (count <= 0) {
+    return;
+  }
+  // `min_rows` hands the buckets at or above it to the tiled GEMM: those are the
+  // buckets it owns, and skipping them here keeps the dot from doing that work
+  // twice (0 = this launch owns every bucket).
+  if (min_rows > 0 && count >= min_rows) {
     return;
   }
   const int base = offsets[expert];
@@ -1037,6 +1044,285 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
       if ((threadIdx.x & 31) == 0) {
         y[static_cast<std::size_t>(pair) * y_stride + row_in_expert] = value;
       }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tiled WMMA iu8 expert GEMM (LING3_WMMA_MOE, tools/expert_gemm_bench.hip).
+//
+// gfx1151 wave32 v_wmma_i32_16x16x16_iu8. The fragment map below is measured by
+// tools/wmma_iu8_layout_probe.hip -- it is not the wave64 map, not the f16 map
+// and not llama.cpp's RDNA3 tile, so do not re-guess it:
+//   A (activations, signed): 16 rows x 16 k. Row r lives in lane 2r for r < 8 and
+//     lane 2r + 1 for r >= 8, and that lane's 16 bytes are k 0..15. The other 16
+//     lanes of the operand space are dead.
+//   B (weight codes, signed): 16 columns x 16 k. Column c lives in lanes c and
+//     c + 16 (2x replication, which is why 512 operand bytes carry a 256-value
+//     matrix), 16 bytes = k 0..15.
+//   D: (lane L, dword d) = row d + 8*(L/16), column L%16; 8 int32 per lane.
+//   neg_a / neg_b select each operand's *signedness* (both true = signed x
+//     signed); they are not negations.
+//
+// The mma is 16 deep in K, which is exactly one Q6_K group, so Q6_K needs one
+// mma and one float fold per group. Q6_K codes are centred at 32 while staging
+// (a per-byte -32 with no borrow, see Centre32), which cancels the engine dot's
+// -32*sum(q) term; Q4_K keeps uncentred codes and pays its dmin*m*sum(q) term
+// with a per-group activation sum read.
+// ---------------------------------------------------------------------------
+typedef int v4i __attribute__((ext_vector_type(4)));
+typedef int v8i __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ v8i MmaIu8(const uint4& a, const uint4& b,
+                                      const v8i& c) {
+  v4i av;
+  v4i bv;
+  std::memcpy(&av, &a, sizeof(av));
+  std::memcpy(&bv, &b, sizeof(bv));
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, av, true, bv, c, false);
+}
+
+constexpr int kWmmaWarps = 4;
+constexpr int kWmmaThreads = kWmmaWarps * 32;
+constexpr int kWmmaColumns = kWmmaWarps * 16;  // output columns per block
+constexpr int kTileRows = 16;                  // activation rows per mma tile
+constexpr int kTileDwords = 64;  // one 256-code block of one weight row
+
+/// LDS dword index of dword d (0..63, holding codes 4d..4d+3) of tile row n. The
+/// swizzle permutes whole 16-byte quads, so the 16 lanes reading the same quad of
+/// 16 different rows spread over the banks while a lane's uint4 load stays
+/// contiguous (a XOR by a multiple of 4).
+__device__ __forceinline__ int Swzl(int n, int d) {
+  return n * kTileDwords + 4 * ((d >> 2) ^ (n & 7)) + (d & 3);
+}
+
+/// Per-byte subtraction of 32 from 6-bit Q6_K codes: x + 0x60 per byte cannot
+/// carry out of a byte (codes <= 63), and the final XOR of the top bit turns
+/// code + 96 into code - 32 in two's complement.
+__device__ __forceinline__ std::uint32_t Centre32(std::uint32_t codes) {
+  return (codes + 0x60606060u) ^ 0x80808080u;
+}
+
+/// GGUF K-quant blocks are 144/210 bytes and a Q6_K row is a multiple of 210, so
+/// a block's fields are only guaranteed 2-byte aligned: every read below is a
+/// plain 4-byte global load through a byte pointer (memcpy form, so no alignment
+/// assumption), which the ISA serves for any address.
+__device__ __forceinline__ std::uint32_t LoadU32(const std::uint8_t* p) {
+  std::uint32_t value = 0;
+  std::memcpy(&value, p, sizeof(value));
+  return value;
+}
+
+/// Dequantise one 256-code block of one weight row into the LDS tile. Lane l
+/// owns tile row l/2 and half a = l%2 of the block's K range, i.e. 128 codes =
+/// 32 dwords.
+template <int QT>
+__device__ __forceinline__ void StageTile(const std::uint8_t* block,
+                                          std::uint32_t* tile, int row, int a) {
+  if constexpr (QT == kQ4K) {
+    const auto* blocks = reinterpret_cast<const BlockQ4K*>(block);
+    const std::uint8_t* packed = blocks->qs + 64 * a;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {           // qs dwords inside the lane's half
+      const std::uint32_t word = LoadU32(packed + 4 * i);
+      const int p = 2 * a + (i >> 3);        // Q4_K group pair
+      const int d = 16 * p + (i & 7);
+      tile[Swzl(row, d)] = word & 0x0F0F0F0Fu;
+      tile[Swzl(row, d + 8)] = (word >> 4) & 0x0F0F0F0Fu;
+    }
+  } else {
+    const auto* blocks = reinterpret_cast<const BlockQ6K*>(block);
+    const std::uint8_t* ql = blocks->ql + 64 * a;
+    const std::uint8_t* qh = blocks->qh + 32 * a;
+    std::uint32_t qlw[16];
+    std::uint32_t qhw[8];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) qlw[i] = LoadU32(ql + 4 * i);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qhw[i] = LoadU32(qh + 4 * i);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int ql_shift = (s >> 1) * 4;
+      const int qh_shift = 2 * s;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const std::uint32_t low = (qlw[(s & 1) * 8 + j] >> ql_shift) & 0x0F0F0F0Fu;
+        const std::uint32_t high = (qhw[j] >> qh_shift) & 0x03030303u;
+        const int d = 32 * a + 8 * s + j;
+        tile[Swzl(row, d)] = Centre32(low | (high << 4));
+      }
+    }
+  }
+}
+
+/// One bucket's rows through the tiled GEMM: Y[pair][n] = sum_k A[row][k] *
+/// W[expert][n][k], int8 x int8 -> int32 matrix cores with the prepared dot's
+/// per-(block, group) float scaling. Weights are addressed column (output row)
+/// major, as the tower stores them; the bucket's slots come from offsets/counts
+/// like the grouped dot's, and `divisor` maps a pair to its activation row. Only
+/// buckets with `count >= min_rows` are handled here, so a matrix that loses on
+/// small buckets (the Q4_K gate below 6 rows) can keep the dot for those.
+/// Buckets wider than one 16-row tile loop over row tiles and re-stage the
+/// weight tiles per tile (the bench's flat-up-to-16-rows result).
+template <int QT>
+__global__ void GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
+                                            const std::int32_t* counts,
+                                            const std::int32_t* offsets,
+                                            const std::int32_t* pair_slots,
+                                            int experts, int out_rows, int cols,
+                                            int row_bytes, int pairs, int divisor,
+                                            int max_rows, int min_rows,
+                                            const std::int8_t* q, const float* scales,
+                                            const int* sums, float* y, int y_stride) {
+  constexpr int kBytes = QT == kQ4K ? sizeof(BlockQ4K) : sizeof(BlockQ6K);
+  __shared__ std::uint32_t lds[kWmmaWarps][kTileRows * kTileDwords];
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int expert = blockIdx.y;
+  // Every exit below is uniform across the block (expert and the column tile are
+  // block-wide), and the warps that fall off the end of out_rows keep looping so
+  // the block's __syncthreads() stays convergent; they only skip their stores.
+  if (expert >= experts) return;
+  const int count = counts[expert];
+  if (count < min_rows || count <= 0) return;
+  const int slot_base = offsets[expert];
+  if (slot_base < 0 || count > pairs - slot_base) return;
+  const int rows = count < max_rows ? count : max_rows;
+  const int n0 = blockIdx.x * kWmmaColumns + warp * 16;
+  const bool warp_active = n0 < out_rows;
+  const int n_base = warp_active ? n0 : 0;
+
+  const int col = lane & 15;       // B operand: weight row n0 + col
+  const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of this lane
+  // A operand: row r sits in lane 2r (r < 8) or 2r + 1 (r >= 8); the other lanes
+  // are ignored by the hardware, so they may load any in-range row.
+  const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
+  const int kblocks = cols / 256;
+
+  // Two different weight rows per lane: the staging row (this lane dequantises
+  // tile row lane/2) and the reading row (this lane holds column col of D, so it
+  // carries that weight row's block scales).
+  const std::uint8_t* stage_row =
+      weights +
+      (static_cast<std::size_t>(expert) * out_rows + n_base + (lane >> 1)) * row_bytes;
+  const std::uint8_t* read_row =
+      weights +
+      (static_cast<std::size_t>(expert) * out_rows + n_base + col) * row_bytes;
+
+  std::uint32_t* tile = lds[warp];
+
+  for (int row_base = 0; row_base < rows; row_base += kTileRows) {
+    float accf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) accf[j] = 0.0f;
+    v8i zero;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) zero[j] = 0;
+
+    // This lane's A fragment row and its D rows for the whole tile: the scales
+    // are per (activation row, block), so they are read once per row tile.
+    const int a_local = row_base + act_row;
+    const int a_slot = slot_base + (a_local < rows ? a_local : rows - 1);
+    const int a_pair = pair_slots[a_slot];
+    const int a_index = (a_pair >= 0 && a_pair < pairs) ? a_pair / divisor : 0;
+    const std::uint8_t* a_row =
+        reinterpret_cast<const std::uint8_t*>(q) +
+        static_cast<std::size_t>(a_index) * cols;
+    int d_index[8];
+    const int* d_sums[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int local = row_base + 8 * half_row + j;
+      const int slot = slot_base + (local < rows ? local : rows - 1);
+      const int pair = pair_slots[slot];
+      d_index[j] = (pair >= 0 && pair < pairs) ? pair / divisor : 0;
+      d_sums[j] = sums + static_cast<std::size_t>(d_index[j]) * (kblocks * 8);
+    }
+
+    for (int b = 0; b < kblocks; ++b) {
+      __threadfence_block();
+      StageTile<QT>(stage_row + b * kBytes, tile, lane >> 1, lane & 1);
+      __syncthreads();
+      const std::uint32_t* src = tile;
+      const std::uint8_t* block = read_row + b * kBytes;
+
+      float act_scale[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        act_scale[j] = scales[static_cast<std::size_t>(d_index[j]) * kblocks + b];
+      }
+
+      // Per-block weight scale data for this lane's weight row.
+      float block_scale = 0.0f;
+      float block_min = 0.0f;
+      if constexpr (QT == kQ6K) {
+        const auto* blocks = reinterpret_cast<const BlockQ6K*>(block);
+        block_scale = HalfToFloat(blocks->d);
+      } else {
+        const auto* blocks = reinterpret_cast<const BlockQ4K*>(block);
+        block_scale = HalfToFloat(blocks->d);
+        block_min = HalfToFloat(blocks->dmin);
+      }
+
+      // One mma per 16 codes: same count for both quants (16 per 256-code block),
+      // Q6_K folds every one, Q4_K folds every second (its group is 32 codes) and
+      // carries the first half's integer accumulation into the second mma.
+      v8i acc_prev = zero;
+#pragma unroll
+      for (int t = 0; t < 16; ++t) {
+        const uint4 bfrag = *reinterpret_cast<const uint4*>(
+            src + col * kTileDwords + 4 * (t ^ (col & 7)));
+        float weight_scale = 0.0f;
+        float weight_bias = 0.0f;
+        if constexpr (QT == kQ6K) {
+          // Byte loads: a Q6_K block is 210 bytes, so for odd block indices the
+          // scale array sits at an address that is not 4-byte aligned.
+          weight_scale = block_scale * static_cast<float>(
+                                          reinterpret_cast<const std::int8_t*>(
+                                              reinterpret_cast<const BlockQ6K*>(block)
+                                                  ->scales)[t]);
+        } else {
+          float sc = 0.0f;
+          float m = 0.0f;
+          Q4ScaleMin(t >> 1,
+                     reinterpret_cast<const BlockQ4K*>(block)->scales, sc, m);
+          weight_scale = block_scale * sc;
+          weight_bias = block_min * m;
+        }
+        const bool fold = (QT == kQ6K) || ((t & 1) == 1);
+        const uint4 afrag =
+            *reinterpret_cast<const uint4*>(a_row + 256 * b + 16 * t);
+        v8i acc;
+        if constexpr (QT == kQ4K) {
+          acc = MmaIu8(afrag, bfrag, (t & 1) != 0 ? acc_prev : zero);
+          acc_prev = acc;
+        } else {
+          acc = MmaIu8(afrag, bfrag, zero);
+        }
+        if (!fold) continue;
+
+        const int group = (QT == kQ6K) ? t : (t >> 1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float value = weight_scale * static_cast<float>(acc[j]);
+          if constexpr (QT == kQ4K) {
+            value -= weight_bias * static_cast<float>(d_sums[j][b * 8 + group]);
+          }
+          accf[j] = fmaf(value, act_scale[j], accf[j]);
+        }
+      }
+    }
+
+    if (!warp_active) continue;
+    // D: lane L, dword j -> row 8*(L/16) + j of the tile, column n0 + L%16.
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int local = row_base + 8 * half_row + j;
+      if (local >= rows) continue;
+      const int pair = pair_slots[slot_base + local];
+      if (pair < 0 || pair >= pairs) continue;
+      y[static_cast<std::size_t>(pair) * y_stride + n0 + col] = accf[j];
     }
   }
 }
@@ -1687,7 +1973,7 @@ bool LaunchGroupedExpertGemv(const void* weights, StorageType type,
                              std::size_t divisor, const std::int8_t* activation,
                              const float* scales, const int* sums,
                              const float* x, float* y, std::size_t out_stride,
-                             hipStream_t stream) {
+                             hipStream_t stream, std::size_t min_rows) {
   if (cols == 0 || ((type == kQ4K || type == kQ6K) && cols % 256 != 0)) {
     return false;
   }
@@ -1710,49 +1996,102 @@ bool LaunchGroupedExpertGemv(const void* weights, StorageType type,
   const int pairs_int = static_cast<int>(pairs);
   const int divisor_int = static_cast<int>(divisor);
   const int out_int = static_cast<int>(out_stride);
+  const int min_rows_int = static_cast<int>(min_rows);
   switch (type) {
     case kF32:
       GroupedExpertGemvKernel<kF32><<<grid, kThreads, 0, stream>>>(
           data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       break;
     case kQ8_0:
       GroupedExpertGemvKernel<kQ8_0><<<grid, kThreads, 0, stream>>>(
           data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       break;
     case kQ4K:
       if (dot2) {
         GroupedExpertGemvKernel<kQ4K, true><<<grid, kThreads, 0, stream>>>(
             data, counts, offsets, pair_slots, experts_int, rows_int, cols_int,
-            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       } else {
         GroupedExpertGemvKernel<kQ4K><<<grid, kThreads, 0, stream>>>(
             data, counts, offsets, pair_slots, experts_int, rows_int, cols_int,
-            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       }
       break;
     case kQ6K:
       if (dot2) {
         GroupedExpertGemvKernel<kQ6K, true><<<grid, kThreads, 0, stream>>>(
             data, counts, offsets, pair_slots, experts_int, rows_int, cols_int,
-            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       } else {
         GroupedExpertGemvKernel<kQ6K><<<grid, kThreads, 0, stream>>>(
             data, counts, offsets, pair_slots, experts_int, rows_int, cols_int,
-            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+            row_bytes, pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       }
       break;
     case kQ5K:
       GroupedExpertGemvKernel<kQ5K><<<grid, kThreads, 0, stream>>>(
           data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       break;
     case kQ4_0:
       GroupedExpertGemvKernel<kQ4_0><<<grid, kThreads, 0, stream>>>(
           data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
-          pairs_int, divisor_int, activation, scales, sums, x, y, out_int);
+          pairs_int, divisor_int, activation, scales, sums, x, y, out_int,
+            min_rows_int);
       break;
+  }
+  return true;
+}
+
+bool LaunchGroupedExpertGemmWmma(const void* weights, StorageType type,
+                                 std::size_t experts, std::size_t rows_per_expert,
+                                 std::size_t cols, const std::int32_t* counts,
+                                 const std::int32_t* offsets,
+                                 const std::int32_t* pair_slots, std::size_t pairs,
+                                 std::size_t divisor, const std::int8_t* activation,
+                                 const float* scales, const int* sums, float* y,
+                                 std::size_t out_stride, std::size_t min_rows,
+                                 hipStream_t stream) {
+  // The tiled GEMM only reads Q4_K/Q6_K weight blocks in whole 256-code blocks and
+  // writes 16-wide output tiles; anything else is the caller's to take with the dot.
+  if ((type != kQ4K && type != kQ6K) || cols == 0 || cols % 256 != 0) {
+    return false;
+  }
+  if (experts == 0 || rows_per_expert == 0 || pairs == 0) {
+    return true;
+  }
+  const int row_bytes = static_cast<int>(RowBytes(type, cols));
+  const dim3 grid(
+      static_cast<unsigned>((rows_per_expert + kWmmaColumns - 1) / kWmmaColumns),
+      static_cast<unsigned>(experts));
+  const auto* data = static_cast<const std::uint8_t*>(weights);
+  const int experts_int = static_cast<int>(experts);
+  const int rows_int = static_cast<int>(rows_per_expert);
+  const int cols_int = static_cast<int>(cols);
+  const int pairs_int = static_cast<int>(pairs);
+  const int divisor_int = static_cast<int>(divisor);
+  const int max_rows_int = static_cast<int>(pairs);
+  const int min_rows_int = static_cast<int>(min_rows);
+  const int out_int = static_cast<int>(out_stride);
+  if (type == kQ4K) {
+    GroupedExpertWmmaGemvKernel<kQ4K><<<grid, kWmmaThreads, 0, stream>>>(
+        data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+        pairs_int, divisor_int, max_rows_int, min_rows_int, activation, scales, sums, y,
+        out_int);
+  } else {
+    GroupedExpertWmmaGemvKernel<kQ6K><<<grid, kWmmaThreads, 0, stream>>>(
+        data, counts, offsets, pair_slots, experts_int, rows_int, cols_int, row_bytes,
+        pairs_int, divisor_int, max_rows_int, min_rows_int, activation, scales, sums, y,
+        out_int);
   }
   return true;
 }

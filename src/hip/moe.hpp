@@ -82,6 +82,21 @@ struct MoeGroupedWorkspace {
     std::size_t n_expert, const MoeGroupedWorkspace& work, float* out,
     hipStream_t stream);
 
+/// As LaunchMoeGatherGrouped, with the routed gate/up/down matmuls on the tiled
+/// WMMA int8 expert GEMM (`LING3_WMMA_MOE`): up and down take every bucket with at
+/// least one row, the Q4_K gate only the buckets at or above its measured
+/// crossover (6 rows), and the prepared dot covers whatever the tiled path does
+/// not take. Same buckets, same combine; the expert values differ from the dot by
+/// the integer accumulation order (1e-4 relative or better, see
+/// notes/prefill-gemm-plan.md), so this is not bit-identical.
+[[nodiscard]] bool LaunchMoeGatherGroupedWmma(
+    const void* gate_exps, StorageType gate_type, const void* up_exps,
+    StorageType up_type, const void* down_exps, StorageType down_type,
+    std::size_t n_embd, std::size_t n_ff, const float* x, std::size_t rows,
+    std::size_t top_k, const std::int32_t* ids, const float* weights,
+    std::size_t n_expert, const MoeGroupedWorkspace& work, float* out,
+    hipStream_t stream);
+
 /// `dst[i][*] = src[indices[i]][*]` for `count` rows of `width` floats.
 void LaunchGatherRows(const float* src, const std::int32_t* indices,
                       std::size_t count, std::size_t width, float* dst,

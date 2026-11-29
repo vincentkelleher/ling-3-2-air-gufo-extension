@@ -1803,7 +1803,17 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
             m.bpair_down,    m.bchunk_q8,      m.bchunk_scale,
             m.bchunk_sums,   m.bpair_q8,       m.bpair_scale,
             m.bpair_sums};
-        grouped = hip::LaunchMoeGatherGrouped(
+        // Tiled WMMA int8 expert GEMM (`LING3_WMMA_MOE=1`, opt-in): up and down
+        // take the whole bucket schedule through the 16x16x16 matrix cores, the
+        // Q4_K gate only its buckets at or above the measured 6-row crossover.
+        // Not bit-identical to the prepared dot (integer accumulation order), so
+        // it stays opt-in until its own checks pass; the grouped dot is the default.
+        const char* wmma_env = std::getenv("LING3_WMMA_MOE");
+        const auto launch_grouped =
+            wmma_env != nullptr && wmma_env[0] == '1'
+                ? &hip::LaunchMoeGatherGroupedWmma
+                : &hip::LaunchMoeGatherGrouped;
+        grouped = launch_grouped(
             dev(layer.gate_exps), Storage(layer.gate_exps.type),
             dev(layer.up_exps), Storage(layer.up_exps.type),
             dev(layer.down_exps), Storage(layer.down_exps.type), n_embd,

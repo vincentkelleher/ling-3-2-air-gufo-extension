@@ -409,14 +409,50 @@ void LaunchBuildExpertBuckets(const std::int32_t* ids, std::size_t tokens,
       offsets, slots, /*scatter=*/1);
 }
 
-bool LaunchMoeGatherGrouped(const void* gate_exps, StorageType gate_type,
-                            const void* up_exps, StorageType up_type,
-                            const void* down_exps, StorageType down_type,
-                            std::size_t n_embd, std::size_t n_ff, const float* x,
-                            std::size_t rows, std::size_t top_k,
-                            const std::int32_t* ids, const float* weights,
-                            std::size_t n_expert, const MoeGroupedWorkspace& work,
-                            float* out, hipStream_t stream) {
+namespace {
+
+/// The measured crossover (notes/prefill-gemm-plan.md: dot 1.76 ms at 4 rows,
+/// 2.92 at 8, tiled flat at 2.22): below this many rows in a bucket the Q4_K
+/// gate's prepared dot is the cheaper of the two.
+constexpr std::size_t kGateWmmaMinRows = 6;
+
+/// One routed matmul over the bucket schedule: the tiled WMMA GEMM for the
+/// buckets at or above `min_rows` when `wmma` is set and the shape is eligible,
+/// the prepared dot for the rest (and for everything otherwise). The two write
+/// the same `y[pair * out_stride + row]`, so the split is per bucket.
+void LaunchRoutedMatrix(bool wmma, const void* weights, StorageType type,
+                        std::size_t experts, std::size_t out_rows, std::size_t cols,
+                        const std::int32_t* counts, const std::int32_t* offsets,
+                        const std::int32_t* pair_slots, std::size_t pairs,
+                        std::size_t divisor, const std::int8_t* activation,
+                        const float* scales, const int* sums, const float* x,
+                        float* y, std::size_t out_stride, std::size_t min_rows,
+                        hipStream_t stream) {
+  std::size_t dot_min_rows = 0;
+  if (wmma) {
+    const bool tiled = LaunchGroupedExpertGemmWmma(
+        weights, type, experts, out_rows, cols, counts, offsets, pair_slots, pairs,
+        divisor, activation, scales, sums, y, out_stride, min_rows, stream);
+    if (tiled) {
+      if (min_rows <= 1) {
+        return;  // the tiled path owns every non-empty bucket
+      }
+      dot_min_rows = min_rows;
+    }
+  }
+  LaunchGroupedExpertGemv(weights, type, experts, out_rows, cols, counts, offsets,
+                          pair_slots, pairs, divisor, activation, scales, sums, x, y,
+                          out_stride, stream, dot_min_rows);
+}
+
+bool LaunchMoeGatherGroupedImpl(const void* gate_exps, StorageType gate_type,
+                                const void* up_exps, StorageType up_type,
+                                const void* down_exps, StorageType down_type,
+                                std::size_t n_embd, std::size_t n_ff, const float* x,
+                                std::size_t rows, std::size_t top_k,
+                                const std::int32_t* ids, const float* weights,
+                                std::size_t n_expert, const MoeGroupedWorkspace& work,
+                                float* out, bool wmma, hipStream_t stream) {
   if (rows == 0 || top_k == 0) {
     return true;
   }
@@ -427,29 +463,59 @@ bool LaunchMoeGatherGrouped(const void* gate_exps, StorageType gate_type,
   // shares it, and the prepared integer dot is what the per-row path uses too.
   LaunchQuantizeActivationBatch(x, n_embd, rows, work.act_x, work.act_x_scale,
                                 work.act_x_sums, stream);
-  LaunchGroupedExpertGemv(gate_exps, gate_type, n_expert, n_ff, n_embd, work.counts,
-                          work.offsets, work.slots, pairs, top_k, work.act_x,
-                          work.act_x_scale, work.act_x_sums, x, work.pair_gate, n_ff,
-                          stream);
-  LaunchGroupedExpertGemv(up_exps, up_type, n_expert, n_ff, n_embd, work.counts,
-                          work.offsets, work.slots, pairs, top_k, work.act_x,
-                          work.act_x_scale, work.act_x_sums, x, work.pair_up, n_ff,
-                          stream);
+  LaunchRoutedMatrix(wmma, gate_exps, gate_type, n_expert, n_ff, n_embd, work.counts,
+                     work.offsets, work.slots, pairs, top_k, work.act_x,
+                     work.act_x_scale, work.act_x_sums, x, work.pair_gate, n_ff,
+                     kGateWmmaMinRows, stream);
+  LaunchRoutedMatrix(wmma, up_exps, up_type, n_expert, n_ff, n_embd, work.counts,
+                     work.offsets, work.slots, pairs, top_k, work.act_x,
+                     work.act_x_scale, work.act_x_sums, x, work.pair_up, n_ff,
+                     /*min_rows=*/1, stream);
   LaunchSilu(work.pair_gate, work.pair_gate, pairs * n_ff, stream);
   LaunchMulInto(work.pair_gate, work.pair_up, work.pair_gate, pairs * n_ff, stream);
   LaunchQuantizeActivationBatch(work.pair_gate, n_ff, pairs, work.act_pair,
                                 work.act_pair_scale, work.act_pair_sums, stream);
   // The down matmul's activation is per pair, so the slot index is the pair itself.
-  LaunchGroupedExpertGemv(down_exps, down_type, n_expert, n_embd, n_ff, work.counts,
-                          work.offsets, work.slots, pairs, /*divisor=*/1, work.act_pair,
-                          work.act_pair_scale, work.act_pair_sums, work.pair_gate,
-                          work.pair_down, n_embd, stream);
+  LaunchRoutedMatrix(wmma, down_exps, down_type, n_expert, n_embd, n_ff, work.counts,
+                     work.offsets, work.slots, pairs, /*divisor=*/1, work.act_pair,
+                     work.act_pair_scale, work.act_pair_sums, work.pair_gate,
+                     work.pair_down, n_embd, /*min_rows=*/1, stream);
   const dim3 grid(static_cast<unsigned>((n_embd + kThreads - 1) / kThreads),
                   static_cast<unsigned>(rows));
   MoeCombineGroupedKernel<<<grid, kThreads, 0, stream>>>(
       work.pair_down, weights, static_cast<int>(rows), static_cast<int>(top_k),
       static_cast<int>(n_embd), out);
   return true;
+}
+
+}  // namespace
+
+bool LaunchMoeGatherGrouped(const void* gate_exps, StorageType gate_type,
+                            const void* up_exps, StorageType up_type,
+                            const void* down_exps, StorageType down_type,
+                            std::size_t n_embd, std::size_t n_ff, const float* x,
+                            std::size_t rows, std::size_t top_k,
+                            const std::int32_t* ids, const float* weights,
+                            std::size_t n_expert, const MoeGroupedWorkspace& work,
+                            float* out, hipStream_t stream) {
+  return LaunchMoeGatherGroupedImpl(gate_exps, gate_type, up_exps, up_type, down_exps,
+                                    down_type, n_embd, n_ff, x, rows, top_k, ids,
+                                    weights, n_expert, work, out, /*wmma=*/false,
+                                    stream);
+}
+
+bool LaunchMoeGatherGroupedWmma(const void* gate_exps, StorageType gate_type,
+                                const void* up_exps, StorageType up_type,
+                                const void* down_exps, StorageType down_type,
+                                std::size_t n_embd, std::size_t n_ff, const float* x,
+                                std::size_t rows, std::size_t top_k,
+                                const std::int32_t* ids, const float* weights,
+                                std::size_t n_expert, const MoeGroupedWorkspace& work,
+                                float* out, hipStream_t stream) {
+  return LaunchMoeGatherGroupedImpl(gate_exps, gate_type, up_exps, up_type, down_exps,
+                                    down_type, n_embd, n_ff, x, rows, top_k, ids,
+                                    weights, n_expert, work, out, /*wmma=*/true,
+                                    stream);
 }
 
 }  // namespace gufo::ext::ling3_air::hip
