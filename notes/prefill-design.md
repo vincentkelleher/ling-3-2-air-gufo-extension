@@ -953,3 +953,90 @@ cumulate to at worst -80 and both e^{cum} and e^{-cum} stay inside fp32 (32 rows
 Now default (`LING3_KDA_CHUNKWISE=0` restores the row walk). Remaining pass at 11.0 s: MLA ~3.2 s,
 wide GEMM ~2.8 s, routed experts ~1.5 s, conv/epilogues/misc ~3.5 s. Next: tiled/flash MLA and a
 WMMA dense GEMM on the Q8_0 projections.
+
+## Tiled (flash-style) MLA chunk attention: 3.03x on the stage, 219.2 -> 268.4 tok/s (2026-11-29)
+
+`MlaChunkAttendKernel` ran one block per (row, head) and re-read every cache row once per
+query *and* once per head: ~216 GB of L2 traffic per MLA layer at pp2048, i.e. ~700 GB/s
+over the pass, which is what the 2.16 s stage actually spent its time on (660 GFLOPS of
+fp32, 4.5 % of the part's fp32 peak). `AbsorbQRowsKernel` was the same shape: one block per
+(row, head) with a 128-deep dot per thread, 80 GFLOPS, 0.89 s.
+
+`LaunchMlaTiledAttend` (`src/hip/attention.hip`, `LING3_MLA_TILED=1`) replaces both with one
+kernel: one block per (head, 16 query rows), 256 threads, key tiles of 16 in LDS.
+
+- **Query absorbed in the block.** 16 rows x 128 nope dims x `attn_k_b` are done by the
+  block itself (32 absorbed values per thread), and the rope half is copied next to them, so
+  the query tile has the cache's own 576-wide layout and `LaunchMlaAbsorbQRows` leaves the
+  path. The 36 KB tile buffer then becomes the key/value tile, and after the loop the
+  latent result, so one buffer serves all three.
+- **16x fewer cache reads.** A cache row is read once per 16 queries instead of once per
+  query, which is the whole point: the stage was bandwidth bound, not ALU bound.
+- **Online softmax**, running max/sum per row, accumulators rescaled by
+  `exp(m_old - m_new)` per tile; the causal mask is `key <= position0 + row` evaluated in the
+  tile, and rows of the last query tile that are entirely past their limit get probabilities
+  zeroed (the bug the len-2420 bench case caught: leaving them stale added the *previous*
+  tile's probabilities times the *current* tile's values, 7.0 absolute).
+- **Latent sum and value absorb fused**: the [16][512] latent goes to LDS only, and lane
+  `t/16` owns query row `t/16` and outputs `[(t%16)*8, +8)` of it.
+
+Thread map per block: absorb `(t/16, t%16)` owns 32 of 512 absorbed values of query row
+`t/16`; scores `(t/16, t%16)` owns the 36 query dims of one row and the 16 lanes of a group
+reduce the tile's 16 key scores with an xor butterfly; values `(t%128, t/128)` owns latent
+columns `[4*(t%128), +4)` of query rows `[8*(t/128), +8)` = 32 fp32 accumulators.
+
+**Standalone** (`tools/mla_bench.hip`, 256 rows x 32 heads, medians of 5, real config: 32
+heads, 512 latent + 64 rope, 128 value per head). Both sides are the whole stage — query
+absorb plus attention vs the fused tiled kernel:
+
+| cache | current | tiled | speedup | max abs | max rel |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 20.619 ms | **5.205 ms** | **3.96x** | 4.2e-06 | 1.3e-03 |
+| 2048 | 65.707 ms | **20.732 ms** | **3.17x** | 3.3e-06 | 1.0e-03 |
+| 2420 | 78.203 ms | **25.102 ms** | **3.12x** | 3.6e-06 | 7.5e-04 |
+
+The differences are the fp32 reordering plus the online softmax's own rounding, not a change
+of algorithm: 3.6e-06 absolute on the layer output (the relative figure is large only where
+the output itself is near zero).
+
+**In situ**, pp2048 fixture (2 420 rows, chunk 256, cold), interleaved same-binary A/B
+(`LING3_MLA_TIMING=1`, one event pair per layer, so neither path pays a per-row sync):
+
+| MLA stage | chunks | total ms/pass | ms/row |
+| --- | --- | --- | --- |
+| per-(row, head) `LaunchMlaAbsorbQRows` + `LaunchMlaChunkAttend` | 10 | 3 028.5 / 3 054.4 | 1.251 / 1.262 |
+| tiled `LaunchMlaTiledAttend` | 10 | **999.0 / 1 000.5** | **0.413** |
+
+**3.03x on the stage**, 2.03 s of an 11.0 s pass. End to end, all three pairs, same session:
+
+| prefill | run 1 | run 2 | run 3 | median |
+| --- | --- | --- | --- | --- |
+| tiled off | 219.51 | 219.41 | 219.11 | 219.41 (11.03 s/pass) |
+| tiled on | **268.44** | **268.49** | **268.35** | **268.44 (9.02 s/pass)** |
+
+Gates:
+
+| check | result |
+| --- | --- |
+| golden set (plain, arithmetic, tool-call, thinking-on), 24 greedy tokens | **4/4 token-identical**, tiled on and off |
+| decode `32 steps` in the same runs | 18.17-18.20 -> **18.17-18.18 tok/s** (unchanged; decode still runs the per-row path) |
+| `ctest -R '^ling3_air'` | **12/12 passed** |
+| operator suite | `mla chunk attention bit-identical 0`, `mla absorb rows bit-identical 0` — the old kernels are untouched, so the flag-off path is bit-for-bit what it was |
+| pp2048 median of 3, chunk 256 | **268.4 tok/s** (criterion: > 260) |
+
+**Why fp32 SIMT tiles and not `v_wmma_f32_16x16x16_f16`.** The approved direction was the
+matrix cores with the latent cache converted to fp16. That needs the wave32 f16 operand
+fragment map, which is *not* the iu8 map this tree measured (`kernels.hip` says so
+explicitly) and costs a probe plus a derivation before any kernel can be written; inside the
+timebox the register-blocked fp32 tiling was the version that could be finished and
+*verified*, and it keeps the cache in fp32 (3.6e-06 output drift instead of fp16's ~1e-03,
+which is what makes the 4/4 golden identity safe). The ALU headroom is still there —
+the inner loop runs ~0.5 LDS cycles per FMA with 36 query dims per score lane, so it is
+roughly half LDS-throughput bound, and a WMMA version would be worth re-measuring now that
+the traffic problem is gone.
+
+Left opt-in (`LING3_MLA_TILED=1`): 3.03x on its stage, 219.4 -> 268.4 tok/s end to end,
+golden 4/4, ctest green, decode untouched. Flipping the default is its own commit so a
+revert does not take the kernel with it (the KDA precedent). Next on this path: the wide
+chunk GEMM (~2.8 s of the 9.0 s pass) and the routed experts (~1.5 s); the MLA stage is now
+1.0 s.
