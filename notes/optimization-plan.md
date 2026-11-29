@@ -1000,6 +1000,93 @@ dense projection here is Q8_0, so one per-32 quantisation per norm covers all of
 ~0.09 s and ~7 000 of the pass's launches; the ~10 launches that remain per chunk are the MoE's
 per-256 expert quantisation, which is a different buffer and a different granularity.
 
+**Stage 2 root cause and the two stages turned on (measured 2026-11-29, GPU exclusive,
+`PRESWZ` on, chunk 1024, 2 420 rows = 1 024 + 1 024 + 256 + 116).**
+
+The operator suite now carries the **Q8_0 fold ladder** (`tests/operator_gpu_test.cpp`, 576x2560,
+batch 256): all five dense paths over the same random Q8_0 matrix and activation tile -- the 32-row
+wide dot, the 128- and 256-row tiles, the 8-row `LaunchGemm` and the per-row GEMV -- each against a
+double-precision fold of the *same* per-32-quantised activations, plus the 116-row partial tile that
+`LING3_GEMM_TAILS` owns. What it prints:
+
+| path (batch 256) | bit-differ from the wide dot | worst abs vs wide (max value 521) | vs double fold |
+| --- | --- | --- | --- |
+| 32-row wide dot | — | — | 6.2e-5 (`DotRow`'s own roundings) |
+| 8-row `LaunchGemm` | **0 of 147 456** | 0 | identical to the wide dot |
+| per-row GEMV | **0 of 147 456** | 0 | identical to the wide dot |
+| 128-row tile | 118 294 of 147 456 | 1.53e-4 = **2.9e-7 relative** (2-3 ulp) | 1.7e-4 |
+| 256-row tile | 118 294 of 147 456 | 1.53e-4 | 1.7e-4 |
+| 116-row partial tile | 53 689 of 66 816 | 1.53e-4 | 1.7e-4 |
+
+So the answer to the three-way question is **(b) summation order, and nothing else**:
+
+- **(c) is ruled out.** The prepared per-32 activation the tiles read is bit-identical to the
+  quantisation `DotRow<kQ8_0>` does inline, and the 8-row GEMM and the per-row GEMV are *bit-equal*
+  to the wide dot, which is the same integers through a different launcher.
+- **(a) is ruled out** on the single GEMM: the tile is within 2-3 ulp of the double-precision fold,
+  as the wide dot is (the `tile128/tile256 within ulp of the wide dot` checks now enforce
+  `<= 1e-6` of the matrix's largest value).
+- What is left is **(b), the *order* of the float fold.** A row's 80 per-32 group terms are summed
+  by the tile in one ascending chain (one lane owns the output element); the wide dot sums 32
+  lane-strided partials and reduces them with `DotRow`'s shuffle tree, and fp32 addition is not
+  associative. The tile's *per-group term* was also associated differently -- `(d * int32 sum) *
+  activation scale` where the wide dot does `(d * activation scale) * int32 sum` -- so that is now
+  the wide dot's association (`GemmVwmmaTileKernel`'s Q8_0 fold is
+  `fmaf(weight_scale * act_scale, int_sum, acc)`, the same instruction count as before; the
+  three-operation form that forces the wide dot's second rounding costs 18 % of the pass and was
+  rejected). Groups are all the tile and the wide dot can share; the order cannot be, short of an
+  exact accumulator in both.
+
+**Why the shipped numbers moved so much for 2.9e-7.** The model amplifies last-bit differences.
+`LING3_CHUNK_BLOCK` dumps of one 116-row chunk computed by the tile and by the wide dot (same rows,
+same weights, only the launcher differs) grow from 2.8e-5 relative at block 0 to 1.4e-2 at block 10
+to 0.5 at the end of the trunk; the KDA delta rule's chunkwise triangular solve and 40 attention/FFN
+blocks are the amplifier. The recorded "argmax 22.527 tile vs 23.089 wide" and "ppl +0.047" were
+therefore never an arithmetic error -- they are the amplification of a 2-3 ulp difference, which is
+also why the *sign* of the perplexity delta is a coin flip:
+
+| position, p1_real_1.txt | 158 | 393 | 487 | 722 | 863 | 957 | 1098 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| NLL, `TAILS=0` | 3.623 | 8.644 | 5.800 | 10.784 | 6.129 | 6.298 | 7.372 |
+| NLL, `TAILS=1` | 4.127 | 6.884 | 6.028 | 10.780 | 6.647 | 6.888 | 7.448 |
+
+Twelve positions up and twelve down, each by 0.1-1.8 nats, mean +0.066: the tile is not less
+accurate, it is the same arithmetic in a different order. Consequence for the gates: a *bit*-identical
+tile is not reachable with two different K orders, so the fold ladder gates the fold (integers,
+activation quantisation and per-group term must match, and the tile must stay inside a few ulp of
+both the wide dot and the double fold), and `golden 4/4` + the recorded top-5 are the acceptance the
+project already uses for last-bit changes.
+
+**Both stages are on by default** (`LING3_GEMM_TAILS`, `LING3_GEMM_256`; `=0` restores the previous
+behaviour):
+
+| measurement (pp2048, chunk 1024, preswz on, interleaved) | `TAILS=0` | `TAILS=1`, 128-row tile | **defaults (`TAILS=1` + 256)** |
+| --- | --- | --- | --- |
+| runs (tok/s) | 774.5 / 776.4 / 774.9 | 823.1 / 823.9 / 824.0 | 824.4 / 823.3 / 823.6 |
+| median | 774.9 | 823.9 (+6.3 %) | **823.6** |
+| per pass | 3.122 s | 2.939 s (-0.183 s) | 2.939 s |
+| chunk 1024, `GEMM_256` off | 765.0 (median of 3) | — | — |
+
+Note the 256-row tile is **neutral once the tails are predicated** (+1.2 % with `TAILS=0`: 774.3 vs
+765.0; 0.0 % with `TAILS=1`): the 116-row remainder runs a 256-row tile with 140 of its slices idle,
+which gives back what the four-slice bulk gains. It stays on because it is the better tile wherever a
+chunk is a whole number of 256-row tiles and costs nothing elsewhere; the earlier +1.7 %/+2.6 % for
+it was measured with the tail still on the wide GEMM.
+
+| gate | result |
+| --- | --- |
+| golden set, 24 tokens x 4 cases | **4/4 token-identical** |
+| top-5 logits, 2 420-row prefill | `TAILS=0` `678=21.982 1921=18.060 3544=16.712 2496=15.096 40=14.567`; defaults `678=22.100 3544=17.872 1921=17.412 2496=14.527 40=13.811` (both under the fold change above; the pre-fold build printed 22.651 / 22.527 for the same two) |
+| perplexity, positions 24 (chunked prefix) | `TAILS=0` 3.04395, `TAILS=1` 3.10962 (+0.0657, see the per-position table), `GEMM_128=0 GEMM_256=0` 2.99205; `TAILS=1` with `GEMM_256=0` vs `=1` delta **0.00000** |
+| `ctest -R '^ling3_air'` | **12/12 passed** |
+| decode, steps 16 | **26.05 / 26.05 tok/s**, unchanged |
+| operator suite | the fold ladder's five new checks pass; the suite's pre-existing failures (delta rule, router, moe gather, `gemm Q8_0` vs an unquantised double reference) are unchanged by this work and unrelated to the dense GEMM |
+
+Still open: `TAILS=1` costs one whole-tile launch on a sub-tile chunk remainder, so the 116-row
+remainder is the last per-chunk cost left (~0.02 s); and the amplification above means every further
+last-bit change in the dense GEMM will move this prompt's top-5 by O(0.1), so gates should stay
+`golden`, not logits.
+
 ### P3 — 32-row expert bucket tile + 2 048-row chunk
 
 **Expected: 1 150 → 1 300–1 450 tok/s (saves ~0.30–0.40 s).**
@@ -1170,7 +1257,9 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_EXPERT_DOT2` | on | `=0` scalar grouped dots |
 | `LING3_GEMM_WIDE` | on | `=0` 8-row GEMM tile |
 | `LING3_GEMM_128` | on | `=0` wide tile everywhere |
-| `LING3_GEMM_256` | **off** | opt-in 256-row dense tile (measured +0.9 %) |
+| `LING3_GEMM_TAILS` | on | `=0` sends a chunk's under-one-tile remainder back to the 32-row wide GEMM (+6.3 % when on) |
+| `LING3_GEMM_256` | on | `=0` keeps the 128-row dense tile (neutral with the tails on, +1.2 % without) |
+| `LING3_GEMM_PRESWZ` | on | `=0` stages the Q8_0 blocks in LDS instead of reading the SoA repack (bit-identical, +3.3 %) |
 | `LING3_GEMM_WMMA` | **off** | opt-in warp-per-16-col dense tile |
 | `LING3_KDA_CHUNKWISE` | on | `=0` row-sequential delta rule |
 | `LING3_KDA_ROW` | off | `=1` forces per-row KDA |

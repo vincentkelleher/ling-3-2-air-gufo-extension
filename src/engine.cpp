@@ -1886,22 +1886,22 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // wide GEMM. LING3_GEMM_128=0 restores the wide tile everywhere.
   const char* gemm_128_env = std::getenv("LING3_GEMM_128");
   const bool gemm_128 = !(gemm_128_env != nullptr && gemm_128_env[0] == '0');
-  // LING3_GEMM_256=1 widens that tile to 256 activation rows (sixteen 16-row slices over
-  // the same staged weight block, four live slices per lane over eight warps), so a weight
-  // block is read once per 256 tokens. Kept behind the knob until it is measured; the
-  // shapes it does not win keep the 128-row tile.
+  // LING3_GEMM_256=0 keeps the 128-row tile: the 256-row tile is sixteen 16-row slices over
+  // the same staged weight block, four live slices per lane over eight warps, so a weight
+  // block is read once per 256 tokens. Every row's value is the 128-row tile's (same
+  // accumulators, same fold), and the shapes it does not win keep the 128-row tile.
   const char* gemm_256_env = std::getenv("LING3_GEMM_256");
-  const bool gemm_256 = gemm_256_env != nullptr && gemm_256_env[0] == '1';
-  // LING3_GEMM_TAILS=1 runs a chunk's under-one-tile remainder through the tile as well: the
-  // kernel already predicates its rows and stores, so a partial tile is a clamped read and a
-  // dropped store, where the 32-row wide GEMM re-reads every weight block for those rows and
-  // pays the integer dot. Worth +7.6 % on pp2048 (822 vs 764 tok/s), but it moves the last
-  // rows of a chunk from the wide integer dot to the tile's per-32 matrix-core fold, and the
-  // two disagree by more than rounding (the same disagreement the 128-row tile has had since
-  // it landed: top-5 argmax 22.527 tiled vs 23.089 wide, golden 4/4 either way,
-  // perplexity +0.047 one way). Held off until that fold difference is localised.
+  const bool gemm_256 = !(gemm_256_env != nullptr && gemm_256_env[0] == '0');
+  // The chunk's under-one-tile remainder runs through the tile too (`LING3_GEMM_TAILS=0`
+  // restores the 32-row wide GEMM for it): the kernel already predicates its rows and its
+  // stores, so a partial tile is a clamped read and a dropped store, where the wide GEMM
+  // re-reads every weight block for those rows and pays the integer dot. Worth +6.3 % on
+  // pp2048 (823.6 vs 774.9 tok/s, medians of 3 in one session). It moves the last rows of
+  // a chunk from the wide dot to the tile, and the two folds agree to the summation order
+  // only -- see the Q8_0 fold ladder in tests/operator_gpu_test.cpp for the measured last
+  // bits.
   const char* gemm_tails_env = std::getenv("LING3_GEMM_TAILS");
-  const bool gemm_tails = gemm_tails_env != nullptr && gemm_tails_env[0] == '1';
+  const bool gemm_tails = !(gemm_tails_env != nullptr && gemm_tails_env[0] == '0');
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
