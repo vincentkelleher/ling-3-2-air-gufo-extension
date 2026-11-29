@@ -55,6 +55,19 @@ void LaunchDeltaRuleChunk(const float* q, const float* k, const float* v,
                           std::size_t qkv_stride, std::size_t g_stride,
                           std::size_t out_stride, hipStream_t stream);
 
+/// The chunked (flash-linear-attention) form of the chunk recurrence: the same result as
+/// `LaunchDeltaRuleChunk`, but the chunk is split into sub-chunks of 16 rows whose
+/// intra-sub-chunk coupling is solved with the UT transform and whose matmuls run over the
+/// whole 128x128 state in parallel, so the cost is no longer one dependent access chain per
+/// row. Same arguments as `LaunchDeltaRuleChunk`. `head_dim` must be 128 (the shared-memory
+/// budget and the 16-row sub-chunk's exponent bound are both derived from it); every thread
+/// owns one state column.
+void LaunchDeltaRuleChunkwise(const float* q, const float* k, const float* v,
+                              const float* g, const float* beta, float* state, float* out,
+                              std::size_t heads, std::size_t head_dim, std::size_t rows,
+                              std::size_t qkv_stride, std::size_t g_stride,
+                              std::size_t out_stride, hipStream_t stream);
+
 void LaunchDeltaRuleStep(const float* q, const float* k, const float* v,
                          const float* g, const float* beta, float* state,
                          float* out, std::size_t heads, std::size_t head_dim,

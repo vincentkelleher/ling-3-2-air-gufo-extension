@@ -237,6 +237,182 @@ __global__ void DeltaRuleChunkKernel(const float* q, const float* k, const float
   }
 }
 
+/// The chunked (flash-linear-attention) form of the delta rule for a whole chunk.
+///
+/// `DeltaRuleChunkKernel` walks the chunk's rows in order, so its cost is the dependency
+/// latency of 2 x head_dim dependent global accesses per row. This kernel reorders the same
+/// recurrence into matmuls over sub-chunks of `kSub` rows: one block per head, thread j owns
+/// state column j, and the sub-chunk's coupling is carried by two small Gram matrices instead
+/// of by the row order.
+///
+/// With `cum_r[i]` the decay cumulated inside the sub-chunk and `M` the state at its start:
+///   kn[r][i] = k_r[i] e^{-cum_r[i]}      kc[r][i] = k_r[i] e^{cum_r[i]}
+///   qc[r][i] = q_r[i] e^{cum_r[i]}
+///   A[s][u]  = kn[u] . kc[s]   (u < s)   strictly lower part of the UT transform
+///   B[t][u]  = qc[t] . kn[u]   (u <= t)
+///   delta[s] = beta_s (v_s - M kc[s] - sum_{u<s} A[s][u] delta[u])
+///   o[t]     = (M qc[t] + sum_{u<=t} B[t][u] delta[u]) / sqrt(D)
+///   M[j][i] += e^{cum_last[i]} sum_u kn[u][i] delta[u][j]
+/// which is the per-token recursion with the intra-sub-chunk part solved in closed form and
+/// the inter-sub-chunk part taken from the carried state. The forward substitution for delta
+/// is the only sequential step left, and it is `kSub` deep.
+///
+/// `kSub = 16` is a numeric constraint, not a tuning choice: the model's gate is
+/// `sigmoid(x) * kda.gate_lower_bound` with the bound at -5, so 16 rows cumulate to at worst
+/// -80 and both `e^{cum}` and `e^{-cum}` stay inside fp32 (|exponent| < 88). At 32 rows the
+/// worst case is -160 and `e^{-cum}` overflows, which is why the chunk is not split wider.
+__global__ void DeltaRuleChunkwiseKernel(const float* q, const float* k, const float* v,
+                                         const float* g, const float* beta, float* state,
+                                         float* out, int heads, int head_dim, int rows,
+                                         int qkv_stride, int g_stride, int out_stride) {
+  constexpr int kSub = 16;
+  const int head = blockIdx.x;
+  const int j = threadIdx.x;  // state column, one thread per column
+  const int dim = head_dim;
+  const std::size_t head_base = static_cast<std::size_t>(head) * dim;
+  const auto at = [&](int i) {
+    return state + (head_base + static_cast<std::size_t>(i)) * dim + j;
+  };
+  const float inv_sqrt = 1.0f / sqrtf(static_cast<float>(dim));
+  extern __shared__ float shared[];
+  // The three scaled copies of the sub-chunk are stored transposed (i-major) so a thread
+  // reads all 16 rows of one i with four aligned float4 loads.
+  float* kn_t = shared;                          // [dim][kSub]  k e^{-cum}
+  float* kc_t = kn_t + dim * kSub;               // [dim][kSub]  k e^{cum}
+  float* qc_t = kc_t + dim * kSub;               // [dim][kSub]  q e^{cum}
+  float* a_ut = qc_t + dim * kSub;               // [kSub][kSub]
+  float* b_ut = a_ut + kSub * kSub;              // [kSub][kSub]
+  float* delta = b_ut + kSub * kSub;             // [kSub][dim]
+  float* scale = delta + kSub * dim;             // [dim]  e^{cum_last}
+  float* dot = scale + dim;                      // [kSub][dim]  M kc[s], then delta
+
+  for (int r0 = 0; r0 < rows; r0 += kSub) {
+    const int nrows = (rows - r0 < kSub) ? (rows - r0) : kSub;
+    // One thread per state column computes the cumulated decay of that column and writes the
+    // three scaled copies of the sub-chunk's rows.
+    float cum = 0.0f;
+    for (int r = 0; r < nrows; ++r) {
+      const std::size_t row = static_cast<std::size_t>(r0 + r);
+      cum += g[row * g_stride + head_base + j];
+      const float up = expf(cum);
+      const float down = expf(-cum);
+      const std::size_t qkv = row * qkv_stride + head_base;
+      const float kk = k[qkv + j];
+      kn_t[j * kSub + r] = kk * down;
+      kc_t[j * kSub + r] = kk * up;
+      qc_t[j * kSub + r] = q[qkv + j] * up;
+    }
+    scale[j] = expf(cum);
+    // A tail shorter than kSub contributes nothing; zero it so the state update below never
+    // multiplies a stale shared value by an unused delta.
+    for (int r = nrows; r < kSub; ++r) {
+      kn_t[j * kSub + r] = 0.0f;
+      kc_t[j * kSub + r] = 0.0f;
+      qc_t[j * kSub + r] = 0.0f;
+    }
+    __syncthreads();
+
+    // dot[s][j] = sum_i M[j][i] kc[s][i]: the sub-chunk's keys against the carried state.
+    float acc[kSub];
+#pragma unroll
+    for (int s = 0; s < kSub; ++s) acc[s] = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+      const float cell = *at(i);
+      const float4 a0 = *reinterpret_cast<const float4*>(kc_t + i * kSub);
+      const float4 a1 = *reinterpret_cast<const float4*>(kc_t + i * kSub + 4);
+      const float4 a2 = *reinterpret_cast<const float4*>(kc_t + i * kSub + 8);
+      const float4 a3 = *reinterpret_cast<const float4*>(kc_t + i * kSub + 12);
+      acc[0] += cell * a0.x; acc[1] += cell * a0.y;
+      acc[2] += cell * a0.z; acc[3] += cell * a0.w;
+      acc[4] += cell * a1.x; acc[5] += cell * a1.y;
+      acc[6] += cell * a1.z; acc[7] += cell * a1.w;
+      acc[8] += cell * a2.x; acc[9] += cell * a2.y;
+      acc[10] += cell * a2.z; acc[11] += cell * a2.w;
+      acc[12] += cell * a3.x; acc[13] += cell * a3.y;
+      acc[14] += cell * a3.z; acc[15] += cell * a3.w;
+    }
+#pragma unroll
+    for (int s = 0; s < kSub; ++s) dot[s * dim + j] = acc[s];
+    __syncthreads();
+
+    // Thread t covers row s = t / (kSub / 2) and the pair of columns u = t % 8, t % 8 + 8:
+    // A[s][u] = kn[u] . kc[s] (u < s) and B[t][u] = qc[t] . kn[u] (u <= t).
+    {
+      const int s = threadIdx.x / (kSub / 2);
+      const int u0 = threadIdx.x % (kSub / 2);
+      float lower[2] = {0.0f, 0.0f};
+      float upper[2] = {0.0f, 0.0f};
+      for (int i = 0; i < dim; ++i) {
+        const float qc = qc_t[i * kSub + s];
+        const float kc = kc_t[i * kSub + s];
+        const float kn0 = kn_t[i * kSub + u0];
+        const float kn1 = kn_t[i * kSub + u0 + kSub / 2];
+        lower[0] += kn0 * kc;
+        lower[1] += kn1 * kc;
+        upper[0] += qc * kn0;
+        upper[1] += qc * kn1;
+      }
+      if (u0 < s) a_ut[s * kSub + u0] = lower[0];
+      if (u0 + kSub / 2 < s) a_ut[s * kSub + u0 + kSub / 2] = lower[1];
+      if (u0 <= s) b_ut[s * kSub + u0] = upper[0];
+      if (u0 + kSub / 2 <= s) b_ut[s * kSub + u0 + kSub / 2] = upper[1];
+    }
+    __syncthreads();
+
+    // Forward substitution for the UT transform: one step per row of the sub-chunk, every
+    // state column in parallel. Row s reads only delta[u] for u < s, which this thread wrote.
+    for (int s = 0; s < nrows; ++s) {
+      float sum = dot[s * dim + j];
+      for (int u = 0; u < s; ++u) sum += a_ut[s * kSub + u] * delta[u * dim + j];
+      const float beta_row = beta[static_cast<std::size_t>(r0 + s) * heads + head];
+      const std::size_t qkv = static_cast<std::size_t>(r0 + s) * qkv_stride + head_base;
+      delta[s * dim + j] = (v[qkv + j] - sum) * beta_row;
+    }
+    __syncthreads();
+
+    // Output and state update in one pass: the cell is read for the inter-sub-chunk term
+    // before the updated value is written back.
+    float dcol[kSub];
+#pragma unroll
+    for (int u = 0; u < kSub; ++u) dcol[u] = delta[u * dim + j];
+    float acc2[kSub];
+#pragma unroll
+    for (int t = 0; t < kSub; ++t) acc2[t] = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+      float* cell = at(i);
+      const float m = *cell;
+      const float4 c0 = *reinterpret_cast<const float4*>(qc_t + i * kSub);
+      const float4 c1 = *reinterpret_cast<const float4*>(qc_t + i * kSub + 4);
+      const float4 c2 = *reinterpret_cast<const float4*>(qc_t + i * kSub + 8);
+      const float4 c3 = *reinterpret_cast<const float4*>(qc_t + i * kSub + 12);
+      const float4 n0 = *reinterpret_cast<const float4*>(kn_t + i * kSub);
+      const float4 n1 = *reinterpret_cast<const float4*>(kn_t + i * kSub + 4);
+      const float4 n2 = *reinterpret_cast<const float4*>(kn_t + i * kSub + 8);
+      const float4 n3 = *reinterpret_cast<const float4*>(kn_t + i * kSub + 12);
+      acc2[0] += m * c0.x; acc2[1] += m * c0.y;
+      acc2[2] += m * c0.z; acc2[3] += m * c0.w;
+      acc2[4] += m * c1.x; acc2[5] += m * c1.y;
+      acc2[6] += m * c1.z; acc2[7] += m * c1.w;
+      acc2[8] += m * c2.x; acc2[9] += m * c2.y;
+      acc2[10] += m * c2.z; acc2[11] += m * c2.w;
+      acc2[12] += m * c3.x; acc2[13] += m * c3.y;
+      acc2[14] += m * c3.z; acc2[15] += m * c3.w;
+      float update = 0.0f;
+      update += n0.x * dcol[0] + n0.y * dcol[1] + n0.z * dcol[2] + n0.w * dcol[3];
+      update += n1.x * dcol[4] + n1.y * dcol[5] + n1.z * dcol[6] + n1.w * dcol[7];
+      update += n2.x * dcol[8] + n2.y * dcol[9] + n2.z * dcol[10] + n2.w * dcol[11];
+      update += n3.x * dcol[12] + n3.y * dcol[13] + n3.z * dcol[14] + n3.w * dcol[15];
+      *cell = (m + update) * scale[i];
+    }
+    for (int t = 0; t < nrows; ++t) {
+      float sum = acc2[t];
+      for (int u = 0; u <= t; ++u) sum += b_ut[t * kSub + u] * dcol[u];
+      out[static_cast<std::size_t>(r0 + t) * out_stride + head_base + j] = sum * inv_sqrt;
+    }
+    __syncthreads();
+  }
+}
+
 __global__ void ArgmaxKernel(const float* x, int count, std::int32_t* result) {
   // Phase 1: each thread's best over its stride, reduced within the warp and
   // then across warps. Ties resolve to the lower index (deterministic).
@@ -349,6 +525,25 @@ void LaunchDeltaRuleChunk(const float* q, const float* k, const float* v,
                                    static_cast<int>(heads), static_cast<int>(head_dim),
                                    static_cast<int>(rows), static_cast<int>(qkv_stride),
                                    static_cast<int>(g_stride), static_cast<int>(out_stride));
+}
+
+void LaunchDeltaRuleChunkwise(const float* q, const float* k, const float* v,
+                              const float* g, const float* beta, float* state, float* out,
+                              std::size_t heads, std::size_t head_dim, std::size_t rows,
+                              std::size_t qkv_stride, std::size_t g_stride,
+                              std::size_t out_stride, hipStream_t stream) {
+  constexpr int kSub = 16;
+  // kn_t, kc_t, qc_t ([dim][kSub] each), a_ut, b_ut ([kSub][kSub]), delta ([kSub][dim]),
+  // scale ([dim]) and dot ([kSub][dim]).
+  const std::size_t shared =
+      (3 * head_dim * kSub + 2 * kSub * kSub + kSub * head_dim + head_dim +
+       kSub * head_dim) * sizeof(float);
+  DeltaRuleChunkwiseKernel<<<static_cast<int>(heads), static_cast<int>(head_dim), shared,
+                             stream>>>(q, k, v, g, beta, state, out,
+                                       static_cast<int>(heads), static_cast<int>(head_dim),
+                                       static_cast<int>(rows), static_cast<int>(qkv_stride),
+                                       static_cast<int>(g_stride),
+                                       static_cast<int>(out_stride));
 }
 
 void LaunchArgmax(const float* x, std::size_t count, std::int32_t* result,

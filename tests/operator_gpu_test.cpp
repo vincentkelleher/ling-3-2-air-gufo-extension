@@ -651,9 +651,113 @@ int main() {
       hipEventDestroy(a);
       hipEventDestroy(b);
     }
+    // The chunked (UT-transform) form against the same per-token reference, with the model's
+    // real gate range: g = sigmoid(x) * -5, so 16 rows cumulate to at most -80 and the
+    // sub-chunk's e^{+-cum} scaling stays inside fp32. This is the hard case for the
+    // reordering (32-row sub-chunks would overflow e^{-cum}); the row order is preserved by
+    // the substitution, so the two forms must agree to fp32 noise, not bitwise.
+    for (auto& value : g) value = -5.0f / (1.0f + std::exp(1.5f * dist(rng)));
+    HIP_CHECK(hipMemcpy(dg, g.data(), g.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ds_step, state.data(), state.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ds_chunk, state.data(), state.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    for (int row = 0; row < rows; ++row) {
+      const std::size_t at = static_cast<std::size_t>(row) * qkv_stride;
+      hipk::LaunchDeltaRuleStep(dq + at, dk + at, dv + at, dg + at,
+                                db + static_cast<std::size_t>(row) * heads, ds_step,
+                                dy_step + at, heads, dim, 0);
+    }
+    hipk::LaunchDeltaRuleChunkwise(dq, dk, dv, dg, db, ds_chunk, dy_chunk, heads, dim, rows,
+                                   qkv_stride, qkv_stride, qkv_stride, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(out_step.data(), dy_step, out_step.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(out_chunk.data(), dy_chunk, out_chunk.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(state_step.data(), ds_step, state_step.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(state_chunk.data(), ds_chunk, state_chunk.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double chunkwise_out = 0.0, chunkwise_state = 0.0, chunkwise_state_ref = 0.0;
+    for (std::size_t i = 0; i < out_step.size(); ++i) {
+      chunkwise_out = std::max(chunkwise_out,
+                               std::fabs(static_cast<double>(out_chunk[i]) - out_step[i]));
+    }
+    for (std::size_t i = 0; i < state_step.size(); ++i) {
+      chunkwise_state = std::max(chunkwise_state,
+                                 std::fabs(static_cast<double>(state_chunk[i]) - state_step[i]));
+      chunkwise_state_ref = std::max(chunkwise_state_ref,
+                                     std::fabs(static_cast<double>(state_step[i])));
+    }
+    // 1e-5 absolute is the delta-rule tolerance the operator suite already uses for the
+    // single-step form against the host reference; the state here is O(1) per element.
+    Check(chunkwise_out <= 1e-5, "delta chunkwise vs step out", chunkwise_out, 1e-5);
+    Check(chunkwise_state <= 1e-5, "delta chunkwise vs step state", chunkwise_state, 1e-5);
+    std::printf("delta chunkwise: out %.2e state %.2e (state max %.2f)\n", chunkwise_out,
+                chunkwise_state, chunkwise_state_ref);
+
     HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dk)); HIP_CHECK(hipFree(dv));
     HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(db)); HIP_CHECK(hipFree(ds_step));
     HIP_CHECK(hipFree(ds_chunk)); HIP_CHECK(hipFree(dy_step)); HIP_CHECK(hipFree(dy_chunk));
+  }
+
+  // The chunked delta rule, timed at the shipped chunk width (256 rows) as well.
+  {
+    const int heads = 32, dim = 128, rows = 256;
+    const std::size_t state_count = static_cast<std::size_t>(heads) * dim * dim;
+    const std::size_t qkv_stride = static_cast<std::size_t>(heads) * dim;
+    std::vector<float> q(rows * qkv_stride), k(rows * qkv_stride), v(rows * qkv_stride),
+        g(rows * qkv_stride), beta(rows * heads), state(state_count, 0.0f);
+    for (auto& value : q) value = dist(rng);
+    for (auto& value : k) value = dist(rng);
+    for (auto& value : v) value = dist(rng);
+    for (auto& value : g) value = -5.0f / (1.0f + std::exp(1.5f * dist(rng)));
+    for (auto& value : beta) value = 0.5f + 0.5f * std::fabs(dist(rng));
+    float *dq, *dk, *dv, *dg, *db, *ds, *dy;
+    HIP_CHECK(hipMalloc(&dq, q.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dk, k.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dv, v.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dg, g.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&db, beta.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&ds, state.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy, q.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dq, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dk, k.data(), k.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dv, v.data(), v.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dg, g.data(), g.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(db, beta.data(), beta.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ds, state.data(), state.size() * sizeof(float), hipMemcpyHostToDevice));
+    const int reps = 20;
+    for (const bool chunkwise : {false, true}) {
+      hipEvent_t a, b;
+      hipEventCreate(&a);
+      hipEventCreate(&b);
+      const auto launch = [&]() {
+        if (chunkwise) {
+          hipk::LaunchDeltaRuleChunkwise(dq, dk, dv, dg, db, ds, dy, heads, dim, rows,
+                                         qkv_stride, qkv_stride, qkv_stride, 0);
+        } else {
+          hipk::LaunchDeltaRuleChunk(dq, dk, dv, dg, db, ds, dy, heads, dim, rows,
+                                     qkv_stride, qkv_stride, qkv_stride, 0);
+        }
+      };
+      launch();
+      HIP_CHECK(hipDeviceSynchronize());
+      hipEventRecord(a);
+      for (int r = 0; r < reps; ++r) launch();
+      hipEventRecord(b);
+      HIP_CHECK(hipEventSynchronize(b));
+      float ms = 0.0f;
+      hipEventElapsedTime(&ms, a, b);
+      std::printf("delta bench: %s -> %.3f ms per 256-row chunk\n",
+                  chunkwise ? "chunkwise" : "row-seq  ", ms / reps);
+      hipEventDestroy(a);
+      hipEventDestroy(b);
+    }
+    HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dk)); HIP_CHECK(hipFree(dv));
+    HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(db)); HIP_CHECK(hipFree(ds));
+    HIP_CHECK(hipFree(dy));
   }
 
   // MLA: absorb, scores, softmax, latent sum, value absorb and gate.

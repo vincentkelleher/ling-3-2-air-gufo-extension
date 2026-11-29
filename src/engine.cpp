@@ -1588,10 +1588,22 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                            m.kchg_beta + static_cast<std::size_t>(i) * heads, heads,
                            stream);
       }
-      hip::LaunchDeltaRuleChunk(m.kchg_q, m.kchg_k, m.kchg_v, m.kchg_gate, m.kchg_beta,
-                                m.delta_state[il], m.kchg_out, heads, kda_dim,
-                                static_cast<std::size_t>(M), kda_inner, kda_inner,
-                                kda_inner, stream);
+      // Chunked delta rule (sub-chunks of 16 rows, UT transform, matmuls over the state)
+      // instead of the row-sequential walk: 11x on the stage standalone
+      // (`tools/kda_bench.hip`), same maths reordered. Opt-in until measured in situ and
+      // until the golden set is re-run; the row-sequential kernel stays the default.
+      const char* kda_chunkwise_env = std::getenv("LING3_KDA_CHUNKWISE");
+      if (kda_chunkwise_env != nullptr && kda_chunkwise_env[0] == '1' && kda_dim == 128) {
+        hip::LaunchDeltaRuleChunkwise(m.kchg_q, m.kchg_k, m.kchg_v, m.kchg_gate,
+                                      m.kchg_beta, m.delta_state[il], m.kchg_out, heads,
+                                      kda_dim, static_cast<std::size_t>(M), kda_inner,
+                                      kda_inner, kda_inner, stream);
+      } else {
+        hip::LaunchDeltaRuleChunk(m.kchg_q, m.kchg_k, m.kchg_v, m.kchg_gate, m.kchg_beta,
+                                  m.delta_state[il], m.kchg_out, heads, kda_dim,
+                                  static_cast<std::size_t>(M), kda_inner, kda_inner,
+                                  kda_inner, stream);
+      }
       // Same maths as the per-row loop, but two launches for the whole chunk: the output-gate
       // normalisation is per head, so it is a (rows x heads) batch, and the sigmoid gate is
       // elementwise over all rows. The copy into `bgated` goes away with it.
