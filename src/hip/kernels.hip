@@ -1405,6 +1405,7 @@ __global__ void GemmDotRowKernel(const std::uint8_t* weights, const float* x, fl
 // one global load round per chunk.
 constexpr int kF32WideTokens = 32;   // tokens per tile (= kGemmWideBatch)
 constexpr int kF32WideWarps = 8;     // output rows per block
+static_assert(kF32WideTokens == kGemmWideBatch, "one tile per wide GEMM slice");
 
 __global__ void GemmDotRowWideF32Kernel(const float* weights, const float* x, float* y,
                                         int rows, int cols, int x_stride, int y_stride) {
@@ -2229,9 +2230,9 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
   // F32 reads its activations straight from the token tile (nothing to prepare), so the
   // wide tile covers any width for it; the quantized types need whole 256-code groups.
   const bool wide_type = type == kQ4K || type == kQ6K || type == kQ8_0 || type == kF32;
-  const bool staged_type = type != kF32;
-  if (!wide_type || (staged_type && (cols > static_cast<std::size_t>(kPreparedCols) ||
-                                     cols % 256 != 0))) {
+  const bool quantized_type = type != kF32;
+  if (!wide_type ||
+      (quantized_type && (cols > static_cast<std::size_t>(kPreparedCols) || cols % 256 != 0))) {
     LaunchGemm(weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride,
                stream);
     return;
