@@ -1110,6 +1110,14 @@ __device__ int g_gemm_sum[kGemmTileBatch * (kPreparedCols / 32)];
 #include "src/hip/wmma_iu8.hip"
 #include "src/hip/gemm_wmma.hip"
 
+// The routed expert kernel's `__launch_bounds__` occupancy hint (blocks per CU). The
+// hint is not an occupancy lever (it lowers residency from 32 to 24 waves per CU) but
+// a register-allocation one: it caps the allocation at 256 VGPRs and removes the
+// 12-28 B of scratch, which is what puts enough of a lane's weight staging loads in
+// flight to stop the 128 B lines being re-fetched from DRAM. Measured 1.10-1.25x on
+// the stage with bitwise-identical output; 2, 3 and 4 blocks per CU land within 1 %.
+constexpr int kExpertWmmaMinBlocks = 2;
+
 /// One bucket's rows through the tiled GEMM: Y[pair][n] = sum_k A[row][k] *
 /// W[expert][n][k], int8 x int8 -> int32 matrix cores with the prepared dot's
 /// per-(block, group) float scaling. Weights are addressed column (output row)
@@ -1118,19 +1126,22 @@ __device__ int g_gemm_sum[kGemmTileBatch * (kPreparedCols / 32)];
 /// buckets with `count >= min_rows` are handled here, so a matrix that loses on
 /// small buckets (the Q4_K gate below 6 rows) can keep the dot for those.
 /// Buckets wider than one 16-row tile loop over row tiles and re-stage the
-/// weight tiles per tile (the bench's flat-up-to-16-rows result).
+/// weight tiles per tile (the bench's flat-up-to-16-rows result). The launch bound
+/// (`kExpertWmmaMinBlocks`) is part of the kernel: it is what fixes the stage's
+/// memory-level parallelism, not an occupancy hint.
 template <int QT>
-__global__ void GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
-                                            const std::int32_t* counts,
-                                            const std::int32_t* offsets,
-                                            const std::int32_t* pair_slots,
-                                            int experts, int out_rows, int cols,
-                                            int row_bytes, int pairs, int divisor,
-                                            int max_rows, int min_rows,
-                                            const std::int8_t* q, const float* scales,
-                                            const int* sums, const std::int8_t* q32,
-                                            const float* scales32, float* y,
-                                            int y_stride) {
+__global__ void __launch_bounds__(kWmmaThreads, kExpertWmmaMinBlocks)
+GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
+                            const std::int32_t* counts,
+                            const std::int32_t* offsets,
+                            const std::int32_t* pair_slots,
+                            int experts, int out_rows, int cols,
+                            int row_bytes, int pairs, int divisor,
+                            int max_rows, int min_rows,
+                            const std::int8_t* q, const float* scales,
+                            const int* sums, const std::int8_t* q32,
+                            const float* scales32, float* y,
+                            int y_stride) {
   constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
                          : QT == kQ5K ? sizeof(BlockQ5K)
                          : QT == kQ8_0 ? 8 * sizeof(BlockQ8_0)  // one 256-code group
