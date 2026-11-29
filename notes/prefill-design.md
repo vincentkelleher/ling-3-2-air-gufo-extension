@@ -1065,3 +1065,92 @@ not carry over.
 Now default (`LING3_MLA_TILED=0` restores the per-row path). Remaining pass at 8.9 s: wide GEMM
 ~2.8 s, routed experts ~1.5 s, conv/epilogues/quant ~2.5 s, KDA ~0.3 s. Next: the dense GEMM on the
 int8 tile (Q8_0 projections, the same weight reuse the expert path got).
+
+## Tiled MLA at 32 query rows per block: 1.66x on the stage, 553 -> 608 tok/s (2026-11-29)
+
+The tiled kernel reads a cache row once per 16 queries and the stage is still L2-bandwidth
+bound, so the same kernel now runs with 32 query rows per block (`LING3_MLA_TILED32=1`,
+`MlaTiled32AttendKernel`): a cache row is fetched once per 32 queries, half the traffic.
+
+The extra rows are carried by **doubling the threads to 512, not by widening the per-thread
+tiles**: the block is two 16-row query groups, and both score the same 16-key LDS tile. The
+per-thread register budget is therefore the 16-row kernel's exactly — 36 query dims
+(`qreg`) plus 32 latent accumulators (`acc[8][4]`) — and no lane spills. Thread map, one
+block = head x 32 queries x 512 threads:
+
+- **absorb**: `(r = t/32, ci = t%32)` owns 16 of the 512 absorbed values of query row `r`,
+  run one 16-row group at a time: the absorbed query the block needs in shared memory is 576
+  wide, and 32 rows of it would be 72 KB. Two 36 KB stagings, each followed by the group's
+  lanes taking their own 36 dims into registers, keep the block at 46 KB.
+- **scores**: `(r = t/16, c = t%16)` owns the 36 query dims of row `r`, so the 16 lanes of a
+  group reduce the tile's 16 key scores with the xor butterfly, exactly as before.
+- **values**: `(i4 = t%128, qg = t/128)` owns latent columns `[4*i4, +4)` of query rows
+  `[8*qg, +8)` — `qg` now spans 0..3 for the 32 rows, so the accumulators are unchanged.
+- **online softmax**: one lane per query row for 32 rows; each row's mask limit, running
+  max/sum and rescale are the 16-row kernel's, and the key tiles are walked in the same
+  order, so every row's accumulation order is unchanged.
+- **normalise + value absorb**: the 32-row latent result (64 KB) does not fit the 46 KB
+  buffer, so it runs one 16-row group at a time — the group's accumulator lanes write 16
+  rows of latent into the tile, and that half of the block reads it back for the `[8]`-output
+  dot it already owns. Same dot, same order.
+
+Because no arithmetic changed, only how many queries share a fetch, **the output is
+bit-identical to the 16-row tiled kernel** (measured drift 0 over 512 rows x 32 heads x 128
+outputs, and asserted in the operator suite).
+
+**Resources** (`hipcc -O3 --offload-arch=gfx1151 -Rpass-analysis=kernel-resource-usage`):
+
+| kernel | VGPR | SGPR | scratch | spills | waves/SIMD | LDS/block |
+| --- | --- | --- | --- | --- | --- | --- |
+| `MlaTiledAttendKernel` (16 rows, 256 thr) | 154 | 46 | 0 | 0 | 9 | 46 272 B |
+| `MlaTiled32AttendKernel` (32 rows, 512 thr) | **151** | 46 | **0** | **0** | **9** | 47 488 B |
+
+The 32-row block neither spills nor loses occupancy: 47 488 B of dynamic LDS stays under the
+48 KB default, and 512 threads at 151 VGPRs is the same 9 waves/SIMD as 256 threads at 154.
+
+**Standalone** (`tools/mla_bench.hip`, 512 rows x 32 heads, medians of 3 x 5 reps, two
+independent runs; both tiled kernels also absorb the query, so each column is the whole
+stage):
+
+| cache | current (ms) | tiled16 (ms) | tiled32 (ms) | tiled32 vs current | tiled32 vs tiled16 | max abs vs current |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 | 35.08 / 32.39 | 8.03 / 8.16 | **5.14 / 5.22** | **6.82x / 6.21x** | 1.56x | 5.05e-06 |
+| 2048 | 118.10 / 117.22 | 39.62 / 39.52 | **22.57 / 22.54** | **5.23x / 5.20x** | 1.75x | 3.70e-06 |
+| 2420 | 145.21 / 145.08 | 47.87 / 47.74 | **27.04 / 27.06** | **5.37x / 5.36x** | 1.77x | 4.41e-06 |
+
+The 16 -> 32 step is 1.56x on the shortest cache and 1.75-1.77x on the two long ones: at 512
+keys the block is still paying fixed costs (query absorb, the two stagings, the prologue),
+and from 2048 keys the halved fetch dominates. `tiled32 vs tiled16` drift is `0.00e+00` on
+all three.
+
+**In situ**, pp2048 fixture (2 420 rows, chunk **512**), interleaved same-binary A/B with one
+event pair per layer (`LING3_MLA_TIMING=1`), two rounds:
+
+| MLA stage | chunks | total ms/pass | ms/row |
+| --- | --- | --- | --- |
+| tiled16 | 5 | 955.6 / 951.7 | 0.395 / 0.393 |
+| **tiled32** | 5 | **576.4 / 580.0** | **0.238 / 0.240** |
+
+**1.66x on the stage** (379 ms of the 4.35 s pass), and the stage's share of the pass drops
+from 22 % to 15 %. End to end, three interleaved pairs at chunk 512:
+
+| prefill | run 1 | run 2 | run 3 | median |
+| --- | --- | --- | --- | --- |
+| tiled16 | 552.72 | 553.57 | 552.70 | 552.72 (4.38 s/pass) |
+| **tiled32** | **607.91** | **607.16** | **607.50** | **607.50 (3.98 s/pass)** |
+
+Gates:
+
+| check | result |
+| --- | --- |
+| golden set (plain, arithmetic, tool-call, thinking-on), 24 greedy tokens | **4/4 token-identical**, knob on and off |
+| decode, 32 steps, no prefill env | 19.40 / 19.41 / 19.43 tok/s (band 19.3-19.5); long-context decode inside the pp runs 18.14-18.17 for both paths |
+| `ctest -R '^ling3_air'` | **12/12 passed** (the same 8 fixture-dependent skips as before) |
+| operator suite | `mla tiled16 attend max abs 5.07e-07`, `mla tiled32 attend max abs 5.07e-07`, `mla tiled32 identical to tiled16 0`; the 7 unrelated failures (delta rule, router, moe gather, gemm Q8_0, grouped wmma) are identical at base `6f18ce1` |
+| pp2048 median of 3, chunk 512 | **607.5 tok/s** (criterion: > 590) |
+| MLA stage, in situ | **1.66x** (criterion: >= 1.4x) |
+
+Left opt-in (`LING3_MLA_TILED32=1`, the 16-row kernel stays the default and `LING3_MLA_TILED=0`
+still selects the per-row path): 1.66x on its stage, 553 -> 608 tok/s end to end, golden 4/4,
+ctest green, decode untouched. Remaining pass at 4.0 s: wide GEMM ~2.4 s, routed experts
+~1.2 s, MLA ~0.58 s, conv/epilogues/quant ~0.8 s. Flipping the default is its own commit.

@@ -1094,6 +1094,90 @@ int main() {
     HIP_CHECK(hipFree(dqa)); HIP_CHECK(hipFree(dqa_rows)); HIP_CHECK(hipFree(dout));
   }
 
+  // MLA tiled attention: the 16-row and 32-row block kernels (`LING3_MLA_TILED`,
+  // `LING3_MLA_TILED32`) must reproduce the per-row pipeline to fp32 noise, and the 32-row
+  // form the 16-row one exactly -- a row is scored, softmaxed and accumulated in the same
+  // order and over the same key tiles either way, only the cache fetch is shared by 32
+  // queries instead of 16. 40 rows over a non-zero position span two query tiles, so the
+  // second block is a partial tile and rows past their causal limit must contribute
+  // nothing.
+  {
+    const int heads = 2, rows = 40, position0 = 5;
+    const int len = position0 + rows;
+    const std::size_t latent = hipk::kMlaLatent, rope = hipk::kMlaRope,
+                      nope = hipk::kMlaNope, vdim = hipk::kMlaV;
+    const std::size_t slots = static_cast<std::size_t>(rows) * heads;
+    std::vector<float> q_nope(slots * nope), q_pe(slots * rope),
+        wk_b(heads * latent * nope), wv_b(heads * vdim * latent), gate(slots),
+        cache(static_cast<std::size_t>(len) * hipk::kMlaCacheStride);
+    for (auto& x : q_nope) x = dist(rng);
+    for (auto& x : q_pe) x = dist(rng);
+    for (auto& x : wk_b) x = 0.1f * dist(rng);
+    for (auto& x : wv_b) x = 0.1f * dist(rng);
+    for (auto& x : gate) x = dist(rng);
+    for (auto& x : cache) x = dist(rng);
+
+    const std::size_t row_out_len = static_cast<std::size_t>(heads) * vdim;
+    const std::size_t out_len = static_cast<std::size_t>(rows) * row_out_len;
+    std::vector<float> expected(out_len), tiled16_out(out_len, 0.0f),
+        tiled32_out(out_len, 0.0f);
+
+    float *dq, *dqr, *dwk, *dwv, *dg, *dcache, *dqa, *dout, *d16, *d32;
+    HIP_CHECK(hipMalloc(&dq, q_nope.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dqr, q_pe.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dwk, wk_b.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dwv, wv_b.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dg, gate.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dcache, cache.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dqa, static_cast<std::size_t>(heads) * latent * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dout, out_len * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d16, out_len * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d32, out_len * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dq, q_nope.data(), q_nope.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dqr, q_pe.data(), q_pe.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dwk, wk_b.data(), wk_b.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dwv, wv_b.data(), wv_b.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dg, gate.data(), gate.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dcache, cache.data(), cache.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+
+    for (int r = 0; r < rows; ++r) {
+      const int len_r = position0 + r + 1;
+      const std::size_t slot = static_cast<std::size_t>(r) * heads;
+      hipk::LaunchMlaAbsorbQ(dq + slot * nope, dwk, dqa, heads, 0);
+      hipk::LaunchMlaScores(dqa, dqr + slot * rope, dcache, heads, len_r, dout, 0);
+      hipk::LaunchMlaSoftmax(dout, heads, len_r, 0);
+      hipk::LaunchMlaLatentSum(dout, dcache, heads, len_r, dqa, 0);
+      hipk::LaunchMlaValueAbsorb(dqa, dwv, dg + slot, dout, heads, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(expected.data() + static_cast<std::size_t>(r) * row_out_len, dout,
+                          row_out_len * sizeof(float), hipMemcpyDeviceToHost));
+    }
+    hipk::LaunchMlaTiledAttend(dq, dqr, dwk, dcache, dwv, dg, rows, heads, position0, len,
+                               d16, row_out_len, heads, 0);
+    hipk::LaunchMlaTiled32Attend(dq, dqr, dwk, dcache, dwv, dg, rows, heads, position0, len,
+                                 d32, row_out_len, heads, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(tiled16_out.data(), d16, out_len * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(tiled32_out.data(), d32, out_len * sizeof(float),
+                        hipMemcpyDeviceToHost));
+
+    double worst16 = 0.0, worst32 = 0.0;
+    for (std::size_t i = 0; i < out_len; ++i) {
+      worst16 = std::max(worst16, std::fabs(static_cast<double>(tiled16_out[i]) - expected[i]));
+      worst32 = std::max(worst32, std::fabs(static_cast<double>(tiled32_out[i]) - expected[i]));
+    }
+    Check(worst16 <= 1e-5, "mla tiled16 attend max abs", worst16, 1e-5);
+    Check(worst32 <= 1e-5, "mla tiled32 attend max abs", worst32, 1e-5);
+    Check(CountDiffering(tiled32_out, tiled16_out) == 0, "mla tiled32 identical to tiled16",
+          static_cast<double>(CountDiffering(tiled32_out, tiled16_out)), 0.0);
+    HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dqr)); HIP_CHECK(hipFree(dwk));
+    HIP_CHECK(hipFree(dwv)); HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(dcache));
+    HIP_CHECK(hipFree(dqa)); HIP_CHECK(hipFree(dout)); HIP_CHECK(hipFree(d16));
+    HIP_CHECK(hipFree(d32));
+  }
+
   // Router: group-limited top-k on the model's real shape.
   {
     const int n_expert = 512, n_group = 8, group_used = 4, top_k = 8, per_group = 64;
