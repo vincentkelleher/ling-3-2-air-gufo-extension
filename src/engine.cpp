@@ -1589,11 +1589,14 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                            stream);
       }
       // Chunked delta rule (sub-chunks of 16 rows, UT transform, matmuls over the state)
-      // instead of the row-sequential walk: 11x on the stage standalone
-      // (`tools/kda_bench.hip`), same maths reordered. Opt-in until measured in situ and
-      // until the golden set is re-run; the row-sequential kernel stays the default.
+      // by default: 11x on the stage standalone (`tools/kda_bench.hip`), pp2048 170 ->
+      // 219 tok/s, golden 4/4, decode unchanged. LING3_KDA_CHUNKWISE=0 restores the
+      // row-sequential kernel.
       const char* kda_chunkwise_env = std::getenv("LING3_KDA_CHUNKWISE");
-      if (kda_chunkwise_env != nullptr && kda_chunkwise_env[0] == '1' && kda_dim == 128) {
+      const bool kda_chunkwise =
+          kda_dim == 128 &&
+          !(kda_chunkwise_env != nullptr && kda_chunkwise_env[0] == '0');
+      if (kda_chunkwise) {
         hip::LaunchDeltaRuleChunkwise(m.kchg_q, m.kchg_k, m.kchg_v, m.kchg_gate,
                                       m.kchg_beta, m.delta_state[il], m.kchg_out, heads,
                                       kda_dim, static_cast<std::size_t>(M), kda_inner,

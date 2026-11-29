@@ -928,3 +928,28 @@ stage is now ~3 % of the pass, so the next lever is elsewhere (the routed MoE an
 GEMMs); a wider sub-chunk would need a per-element decay shift to keep both `e^{cum}` and
 `e^{-cum}` representable, which is the one piece of headroom left in this kernel if the stage
 ever matters again.
+
+## Chunkwise KDA: 11.4x on the stage, 172.3 -> 219.2 tok/s (2026-11-29)
+
+`DeltaRuleChunkwiseKernel` replaces the row-sequential walk for prefill: sub-chunks of 16 rows,
+the intra-sub-chunk coupling in two 16x16 Gram matrices (A = strictly-lower UT transform, B = the
+output weight) solved by a 16-deep forward substitution across all 128 state columns and all 32
+heads, and the inter-sub-chunk part from the carried state (M kc, M qc, M += e^{cum_last} (kn^T
+delta)) - four matmuls over the 128x128 state per sub-chunk, one thread per column, 16 accumulators
+in registers. Sub-chunk 16 is forced by numerics, not tuning: the gate is sigmoid(x)*-5, so 16 rows
+cumulate to at worst -80 and both e^{cum} and e^{-cum} stay inside fp32 (32 rows reach -160 -> inf).
+
+| check | result |
+| --- | --- |
+| standalone 256 rows (`tools/kda_bench.hip`) | 11.240 -> **0.984 ms (11.4x)**; state max abs 3.0e-06, out 2.7e-06; worst-case gate -5: 10.976 -> 0.946, diff 1.8e-07 |
+| operator suite | chunkwise vs 32 per-token steps: out 1.43e-06, state 2.21e-06; 256-row 10.971 -> 0.941 ms |
+| pp2048, chunk 256, median 3 | 169.84 -> **219.17** (11.04 s per pass; the 3.21 s saved is the 3.4 s stage down to ~0.31 s) |
+| golden set | **4/4** token-identical (with and without the knob) |
+| decode | 18.15 vs 18.14 (decode still runs `LaunchDeltaRuleStep`) |
+| ctest | 12/12 |
+| live :8080, 2 414-token prompt | **220.43** `prompt_tokens_per_second` |
+| deployed | install digest `760c1c363e65` |
+
+Now default (`LING3_KDA_CHUNKWISE=0` restores the row walk). Remaining pass at 11.0 s: MLA ~3.2 s,
+wide GEMM ~2.8 s, routed experts ~1.5 s, conv/epilogues/misc ~3.5 s. Next: tiled/flash MLA and a
+WMMA dense GEMM on the Q8_0 projections.
