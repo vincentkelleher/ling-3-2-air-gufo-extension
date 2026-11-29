@@ -206,6 +206,12 @@ struct Engine::Impl {
   std::int8_t* bchunk_q8{nullptr};
   float* bchunk_scale{nullptr};
   int* bchunk_sums{nullptr};
+  /// The same activations at Q8_0's one-scale-per-32 granularity (per row for the
+  /// gate/up, per pair for the down matmul).
+  std::int8_t* bchunk_q8_32{nullptr};
+  float* bchunk_scale32{nullptr};
+  std::int8_t* bpair_q8_32{nullptr};
+  float* bpair_scale32{nullptr};
   /// Measurement only: LING3_MOE_TIMING wraps the routed-MoE stage in events.
   hipEvent_t moe_start{nullptr};
   hipEvent_t moe_stop{nullptr};
@@ -511,6 +517,10 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
       hipMalloc(reinterpret_cast<void**>(&m.bchunk_q8), static_cast<std::size_t>(Impl::kMaxChunk) * n_embd * sizeof(std::int8_t)) == hipSuccess &&
       hipMalloc(reinterpret_cast<void**>(&m.bchunk_scale), (static_cast<std::size_t>(Impl::kMaxChunk) * n_embd / 256) * sizeof(float)) == hipSuccess &&
       hipMalloc(reinterpret_cast<void**>(&m.bchunk_sums), (static_cast<std::size_t>(Impl::kMaxChunk) * n_embd / 256) * 8 * sizeof(int)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bchunk_q8_32), static_cast<std::size_t>(Impl::kMaxChunk) * n_embd * sizeof(std::int8_t)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bchunk_scale32), (static_cast<std::size_t>(Impl::kMaxChunk) * n_embd / 32) * sizeof(float)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bpair_q8_32), grouped_ff * sizeof(std::int8_t)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.bpair_scale32), (grouped_ff / 32) * sizeof(float)) == hipSuccess &&
       alloc(&m.blogits, 8 * static_cast<std::size_t>(config.n_vocab)) &&
       alloc(&m.snapshot, config.n_layer_total *
                              (9 * kda_inner +
@@ -1802,7 +1812,8 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
             m.bslots,        m.bpair_gate,     m.bpair_up,
             m.bpair_down,    m.bchunk_q8,      m.bchunk_scale,
             m.bchunk_sums,   m.bpair_q8,       m.bpair_scale,
-            m.bpair_sums};
+            m.bpair_sums,    m.bchunk_q8_32,   m.bchunk_scale32,
+            m.bpair_q8_32,   m.bpair_scale32};
         // Tiled WMMA int8 expert GEMM: up and down take the whole bucket schedule
         // through the 16x16x16 matrix cores, the Q4_K gate only its buckets at or
         // above the measured 6-row crossover. Not bit-identical to the prepared dot

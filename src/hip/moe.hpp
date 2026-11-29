@@ -63,6 +63,12 @@ struct MoeGroupedWorkspace {
   std::int8_t* act_pair;  // rows * top_k * n_ff
   float* act_pair_scale;  // rows * top_k * n_ff / 256
   int* act_pair_sums;     // rows * top_k * n_ff / 256 * 8
+  // Q8_0's activation granularity (one scale per 32 values, `DotRow<kQ8_0>`'s):
+  // same rows and widths as `act_x`/`act_pair` above.
+  std::int8_t* act_x32;          // rows * n_embd
+  float* act_x_scale32;          // rows * n_embd / 32
+  std::int8_t* act_pair32;       // rows * top_k * n_ff
+  float* act_pair_scale32;       // rows * top_k * n_ff / 32
 };
 
 /// Grouped routed MoE for a whole chunk: the buckets are built on the device and

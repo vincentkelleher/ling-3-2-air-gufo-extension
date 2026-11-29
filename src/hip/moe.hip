@@ -429,14 +429,16 @@ void LaunchRoutedMatrix(bool wmma, const void* weights, StorageType type,
                         const std::int32_t* counts, const std::int32_t* offsets,
                         const std::int32_t* pair_slots, std::size_t pairs,
                         std::size_t divisor, const std::int8_t* activation,
-                        const float* scales, const int* sums, const float* x,
-                        float* y, std::size_t out_stride, std::size_t min_rows,
-                        hipStream_t stream) {
+                        const float* scales, const int* sums,
+                        const std::int8_t* activation32, const float* scales32,
+                        const float* x, float* y, std::size_t out_stride,
+                        std::size_t min_rows, hipStream_t stream) {
   std::size_t dot_min_rows = 0;
   if (wmma) {
     const bool tiled = LaunchGroupedExpertGemmWmma(
         weights, type, experts, out_rows, cols, counts, offsets, pair_slots, pairs,
-        divisor, activation, scales, sums, y, out_stride, min_rows, stream);
+        divisor, activation, scales, sums, activation32, scales32, y, out_stride,
+        min_rows, stream);
     if (tiled) {
       if (min_rows <= 1) {
         return;  // the tiled path owns every non-empty bucket
@@ -471,23 +473,37 @@ bool LaunchMoeGatherGroupedImpl(const void* gate_exps, StorageType gate_type,
   // shares it, and the prepared integer dot is what the per-row path uses too.
   LaunchQuantizeActivationBatch(x, n_embd, rows, work.act_x, work.act_x_scale,
                                 work.act_x_sums, stream);
+  // A Q8_0 gate or up matrix rounds its activation per 32 values (what
+  // DotRow<kQ8_0> and the per-row path do), so the chunk's activations are also
+  // prepared at that granularity. Nothing else reads these buffers.
+  if (gate_type == kQ8_0 || up_type == kQ8_0) {
+    LaunchQuantizeActivation32Batch(x, n_embd, rows, work.act_x32,
+                                    work.act_x_scale32, stream);
+  }
   LaunchRoutedMatrix(wmma, gate_exps, gate_type, n_expert, n_ff, n_embd, work.counts,
                      work.offsets, work.slots, pairs, top_k, work.act_x,
-                     work.act_x_scale, work.act_x_sums, x, work.pair_gate, n_ff,
-                     kGateWmmaMinRows, stream);
+                     work.act_x_scale, work.act_x_sums, work.act_x32,
+                     work.act_x_scale32, x, work.pair_gate, n_ff, kGateWmmaMinRows,
+                     stream);
   LaunchRoutedMatrix(wmma, up_exps, up_type, n_expert, n_ff, n_embd, work.counts,
                      work.offsets, work.slots, pairs, top_k, work.act_x,
-                     work.act_x_scale, work.act_x_sums, x, work.pair_up, n_ff,
-                     /*min_rows=*/1, stream);
+                     work.act_x_scale, work.act_x_sums, work.act_x32,
+                     work.act_x_scale32, x, work.pair_up, n_ff, /*min_rows=*/1,
+                     stream);
   LaunchSilu(work.pair_gate, work.pair_gate, pairs * n_ff, stream);
   LaunchMulInto(work.pair_gate, work.pair_up, work.pair_gate, pairs * n_ff, stream);
   LaunchQuantizeActivationBatch(work.pair_gate, n_ff, pairs, work.act_pair,
                                 work.act_pair_scale, work.act_pair_sums, stream);
+  if (down_type == kQ8_0) {
+    LaunchQuantizeActivation32Batch(work.pair_gate, n_ff, pairs, work.act_pair32,
+                                    work.act_pair_scale32, stream);
+  }
   // The down matmul's activation is per pair, so the slot index is the pair itself.
   LaunchRoutedMatrix(wmma, down_exps, down_type, n_expert, n_embd, n_ff, work.counts,
                      work.offsets, work.slots, pairs, /*divisor=*/1, work.act_pair,
-                     work.act_pair_scale, work.act_pair_sums, work.pair_gate,
-                     work.pair_down, n_embd, /*min_rows=*/1, stream);
+                     work.act_pair_scale, work.act_pair_sums, work.act_pair32,
+                     work.act_pair_scale32, work.pair_gate, work.pair_down, n_embd,
+                     /*min_rows=*/1, stream);
   const dim3 grid(static_cast<unsigned>((n_embd + kThreads - 1) / kThreads),
                   static_cast<unsigned>(rows));
   MoeCombineGroupedKernel<<<grid, kThreads, 0, stream>>>(

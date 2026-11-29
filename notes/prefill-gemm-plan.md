@@ -426,3 +426,59 @@ The runner now clamps to `Engine::kPrefillChunkRows` (256, the buffer width) and
 
 Next: a fresh full-row kernel profile at 256 rows to pick the largest remaining stage rather than
 guessing (the 32-row profile is no longer representative).
+
+## Results: Q5_K and Q8_0 through the tiled GEMM, 105 -> 169.5 tok/s (2026-11-29, lane c0776a11)
+
+The 256-row full-pass profile named the largest remaining routed cost: the **Q5_K down matrix
+(cols 768, 37.6 % of the pass)** and the **Q8_0 gate/cols-768 matrices**, none of which
+`LaunchGroupedExpertGemmWmma` accepted (`kQ4K`/`kQ6K` only), so all of them fell back to the
+prepared dot. Both types are now on the tiled path for every bucket.
+
+**Q8_0** weights are already int8, so the staging step is a copy into the swizzled LDS tile (the
+256 codes are 8 Q8_0 blocks; the lane's half is blocks `4a..4a+3`, tile dword `32a + 8*bi + i` holds
+codes `128a + 32bi + 4i`). Each 32-code block is one mma *pair*, folded exactly like a K-quant group:
+`acc` chains through the second mma, so the folded integer is the exact 32-code sum, and the fold is
+`d(block) * act_scale(32-group) * total` -- the same shape as `GemvPreparedKernel<kQ8_0>`.
+**Q5_K** shares Q4_K's `qs` nibbles, `scales[12]` and `Q4ScaleMin`; it adds one bit per code from
+`qh`, where byte `index % 32` carries bit `index / 32`. Because a tile dword is four consecutive
+codes, that bit plane is `((qh_dword >> d/8) & 0x01010101) << 4` (a shift by <= 7 keeps each masked
+bit inside its own byte), OR'd into the nibbles. The fold is Q4_K's: `d*sc[g]*sum(qa) -
+dmin*m[g]*sum(a)` with the prepared per-group activation sums.
+
+Q8_0 is the one storage whose **activation** granularity differs (one scale per 32 values, which is
+what `DotRow<kQ8_0>` rounds at) from the per-256 preparation the K-quants take, so a per-32
+preparation was added (`LaunchQuantizeActivation32Batch`, `act_x32`/`act_x_scale32` and the per-pair
+`act_pair32`/`act_pair_scale32` in `MoeGroupedWorkspace`) and is launched only when a routed matrix
+is Q8_0. Using the per-256 preparation for a Q8_0 matrix instead would have changed its activation
+rounding, i.e. its numerics against the per-row path.
+
+| check | result |
+| --- | --- |
+| routed fallbacks at chunk 256 (`LING3_ROUTED_TRACE=1`) | **0 lines** (was 30 type=1 + 20 type=4 per pass) |
+| pp2048, chunk 256, median of 3 | **169.47 tok/s** (169.68 / 169.42 / 169.47; 105.02 before) = **1.61x** |
+| routed-MoE stage (`LING3_MOE_TIMING`, per 256-row chunk, all 20 layers) | 151-153 ms = ~11 % of a 14.27 s pass (was ~9 s = 39 %) |
+| golden set | **4/4** token-identical (plain, arithmetic, tool-call, thinking-on, 24 steps) |
+| `ctest -R '^ling3_air'` | **12/12 passed** (2 vision tests skipped) |
+| decode 32 steps | 19.43-19.45 tok/s, identical with `LING3_WMMA_MOE=0` (decode never takes the grouped path) |
+| operator grouped case, Q8_0 gate + Q5_K down | max abs **1.17e-2**, max rel **6.18e-4** |
+| operator grouped case, Q4_K/Q6_K (unchanged) | max abs 3.13e-2, max rel 1.18e-4 |
+| operator suite | the 6 pre-existing stale failures, no new ones |
+
+**Numerics, and why Q5_K is looser than Q4_K.** Q8_0 matches the per-row dot at the same level as
+the K-quants (same int8 codes, same scales, only the float fold order differs). Q5_K's 6.2e-4 rel is
+the *engine's own* inconsistency, not the tile: `DotRow<kQ5K>` rounds its activation with
+`QuantizedActivation` (`rintf(x / scale)`, a division) while every prepared quantiser rounds with
+`x * (1/scale)`; the two disagree by one code for values near a rounding boundary, which is the
+whole residual here (Q8_0/Q4_K/Q6_K all use the multiply form on both sides). The defect is
+pre-existing and untouched -- changing `QuantizedActivation` to the multiply form would change the
+per-row Q5_K reference the tiled path is measured against, so it is left as its own decision.
+
+**Not done:** `tools/expert_gemm_bench.hip` was not extended to Q5_K/Q8_0 (the standalone mix32
+table above is still Q4_K/Q6_K only); the numbers in the table are in-engine. Q8_0 staging costs 32
+dword loads per lane per 256-code group against Q4_K's 16, and a bucket wider than 16 rows still
+re-stages its weight tile per row tile -- the same two items that were already on the list.
+
+**Next:** with the expert stage at ~11 % of the pass, the 256-row profile's largest stage is no
+longer routed MoE; re-profile before changing it. On this line the two measured items left are the
+16-row tile re-staging (one weight-staged pass per bucket, MT=2 in the bench's terms) and a Q8_0
+staging that reads `uint4` per half-block instead of 32 dwords.

@@ -48,6 +48,12 @@ void LaunchQuantizeActivationBatch(const float* x, std::size_t cols, std::size_t
                                    std::int8_t* q, float* scales, int* sums,
                                    hipStream_t stream);
 
+/// The same per-slot layout at Q8_0's granularity: one int8 value and one float
+/// scale per 32 values, which is how `DotRow<kQ8_0>` rounds the activation.
+void LaunchQuantizeActivation32Batch(const float* x, std::size_t cols,
+                                     std::size_t slots, std::int8_t* q,
+                                     float* scales, hipStream_t stream);
+
 /// Expert GEMV against one pre-quantised activation shared by every slot (gate and up
 /// projections). Non-Q4_K storages fall back to LaunchGemvExperts with the float input.
 void LaunchGemvExpertsPre(const void* weights, StorageType type,
@@ -121,14 +127,18 @@ void LaunchGemvExperts(const void* weights, StorageType type,
 /// LaunchGroupedExpertGemv, and `y` is written at `pair * out_stride`. Not bit
 /// identical to the dot (integer accumulation order differs; measured 1e-4
 /// relative or better), so the dot stays for the buckets this path loses on.
-/// Returns false when the shape or storage is outside the tiled path; the caller
-/// must then cover the whole matrix with LaunchGroupedExpertGemv.
+/// `activation`/`scales`/`sums` are the 256-code preparation the K-quants take;
+/// `activation32`/`scales32` are the 32-code one Q8_0 needs, and may be null for
+/// the other storages. Returns false when the shape or storage is outside the
+/// tiled path; the caller must then cover the whole matrix with
+/// LaunchGroupedExpertGemv.
 [[nodiscard]] bool LaunchGroupedExpertGemmWmma(
     const void* weights, StorageType type, std::size_t experts,
     std::size_t rows_per_expert, std::size_t cols, const std::int32_t* counts,
     const std::int32_t* offsets, const std::int32_t* pair_slots,
     std::size_t pairs, std::size_t divisor, const std::int8_t* activation,
-    const float* scales, const int* sums, float* y, std::size_t out_stride,
+    const float* scales, const int* sums, const std::int8_t* activation32,
+    const float* scales32, float* y, std::size_t out_stride,
     std::size_t min_rows, hipStream_t stream);
 
 void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
