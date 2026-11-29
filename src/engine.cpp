@@ -240,6 +240,18 @@ struct Engine::Impl {
   /// whether batching the attention actually helped.
   hipEvent_t mla_start{nullptr};
   hipEvent_t mla_stop{nullptr};
+  /// `LING3_STEP_TIMING=1`: one event pair around a whole decode step (the embedding launch
+  /// in `ForwardToken` through the output head) plus the host wall time of the same window.
+  /// The span carries every dispatch bubble; the kernel-busy sum needs a kernel trace
+  /// (`rocprofv3`), and span minus that sum is the gap a captured graph could return.
+  bool step_timing{false};
+  hipEvent_t step_start{nullptr};
+  hipEvent_t step_stop{nullptr};
+  std::chrono::steady_clock::time_point step_host_start;
+  bool step_armed{false};
+  long step_tokens{0};
+  double step_host_ms{0.0};
+  double step_span_ms{0.0};
   float* blogits{nullptr};
   float* snapshot{nullptr};
   std::size_t snapshot_floats{0};
@@ -711,6 +723,12 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (const char* knob = std::getenv("LING3_FUSE_NORM_QUANT")) {
     m.fuse_norm_quant = std::atoi(knob) != 0;
   }
+  m.step_timing = std::getenv("LING3_STEP_TIMING") != nullptr;
+  if (m.step_timing &&
+      (hipEventCreateWithFlags(&m.step_start, hipEventDefault) != hipSuccess ||
+       hipEventCreateWithFlags(&m.step_stop, hipEventDefault) != hipSuccess)) {
+    return fail("engine: cannot create the step-timing events");
+  }
   if (m.dot4_dense) {
     std::vector<const Tensor*> dense;
     for (const LayerWeights& layer : weights.layers) {
@@ -757,6 +775,13 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
 bool Engine::ForwardToken(std::int32_t token, std::uint32_t position,
                           std::string* error) {
   Impl& m = *impl_;
+  if (m.step_timing) {
+    // Opened before the first launch so the window covers the whole step, and closed in
+    // `ForwardFromEmbedded` after the output head.
+    m.step_host_start = std::chrono::steady_clock::now();
+    hipEventRecord(m.step_start, m.queue);
+    m.step_armed = true;
+  }
   hip::LaunchEmbeddingRow(m.Dev(m.weights.token_embd),
                           RawType(m.weights.token_embd.type), m.config.n_vocab,
                           m.config.n_embd, token, m.x, m.queue);
@@ -1369,6 +1394,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                    stream);
   }
   dump_at("/work/logits_%u.bin", m.logits, c.n_vocab, position);
+  if (m.step_armed) {
+    hipEventRecord(m.step_stop, stream);
+  }
 
   // A kernel that never ran leaves the buffers stale and the output silently wrong; these runs were
   // the first to show it (an unachievable launch-bounds config failed without any error surfacing).
@@ -1376,9 +1404,29 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     if (error != nullptr) {
       *error = std::string("engine: kernel launch failed: ") + hipGetErrorString(launch);
     }
+    m.step_armed = false;
     return false;
   }
   const hipError_t status = hipStreamSynchronize(stream);
+  if (m.step_armed) {
+    m.step_armed = false;
+    const double host_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - m.step_host_start)
+                               .count();
+    float span_ms = 0.0f;
+    hipEventElapsedTime(&span_ms, m.step_start, m.step_stop);
+    ++m.step_tokens;
+    m.step_host_ms += host_ms;
+    m.step_span_ms += span_ms;
+    if (m.step_tokens % 8 == 0) {
+      std::fprintf(stderr,
+                   "step-timing: %ld tokens, host %.2f ms/token, gpu span %.2f "
+                   "ms/token, host tail %.2f ms/token\n",
+                   m.step_tokens, m.step_host_ms / static_cast<double>(m.step_tokens),
+                   m.step_span_ms / static_cast<double>(m.step_tokens),
+                   (m.step_host_ms - m.step_span_ms) / static_cast<double>(m.step_tokens));
+    }
+  }
   if (profile) {
     // Attention spans marks 0->1; everything else in the layer (norm, residual, FFN
     // or MoE, next layer's prologue) spans 1 -> the next layer's mark 0.

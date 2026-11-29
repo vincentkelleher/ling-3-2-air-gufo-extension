@@ -367,6 +367,71 @@ but **do not** fold `expf` into `Conv1dStepKernel` (measured -0.6 %). Keep `Argm
 
 Gate: golden 4/4, decode up, graph replay byte-identical to the non-graph path over 32 tokens.
 
+#### D3 results (measured 2026-11-29, GPU exclusive, one session)
+
+**Verdict: not implemented — a captured decode graph returns at most 0.09 ms/token (≤0.2 %). The
+residual is real (5.6 ms of the 41.5 ms step is not kernel time) but it is *device-side dispatch*,
+not host submission: the host already runs ahead of the GPU, and this driver's graph replay costs the
+same ~1.7 µs per kernel node as a direct launch. Capture therefore cannot reach the contract's
+"decode improves"; the lever for those 5.6 ms is fewer kernels (fusion), not replay.**
+
+Step accounting at the shipped configuration (depth 0 after the pp2048 prefill, `rocprofv3
+--kernel-trace`, 16 steps, decoded region taken as the difference against the same run with
+`steps=0`):
+
+| quantity | per token | how measured |
+| --- | --- | --- |
+| host wall | **41.48 ms** (24.11 tok/s, median of 3) | `tools/bench_report.py --depths 0 --steps 16 --runs 3` |
+| GPU kernel busy (sum of kernel durations) | **35.92 ms** | kernel trace, median step |
+| residual (wall − busy) | **5.56 ms (13.4 %)** | — |
+| of which inter-kernel dispatch bubbles | **3.55 ms** = 1 666 launches × ~2.1 µs (median gap 1.9 µs, p90 2.1, p99 6.6) | kernel trace, per-step interior gaps |
+| of which step-boundary host time | ~2 ms average: mostly 0.04–0.28 ms between steps, plus a few one-off multi-ms stalls (18.2, 7.7, 7.4 ms) that did not recur | kernel trace, gap between steps |
+
+The launch count is **1 666 per token**, 3.3× the ~500 this plan assumed — the dispatch floor is
+proportional to it, which is why the 1.9 µs median bubble matters at all.
+
+What a graph would return, measured directly with `tools/launch_dispatch_probe.hip` (the same 1 665
+kernels replayed from a host loop and from a captured graph, empty kernel body = the launch-bound
+floor; `work=200` makes the kernel compute-bound like a real one):
+
+| sequence | plain host loop | captured graph | saving |
+| --- | --- | --- | --- |
+| 1 665 launches, empty body | 2.927 ms (1.758 µs/launch) | 2.888 ms (1.735 µs/launch) | **0.039 ms (1.3 %)** |
+| 1 665 launches, compute-bound | 5.591 ms (3.358 µs/launch) | 5.503 ms (3.305 µs/launch) | **0.088 ms (1.6 %)** |
+
+Over a decode step that is ≤0.09 ms of the 41.5 ms → 24.11 → ~24.16 tok/s. The probe is the best
+case for capture (one serial stream, no node dependencies, warmed instantiated graph) and it still
+lands inside run-to-run noise, so the position/token-scalar rework a real capture needs (rope, MLA
+cache append, scores/softmax/latent-sum and the embedding row currently take `position` by value)
+would be spent for nothing.
+
+Host-vs-GPU liveness, from the engine's own window (`LING3_STEP_TIMING=1`, one event pair from the
+embedding launch to the output head plus the host wall of the same window, short 29-token prompt so
+the caches are empty): host **38.29–38.57 ms/token**, GPU span **38.27–38.55 ms/token**, host tail
+**0.02 ms/token** over the 8-token windows of two runs. The host finishes submitting a step's
+1 666 launches before the GPU finishes executing them — there is no host gap left to remove, which is
+the other half of why the plan's "~2–3 ms of host gap" does not exist.
+
+Gates run on this tree (the only changes are the `LING3_STEP_TIMING` knob, default off, and the new
+probe tool; no kernel or graph path changed):
+
+| measurement | result |
+| --- | --- |
+| decode depth 0, 3 runs | **24.11 tok/s** (24.10 / 24.11 / 24.11) — unchanged, baseline in the same session 23.87 |
+| pp2048 prefill, chunk 1024, 3 runs | 666.85 / 667.59 / 668.32 tok/s — unchanged |
+| golden set, 24 tokens | **4/4 token-identical** |
+| `ling3_air_mtp_test` | **0 failures** (16/16 drafts accepted) |
+| `ctest -R '^ling3_air'` | **12/12 passed** (vision, image_forward skipped) |
+
+Where the 5.6 ms would actually come from: 3.55 ms is 1 666 × ~2.1 µs of dispatch, so only a lower
+launch count moves it. Fusing the elementwise chains (`Silu`/`Axpy`/`QuantizeActivations32` between
+the gate/up and down dots, the norm+quant prologue already fused by D1, the split/absorb pairs in
+MLA) at ~4 launches per layer would remove ~170 launches ≈ 0.35 ms/token; that is a fusion task with
+its own bit-exactness argument, and D2's rejected `expf`-in-conv1d experiment shows the direction is
+not free. Reopening graphs needs a new argument: either a driver whose graph replay beats the direct
+launch dispatch floor, or a decode step whose launch count stays above ~1 000 after fusion *and* a
+measured per-node graph saving above 0.5 µs.
+
 ### D4 — Fix MTP speculative decoding (the only route past the 49.9 tok/s wall)
 
 **Expected: 41 → 60–70 tok/s effective.**
@@ -754,7 +819,7 @@ unchanged.
 | 2 | D1 repack + `v_dot4` decode GEMV + norm/quant fusion | decode | **30–33 tok/s** | dot 0 fail, golden 4/4, live Paris/391 |
 | 3 | D2 decode expert lane map + launch bounds | decode | **38–41 tok/s** | operator + golden + depth 0/512/2048 |
 | 4 | D4 MTP root cause + light rollback + 2-token verify | decode | **60–70 effective** | acceptance >60 %, greedy identical |
-| 5 | D3 HIP graphs | decode | **41–43 / 65–70** | graph replay identical, golden |
+| 5 | D3 HIP graphs | decode | **not worth it** (measured ≤0.2 %, see D3 results) | probe: graph replay saves 0.04 ms per 1 665 launches |
 | 6 | P1 fp16 WMMA MLA + KDA | prefill | **830–880 tok/s** | bench diffs, golden, ppl, 8K MLA |
 | 7 | P2 repacked dense GEMM + fused QKV + FP16 router | prefill | **1 100–1 250** | golden, top-5, ctest, live >1 050 |
 | 8 | P3 32-row bucket tile + 2 048 chunk | prefill | **1 300–1 450** | no spills, golden, decode unchanged |
@@ -784,6 +849,7 @@ and never run GPU work concurrently — serialise the GPU windows.
 | Q8_0 → Q6_K substitution (decode bytes -16 %) | 4× slower | not bandwidth-bound at 39 % of the roofline |
 | folding `expf` into `Conv1dStepKernel` | -0.6 % decode | `expf` serialises the store |
 | `__builtin_amdgcn_sdot4` | absent in this toolchain | use inline asm, proven on gfx1151 |
+| HIP graph capture of the decode step | 1.758 → 1.735 µs/launch (`tools/launch_dispatch_probe.hip`), ≤0.09 ms/token | the 5.6 ms residual is device dispatch, not host submission; the host already runs ahead (`LING3_STEP_TIMING`) |
 
 ---
 
@@ -813,8 +879,10 @@ and never run GPU work concurrently — serialise the GPU windows.
    repacked, 16-byte-aligned expert stream against the GGUF stream at the same shape.
 4. **Is the dense GEMM bound compute or occupancy?** 13.6 TOPs in 1.51 s says neither peak; the
    pre-swizzled zero-spill tile in P2 tests occupancy directly.
-5. **How much of decode's 50 ms is non-GEMV?** A stage-timed decode (per-layer event pairs) is missing;
-   add it before D3 so the graph's payoff is measured, not assumed.
+5. ~~**How much of decode's 50 ms is non-GEMV?**~~ **Answered by D3**: at depth 0 the step is 41.5 ms
+   of which 35.9 ms is kernel busy and 5.6 ms is not — 3.55 ms of it a ~2.1 µs dispatch bubble per
+   launch over 1 666 launches, the rest host time between steps. `LING3_STEP_TIMING=1` reports the
+   host wall and GPU span; `rocprofv3 --kernel-trace` gives the busy sum.
 
 ---
 
