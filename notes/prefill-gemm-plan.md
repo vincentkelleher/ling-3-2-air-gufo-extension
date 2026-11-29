@@ -405,3 +405,24 @@ for exactly that reason.
 **Next:** stage each bucket's activation rows contiguously (a gather into the scratch the tiled path
 already owns) and run two 16-row MMAs from one LDS weight tile, so a 32-row bucket reads its weights
 once. That is the measured gap between the bench and the engine, and the step toward 200+ tok/s.
+
+## 256-row serving passes: 93.9 -> 105.0 harness, 106.8 live (2026-11-29)
+
+Two width measurements were wrong before this: the harness takes the engine's chunk width from
+`LING3_CHUNK_SIZE` (`LING3_PREFILL_CHUNK` only selects the chunked path), and the serving runner
+clamped every prefill step to 32 rows (`runner.cpp`, `std::min(max_input_tokens, 32)`) even after
+`pass_tokens` was raised. With the chunk width actually varied:
+
+| engine chunk | pp2048 tok/s (2 runs) |
+| --- | --- |
+| 32 | 94.55 / 93.95 |
+| 64 | 99.95 / 99.99 |
+| 128 | 103.43 / 103.43 |
+| 256 | 104.89 / **105.02** |
+
+The runner now clamps to `Engine::kPrefillChunkRows` (256, the buffer width) and the descriptor feeds
+256-row passes with 256-row prefill alignment. Live :8080, 2 414-token prompt: **106.85**
+`prompt_tokens_per_second`, Paris `stop` 1 token, deployed digest `7a980f9f6b74`.
+
+Next: a fresh full-row kernel profile at 256 rows to pick the largest remaining stage rather than
+guessing (the 32-row profile is no longer representative).

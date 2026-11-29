@@ -402,12 +402,15 @@ TextRunnerDescriptor Ling3Runner::Descriptor() const {
 
   // One pass covers the chunk the engine's prefill actually batches (PrefillChunk's
   // width); it is not split across layer groups, and one decoder is stepped at a time.
-  descriptor.scheduling.pass_tokens = 32;
+  // 256 rows is the widest chunk the engine buffers, and prefill measures 105.0 tok/s
+  // there against 94.0 at 32 (expert weight reuse across rows), so the scheduler feeds
+  // whole 256-row passes.
+  descriptor.scheduling.pass_tokens = 256;
   // A restored frontier continues the prompt exactly only from a pass boundary: the
   // chunked kernels accumulate per pass, so a checkpoint taken inside a pass would be
   // continued with different chunk widths than a cold prefill uses. The cache may
   // still continue an unchanged retry at the complete prompt.
-  descriptor.capabilities.prefill_alignment = 32;
+  descriptor.capabilities.prefill_alignment = 256;
   descriptor.scheduling.max_layer_groups = 1;
   descriptor.scheduling.max_yield_decode_width = 1;
   return descriptor;
@@ -709,10 +712,12 @@ TextPrefillStep Ling3Runner::Prefill(TextRunnerState& state,
     std::fprintf(stderr, "[runner] prefill offset %zu max %zu prompt %zu pos %zu\n", offset,
                  max_input_tokens, prompt.size(), runner_state.position());
   }
-  // The engine's chunked pass has a fixed width (Engine::PrefillChunk's buffer); a
-  // larger request would run past it. Clamping here also gives the host the frontier it
-  // expects: it simply asks for the next pass.
-  const std::size_t limit = std::min<std::size_t>(max_input_tokens, 32);
+  // The engine's chunked pass has a fixed width (Engine::kPrefillChunkRows); a larger
+  // request would run past it. Clamping here also gives the host the frontier it
+  // expects: it simply asks for the next pass. The scheduler asks for whole 256-row
+  // passes (prefill 105.0 tok/s there against 94.0 at 32); this clamp is what used to
+  // silently hold the serving path at 32 rows.
+  const std::size_t limit = std::min<std::size_t>(max_input_tokens, Engine::kPrefillChunkRows);
   std::size_t end = std::min(prompt.size(), offset + limit);
   // A pass must not end inside an image span: the host rejects that ("stopped prefill inside an
   // indivisible input"), and the rows are only meaningful together, so the span is consumed whole

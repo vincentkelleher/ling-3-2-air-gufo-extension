@@ -39,6 +39,10 @@ class Engine {
   [[nodiscard]] bool ForwardToken(std::int32_t token, std::uint32_t position,
                                   std::string* error);
 
+  /// The widest chunk one `PrefillChunk` pass may take. The chunk buffers are sized for
+  /// it, and the serving runner clamps each prefill step to it.
+  static constexpr std::size_t kPrefillChunkRows = 256;
+
   /// Runs one step from a caller-supplied embedding (`n_embd` floats, host) instead
   /// of a token id. This is how vision rows enter the trunk: everything after the
   /// embedding lookup is shared with ForwardToken, so positions, caches and logits
@@ -56,7 +60,7 @@ class Engine {
   /// absolute difference between the two.
   float DebugChunkProjectionDiff(std::size_t rows);
 
-  /// Runs `count` tokens (up to 32) in one pass per block: projections, dense FFN
+  /// Runs `count` tokens (up to kPrefillChunkRows) in one pass per block: projections, dense FFN
   /// and shared expert are GEMMs over the chunk; KDA conv/delta, MLA attention and
   /// routed MoE stay per token. With `stop_after_block` set it stops after that
   /// block and leaves the chunk activations in the chunk buffer (for bisecting).

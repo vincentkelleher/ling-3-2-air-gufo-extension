@@ -183,7 +183,7 @@ struct Engine::Impl {
   float* bffa{nullptr};
   float* bffb{nullptr};
   float* bffout{nullptr};
-  static constexpr int kMaxChunk = 256;
+  static constexpr int kMaxChunk = static_cast<int>(Engine::kPrefillChunkRows);
   float* brooter{nullptr};
   std::int32_t* brouter_ids{nullptr};
   float* brouter_w{nullptr};
