@@ -783,3 +783,93 @@ Not run in this lane: the in-situ stage timing, pp2048, golden, decode and ctest
 any engine path (the wide GEMM and the one-warp tile that `LING3_GEMM_WMMA=1` selects are untouched),
 so those numbers cannot have moved; `ling3_air_forward_test` and `ctest -R '^ling3_air'` are what
 confirm the new kernel compiles into the engine translation unit.
+
+## Results: the 128-row activation tile — built, correct, +16.6 % end to end, stage 1.40x not 2x (2026-11-29)
+
+The dense chunk GEMM now has a tile whose block stages 64 weight rows once per **128** activation
+rows and runs eight 16-row MMA slices over that staged tile, so a weight block is read once per 128
+tokens instead of once per 32. It is behind `LING3_GEMM_128=1`, it is correct, and it is worth
+**370.1 -> 434.3 tok/s** (`+16.6 %`) at chunk 256 — but the dense stage moves 2847.6 -> 2030.0 ms per
+2420-row pass (**1.40x**), not the 2x the task asked for, and pp2048 stays under 500 tok/s.
+
+**What landed.** `GemmVwmma128Kernel<QT>` (`src/hip/gemm_wmma.hip`): a block is 4 warps (128 threads)
+covering **64 output columns**, each warp owning 16 of them; the block stages its 64 weight rows x one
+256-code K-block into a 16 KB LDS tile (`StageTile`, thread `t` -> tile row `t/2`, half `t%2`) and
+every warp then runs the same eight 16-row MMA slices off it, streaming the `uint4` activation
+fragment per mma from `g_gemm_q` (L1/L2: all four warps read the same fragments). The fold is the
+32-row tile's, unchanged in order: int32 accumulation per (256-code block, 32-code group), the
+prepared per-block/per-group float scales applied after it, Q6_K one mma per group and
+Q4_K/Q5_K/Q8_0 folded in pairs. `LaunchGemmVwmma128` (`src/hip/kernels.hip`) prepares the whole
+128-row tile with the existing `QuantizeGemmActivations{,32}Kernel` — their grid's `y` is the row
+count, so the prepared buffers only had to grow (`kGemm128Batch = 128`, 1.3 MB of device globals;
+every other launcher indexes a row by its prepared stride, so the 32-row paths never touch rows
+32..127) — slices the batch in 128-row tiles and leaves any tail to `LaunchGemmWide`.
+`tools/gemm_bench.hip` measures it with `GEMM_BENCH_128=1`: the reference is the same 128-row batch as
+four 32-row wide slices, so both columns cover 128 tokens.
+
+**Per shape, Q8_0, batch 128 vs four 32-row wide launches, medians of 3 paired repeats** (bench,
+isolated; `wide_ms` is the whole 128-token batch, i.e. 4 wide launches):
+
+| shape (N x K) | wide ms | 128-tile ms | speedup | wide GB/s | 128 GB/s | rel |
+| --- | --- | --- | --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 0.839 | 0.423 | **1.99x** | 79.7 | 158 | 4.3e-07 |
+| attn proj 4096x2560 | 0.552 | 0.344 | **1.61x** | 80.7 | 130 | 4.0e-07 |
+| shexp down 2560x768 | 0.163 | 0.107 | **1.53x** | 51.2 | 78 | 2.6e-07 |
+| attn output 2560x4096 | 0.468 | 0.509 | 0.92x | 95.2 | 88 | 4.6e-07 |
+| ffn down 2560x6144 | 0.674 | 0.783 | 0.86x | 99.1 | 85 | 6.0e-07 |
+| shexp gate/up 768x2560 | 0.146 | 0.229 | 0.64x | 57.2 | 36 | 3.2e-07 |
+| mla kv_a 576x2560 | 0.110 | 0.211 | 0.52x | 56.8 | 30 | 3.1e-07 |
+
+The 128-row tile is correct everywhere: worst **max abs / |y|max = 6.3e-07** across Q8_0/Q4_K/Q6_K
+and all seven shapes (the pure fold order: the two paths quantise the same per-row int8 values), and
+the batch tails (1/7/16/17/31 rows) agree to 4.9e-07. Q4_K/Q6_K through the 128-row tile are
+15-178x the wide K-quant tile (irrelevant to this GGUF: no dense tensor is a K-quant).
+
+**The dispatcher is limited to the shapes that win.** `LaunchGemmVwmma128` keeps the wide GEMM for
+`rows < 2048` (768 and 576 rows: 12 and 9 blocks is under one wave of 40 CUs, so the per-block
+staging is not hidden — 0.64x/0.52x in the bench). The knob is otherwise shape-agnostic; a
+`LING3_GEMM_128=1` run leaves those two shapes on the wide kernel and the rest on the tile.
+
+**In situ, chunk 256, `rocprofv3 --kernel-trace`, one 2420-row pass** (kernel time, ms):
+
+| wide-GEMM bucket (rows) | off | 128-tile (+ wide leftovers) | speedup |
+| --- | --- | --- | --- |
+| 4096 (attn proj, 1312 launches/pass) | 1886.9 | 1104.3 + 80.4 | **1.59x** |
+| 2560 (ffn down / attn output / shexp down) | 514.4 | 453.4 + 22.5 | **1.08x** |
+| 6144 (ffn gate/up) | 178.1 | 90.4 + 7.6 | **1.82x** |
+| 768 (shexp gate/up, kept wide) | 191.0 | 191.2 | 1.00x |
+| 576 (mla kv_a, kept wide) | 12.2 | 12.2 | 1.00x |
+| quantisers (`QuantizeGemmActivations32`) | 65.0 | 67.9 | -- |
+| **whole dense stage** | **2847.6** | **2030.0** | **1.40x** |
+
+| check | result |
+| --- | --- |
+| pp2048 chunk 256, median of 3 interleaved | 372.3 tok/s (6.50 s) -> **434.3 tok/s** (5.57 s) = **+16.6 %** |
+| whole-pass kernel time, same trace | 6413.2 -> **5551.1 ms** |
+| golden set, 24 steps, knob off / on | **4/4 / 4/4** token-identical |
+| `ctest -R '^ling3_air'` | **12/12 passed** (2 vision tests skipped) |
+| decode 32 steps | 19.41 / 19.39 tok/s (unchanged; decode never enters the chunk GEMM) |
+| same greedy token and text, off vs on | `678`, "The" |
+
+**Why 1.40x and not 2x.** Two measured reasons, and neither is the LDS footprint the earlier 2D tile
+lost on:
+
+1. **The wide GEMM is already L2/MALL-served in situ.** Its dominant bucket (the 4096-row projection)
+   moves 16.4 x 11.1 MB of weights per chunk in 188.7 ms, i.e. ~970 GB/s of effective weight reads —
+   the chunk's repeated 32-row slices hit the cache, not DRAM. Cutting that traffic 4x therefore buys
+   1.59x, not 4x; the tile's own activation re-reads (each of the `rows/64` blocks reads the whole
+   128 x K activation tile through L1/L2) and its per-tile activation scale/sum loads take part of the
+   saving back.
+2. **The kernel spills.** `rocprofv3` reports `VGPR_Count 192`, `Scratch_Size 1104` for
+   `GemmVwmma128Kernel` against the wide kernel's 48 VGPRs: one warp holding eight 16-row slices means
+   64 float accumulators per lane (plus eight 64-bit activation row pointers), which is over the
+   register budget and spills to scratch. 16 KB of LDS would allow 4 blocks per CU, but 192 VGPRs x
+   128 threads does not, so the tile runs at the wide kernel's occupancy with the spill on top.
+
+**Where the next lever is, measured.** Halve the per-warp accumulator set and keep the 128-row
+reuse: 8 warps per block (two warps per 16-column group, each carrying 4 of the 8 slices) keeps the
+16 KB weight tile and 32 accumulators per lane, or 128 columns per block with a 32 KB weight tile and
+an LDS-staged activation tile halves the activation re-reads. Both are bench-visible changes to this
+kernel; neither is in this change. The 768/576-row shapes stay on the wide GEMM until a tile with
+less per-block staging work exists (they are 203 ms of the 2848 ms stage, so they are not the lever
+either).
