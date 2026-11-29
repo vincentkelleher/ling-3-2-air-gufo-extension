@@ -2778,9 +2778,10 @@ bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
   return true;
 }
 
-template <int QT, int kGroups, int kWarpsPerGroup, int kPasses, int kRowTiles,
-          int kMinBlocks>
-void LaunchGemmVwmmaTileRows(const std::uint8_t* data, float* y, int rows, int cols,
+template <int QT, bool kPreswz, int kGroups, int kWarpsPerGroup, int kPasses,
+          int kRowTiles, int kMinBlocks>
+void LaunchGemmVwmmaTileRows(const std::uint8_t* data, const std::int8_t* codes,
+                             const std::uint16_t* scales, float* y, int rows, int cols,
                              int row_bytes, int batch, int y_stride,
                              hipStream_t stream) {
   constexpr int kCols = kGroups * kTileRows;
@@ -2788,9 +2789,10 @@ void LaunchGemmVwmmaTileRows(const std::uint8_t* data, float* y, int rows, int c
   // One block per kCols output columns; the caller slices the batch by tile, so the
   // grid's y stays 1.
   const dim3 grid(static_cast<unsigned>((rows + kCols - 1) / kCols), 1);
-  GemmVwmmaTileKernel<QT, kGroups, kWarpsPerGroup, kPasses, kRowTiles, kMinBlocks>
-      <<<grid, kThreads, 0, stream>>>(data, y, rows, cols, row_bytes, batch,
-                                      y_stride);
+  GemmVwmmaTileKernel<QT, kPreswz, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
+                      kMinBlocks>
+      <<<grid, kThreads, 0, stream>>>(data, codes, scales, y, rows, cols, row_bytes,
+                                      batch, y_stride);
 }
 
 /// Multi-slice tile: the same prepared activations and the same fold as
@@ -2804,7 +2806,7 @@ template <int kGroups, int kWarpsPerGroup, int kPasses, int kRowTiles, int kMinB
 bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows,
                          std::size_t cols, const float* x_block, std::size_t batch,
                          std::size_t x_stride, float* y_block, std::size_t y_stride,
-                         hipStream_t stream) {
+                         hipStream_t stream, PreswzQ8_0 preswz) {
   constexpr std::size_t kTileBatch = static_cast<std::size_t>(kRowTiles * kTileRows);
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
   // The multi-slice tiles win on every dense projection of this model (bench: 1.24-3.3x
@@ -2841,24 +2843,36 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
     }
     switch (type) {
       case kQ4K:
-        LaunchGemmVwmmaTileRows<kQ4K, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
-                                kMinBlocks>(data, y, rows_int, cols_int, row_bytes,
-                                            tile_rows, y_int, stream);
+        LaunchGemmVwmmaTileRows<kQ4K, false, kGroups, kWarpsPerGroup, kPasses,
+                                kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
+                                                       rows_int, cols_int, row_bytes,
+                                                       tile_rows, y_int, stream);
         break;
       case kQ5K:
-        LaunchGemmVwmmaTileRows<kQ5K, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
-                                kMinBlocks>(data, y, rows_int, cols_int, row_bytes,
-                                            tile_rows, y_int, stream);
+        LaunchGemmVwmmaTileRows<kQ5K, false, kGroups, kWarpsPerGroup, kPasses,
+                                kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
+                                                       rows_int, cols_int, row_bytes,
+                                                       tile_rows, y_int, stream);
         break;
       case kQ6K:
-        LaunchGemmVwmmaTileRows<kQ6K, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
-                                kMinBlocks>(data, y, rows_int, cols_int, row_bytes,
-                                            tile_rows, y_int, stream);
+        LaunchGemmVwmmaTileRows<kQ6K, false, kGroups, kWarpsPerGroup, kPasses,
+                                kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
+                                                       rows_int, cols_int, row_bytes,
+                                                       tile_rows, y_int, stream);
         break;
       default:
-        LaunchGemmVwmmaTileRows<kQ8_0, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
-                                kMinBlocks>(data, y, rows_int, cols_int, row_bytes,
-                                            tile_rows, y_int, stream);
+        if (preswz.codes != nullptr) {
+          LaunchGemmVwmmaTileRows<kQ8_0, true, kGroups, kWarpsPerGroup, kPasses,
+                                  kRowTiles, kMinBlocks>(data, preswz.codes,
+                                                         preswz.scales, y, rows_int,
+                                                         cols_int, row_bytes, tile_rows,
+                                                         y_int, stream);
+        } else {
+          LaunchGemmVwmmaTileRows<kQ8_0, false, kGroups, kWarpsPerGroup, kPasses,
+                                  kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
+                                                         rows_int, cols_int, row_bytes,
+                                                         tile_rows, y_int, stream);
+        }
         break;
     }
   }
@@ -2875,10 +2889,11 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
 bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const float* x_block, std::size_t batch,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
-                        hipStream_t stream) {
+                        hipStream_t stream, PreswzQ8_0 preswz) {
   return LaunchGemmVwmmaRows<kGemm128Groups, kGemm128WarpsPerGroup, kGemm128Passes,
                              kGemm128RowTiles, kGemm128MinBlocks>(
-      weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream);
+      weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream,
+      preswz);
 }
 
 /// 256-row tile (LING3_GEMM_256): eight warps, sixteen 16-row slices, the same 32
@@ -2886,10 +2901,11 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
 bool LaunchGemmVwmma256(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const float* x_block, std::size_t batch,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
-                        hipStream_t stream) {
+                        hipStream_t stream, PreswzQ8_0 preswz) {
   return LaunchGemmVwmmaRows<kGemm256Groups, kGemm256WarpsPerGroup, kGemm256Passes,
                              kGemm256RowTiles, kGemm256MinBlocks>(
-      weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream);
+      weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream,
+      preswz);
 }
 
 /// One scale per 32 values (the Q8_0 layout). The 256-value quantiser above is what the

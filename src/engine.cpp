@@ -300,6 +300,10 @@ struct Engine::Impl {
   };
   std::vector<SoaQ8_0> soa;
   std::size_t soa_bytes{0};
+  /// `LING3_GEMM_PRESWZ`: the chunk GEMM's Q8_0 projections read the repacked codes/scales
+  /// (the same entries `dot4_dense` allocates), so the repack is built when either knob is
+  /// on. Values are identical to the staged path.
+  bool gemm_preswz{false};
   /// `LING3_DOT4_DENSE`: use the repacked tensors and the `v_dot4` prepared dot. Off reads
   /// the GGUF mapping through `GemvPreparedKernel<kQ8_0>`, which produces the same numbers.
   bool dot4_dense{false};
@@ -754,19 +758,31 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (const char* knob = std::getenv("LING3_GEMM_F16")) {
     m.gemm_f16 = std::atoi(knob) != 0;
   }
+  // The dense Q8_0 projections take the tiled GEMM's B fragment straight out of D1's
+  // structure-of-arrays repack: 16 consecutive codes of a weight row are one 16-byte
+  // aligned quad there, and the per-32 fp16 scales are already separated, so the tile no
+  // longer stages 34-byte GGUF blocks through LDS. Same codes, same scale bits, same fold.
+  // LING3_GEMM_PRESWZ=0 keeps the staged path (and skips the repack's 3.4 GiB).
+  m.gemm_preswz = true;
+  if (const char* knob = std::getenv("LING3_GEMM_PRESWZ")) {
+    m.gemm_preswz = std::atoi(knob) != 0;
+  }
   m.step_timing = std::getenv("LING3_STEP_TIMING") != nullptr;
   if (m.step_timing &&
       (hipEventCreateWithFlags(&m.step_start, hipEventDefault) != hipSuccess ||
        hipEventCreateWithFlags(&m.step_stop, hipEventDefault) != hipSuccess)) {
     return fail("engine: cannot create the step-timing events");
   }
-  if (m.dot4_dense) {
+  if (m.dot4_dense || m.gemm_preswz) {
     std::vector<const Tensor*> dense;
     for (const LayerWeights& layer : weights.layers) {
+      // The attention/SSM projections are D1's decode set; the feed-forward matrices are
+      // what the chunk GEMM spends its time on (`LING3_GEMM_PRESWZ`).
       for (const Tensor* tensor :
            {&layer.kda_q, &layer.kda_k, &layer.kda_v, &layer.kda_f_a, &layer.kda_g_a,
             &layer.kda_out, &layer.mla_q, &layer.mla_kv_a, &layer.mla_out,
-            &layer.gate_inp}) {
+            &layer.ffn_gate, &layer.ffn_up, &layer.ffn_down, &layer.gate_shexp,
+            &layer.up_shexp, &layer.down_shexp}) {
         if (tensor->Valid() && tensor->type == core::GgmlType::kQ8_0) {
           dense.push_back(tensor);
         }
@@ -1888,12 +1904,22 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         return;
       }
     }
+    // The repacked Q8_0 code/scale pair, when this matrix has one: the tile reads its B
+    // fragments from it instead of staging the GGUF blocks (`LING3_GEMM_PRESWZ`).
+    hip::PreswzQ8_0 preswz;
+    if (m.gemm_preswz && type == hip::kQ8_0) {
+      if (const Impl::SoaQ8_0* repacked = m.FindSoa(matrix);
+          repacked != nullptr && repacked->rows == rows && repacked->cols == cols) {
+        preswz.codes = repacked->codes;
+        preswz.scales = repacked->scales;
+      }
+    }
     if (gemm_256 && hip::LaunchGemmVwmma256(matrix, type, rows, cols, x, batch, x_stride,
-                                           y, y_stride, chunk_stream)) {
+                                           y, y_stride, chunk_stream, preswz)) {
       return;
     }
     if (gemm_128 && hip::LaunchGemmVwmma128(matrix, type, rows, cols, x, batch, x_stride,
-                                           y, y_stride, chunk_stream)) {
+                                           y, y_stride, chunk_stream, preswz)) {
       return;
     }
     if (gemm_wmma && hip::LaunchGemmVwmma(matrix, type, rows, cols, x, batch, x_stride, y,

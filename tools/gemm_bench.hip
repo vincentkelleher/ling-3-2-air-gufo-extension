@@ -600,22 +600,25 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
         const dim3 grid((rows + kCols - 1) / kCols, 1);
         switch (spec.quant) {
           case kQ8_0:
-            GemmVwmmaTileKernel<kQ8_0, Config::groups, Config::warps_per_group,
-                                Config::passes, Config::row_tiles,
-                                Config::min_blocks><<<grid, kThreads>>>(
-                dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+            GemmVwmmaTileKernel<kQ8_0, false, Config::groups,
+                                Config::warps_per_group, Config::passes,
+                                Config::row_tiles, Config::min_blocks>
+                <<<grid, kThreads>>>(dev_w, nullptr, nullptr, dev_tiled, rows, cols,
+                                     row_bytes, batch, rows);
             break;
           case kQ4K:
-            GemmVwmmaTileKernel<kQ4K, Config::groups, Config::warps_per_group,
-                                Config::passes, Config::row_tiles,
-                                Config::min_blocks><<<grid, kThreads>>>(
-                dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+            GemmVwmmaTileKernel<kQ4K, false, Config::groups,
+                                Config::warps_per_group, Config::passes,
+                                Config::row_tiles, Config::min_blocks>
+                <<<grid, kThreads>>>(dev_w, nullptr, nullptr, dev_tiled, rows, cols,
+                                     row_bytes, batch, rows);
             break;
           default:
-            GemmVwmmaTileKernel<kQ6K, Config::groups, Config::warps_per_group,
-                                Config::passes, Config::row_tiles,
-                                Config::min_blocks><<<grid, kThreads>>>(
-                dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+            GemmVwmmaTileKernel<kQ6K, false, Config::groups,
+                                Config::warps_per_group, Config::passes,
+                                Config::row_tiles, Config::min_blocks>
+                <<<grid, kThreads>>>(dev_w, nullptr, nullptr, dev_tiled, rows, cols,
+                                     row_bytes, batch, rows);
             break;
         }
       };

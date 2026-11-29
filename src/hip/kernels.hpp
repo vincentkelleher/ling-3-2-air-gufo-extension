@@ -167,6 +167,17 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                                    std::size_t batch, std::size_t x_stride, float* y,
                                    std::size_t y_stride, hipStream_t stream);
 
+/// A dense Q8_0 tensor in D1's structure-of-arrays repack (`LaunchRepackQ8_0Soa`): one fp16
+/// scale per 32 codes in `scales` (row-major, 32-code blocks) and the codes themselves at a
+/// 32-byte stride in `codes`, i.e. 16 consecutive codes of a weight row are one 16-byte
+/// aligned quad. That is exactly the B fragment of the tiled GEMM, so a tile that is handed
+/// this pair reads its fragments straight from global memory instead of staging the 34-byte
+/// GGUF blocks through LDS (`LING3_GEMM_PRESWZ`).
+struct PreswzQ8_0 {
+  const std::int8_t* codes{nullptr};
+  const std::uint16_t* scales{nullptr};
+};
+
 /// Tiled int8 GEMM with a 128-row activation tile (LING3_GEMM_128): the same prepared
 /// activations and the same fold as `LaunchGemmVwmma`, but a block owns 32 output columns
 /// and stages its weight block once per 128 tokens, then runs eight 16-row MMA slices over
@@ -177,7 +188,8 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                                       std::size_t rows, std::size_t cols,
                                       const float* x, std::size_t batch,
                                       std::size_t x_stride, float* y,
-                                      std::size_t y_stride, hipStream_t stream);
+                                      std::size_t y_stride, hipStream_t stream,
+                                      PreswzQ8_0 preswz = {});
 
 /// The same tile at 256 activation rows (LING3_GEMM_256): the same 32 output columns, the
 /// same weight block staged once, but sixteen 16-row MMA slices over it -- eight warps,
@@ -187,7 +199,8 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                                       std::size_t rows, std::size_t cols,
                                       const float* x, std::size_t batch,
                                       std::size_t x_stride, float* y,
-                                      std::size_t y_stride, hipStream_t stream);
+                                      std::size_t y_stride, hipStream_t stream,
+                                      PreswzQ8_0 preswz = {});
 
 /// Quantizes `cols` activations in 256-wide blocks into `values` (cols int8s)
 /// and `scales` (cols/256 floats). Powers the prepared-activation GEMV path.

@@ -907,6 +907,48 @@ Recorded boundary: at 742.9 tok/s the pass is 3.257 s; the plan's remaining 1.51
 0.94 + tails 0.24 + quantise 0.09 + the item-4 remainder, i.e. **1 050 tok/s needs ≥1.0 s of it
 recovered**, and no combination of the cheap levers reaches that without stage 1.
 
+#### P2 results, continuation (measured 2026-11-29, GPU exclusive, one session)
+
+**Stage 1 shipped (`LING3_GEMM_PRESWZ`, on by default): pp2048 739.6 → 765.3 tok/s.**
+
+Every dense projection of this GGUF is **Q8_0** (the trunk's `attn_q/k/v`, `attn_output`,
+`ssm_f_a/g_a`, `ffn_gate/up/down` and the shared expert's three, plus `output`), so the dense
+stage needs no new weight format at all: D1's structure-of-arrays repack
+(`RepackQ8_0SoaKernel`) already stores **one fp16 scale per 32 codes in its own array** and the
+codes themselves at a 32-byte stride, so 16 consecutive codes of a weight row are one 16-byte
+aligned quad — exactly the B fragment `v_wmma_i32_16x16x16_iu8` wants. The tile therefore reads
+`bfrag` straight out of the code array and its per-32 weight scale out of the scale array, and
+**stages nothing**: no `Swzl` unfold of the 34-byte blocks, no LDS tile, no `__threadfence_block`
+and no `__syncthreads` in the K loop (`GemmVwmmaTileKernel<QT, kPreswz>`). The codes and the
+scale *bits* are copied verbatim, so every value is unchanged and the GEMM is bit-identical to
+the staged path (measured: same top-5, perplexity delta exactly 0).
+
+The repack (`+3.4 GiB` device) is the one D1 already builds; it is now allocated when either
+`LING3_DOT4_DENSE` or `LING3_GEMM_PRESWZ` is on, and it gained the feed-forward and shared-expert
+matrices (the attention/SSM set D1 repacks is only a third of the dense GEMM's time).
+
+| measurement (pp2048, chunk 1024, interleaved, same session) | `PRESWZ=0` | `=1` (default) | `=1` + `GEMM_256=1` |
+| --- | --- | --- | --- |
+| runs | 739.58 / 738.90 / 740.98 | **763.93 / 762.79 / 765.34** | 783.41 / 783.23 / 785.67 |
+| median | 739.58 tok/s | **763.93 tok/s** (+3.3 %) | 783.41 tok/s (+5.9 %) |
+| per pass | 3.272 s | **3.168 s** (−0.104 s) | 3.089 s (−0.183 s) |
+
+The 0.104 s is roughly half of what the profile's 0.94 s dense stage suggested, because the
+staging was not the whole cost: per lane per 256-code block the fold is 256 `g_gemm_s32`
+scalar loads + 256 `fmaf` + 256 int→float converts against 64 `v_wmma` issues, so the
+activation-scale gather is now the dominant instruction stream, not the weight staging. The
+256-row tile (`LING3_GEMM_256`, sixteen slices over one fragment source) becomes a 2.6 % win
+*once the staging is gone* — it was a wash with LDS staging, where a taller tile re-staged
+the same blocks. Both configurations produce the staged path's exact logits.
+
+| gate | result |
+| --- | --- |
+| golden set, 24 tokens, 4 cases | **4/4 token-identical** |
+| top-5 logits, 2 420-row prefill | **identical** (`678=22.651 1921=17.495 3544=16.276 2496=15.455 1666=14.103`) in all three configurations |
+| perplexity, positions 24 (chunked prefix) | `PRESWZ=0` mean NLL 3.13457, `=1` 3.13457, **delta +0.00000** |
+| `ctest -R '^ling3_air'` | **12/12 passed** (vision + image_forward skipped) |
+| decode, steps 16 | **26.04 / 26.05 tok/s**, unchanged (the chunk path is `M > 1` only) |
+
 ### P3 — 32-row expert bucket tile + 2 048-row chunk
 
 **Expected: 1 150 → 1 300–1 450 tok/s (saves ~0.30–0.40 s).**
