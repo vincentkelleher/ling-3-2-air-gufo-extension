@@ -2377,7 +2377,13 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
                         hipStream_t stream) {
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
-  if (!tiled || rows == 0 || cols == 0 || cols % 256 != 0 ||
+  // The 128-row tile pays where the 64-column block leaves at least a CU's worth of
+  // blocks: the 6144/4096/2560-row projections win (measured in situ: 1.71x, 1.15x and
+  // 1.95x of the wide GEMM's time at chunk 256) while the 768- and 576-row ones lose
+  // (0.66x, 0.51x -- 12 and 9 blocks, under one wave of 40 CUs, so the per-block staging
+  // is not hidden), so the short matrices keep the wide GEMM.
+  constexpr std::size_t kMinRows = 2048;
+  if (!tiled || rows < kMinRows || cols == 0 || cols % 256 != 0 ||
       cols > static_cast<std::size_t>(kPreparedCols)) {
     return false;
   }
