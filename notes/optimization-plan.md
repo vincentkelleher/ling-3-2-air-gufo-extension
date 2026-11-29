@@ -24,6 +24,25 @@ timebox. A future session should be able to pick a card and start without re-der
 | golden set / ctest | 4/4 token-identical / 12/12 | `tools/golden_set_ids.py`, `ctest -R '^ling3_air'` |
 | deployed module | install digest `59fa43d669e3`, API 0.3.42 | `runtime/ext/installed.json` |
 
+### Baseline record (measured 2026-11-29 in one session, GPU exclusive, server stopped)
+
+This is the reference every phase in this plan is compared against. Commands are in Appendix A.
+
+| measurement | median | runs |
+| --- | --- | --- |
+| decode, depth 0 (steps 16) | **18.21 tok/s** | 18.21 / 18.21 / 18.22 |
+| decode, depth 512 | **17.95 tok/s** | 17.93 / 17.95 / 17.95 |
+| decode, depth 2048 | **17.25 tok/s** | 17.24 / 17.25 / 17.25 |
+| decode, tg128, depth 0 | **18.17 tok/s** | single run |
+| prefill pp2048, chunk 1024 (harness `steps=1`) | **668.62 tok/s** | 668.62 / 668.43 / 669.72 |
+| prefill pp2048 via `bench_report.py`, chunk 1024 | 669.25 / 667.95 / 667.59 by depth | 3 each |
+| golden set | **4/4** token-identical | 24 tokens |
+| ctest `-R '^ling3_air'` | **12/12 passed** (vision + image_forward skipped) | — |
+| operator suite | **7 known failures**, unchanged: delta rule out/state, router ids/weight, moe gather, `gemm Q8_0`, grouped-moe wmma relative error | — |
+| deployed module | install digest `59fa43d669e3`, API 0.3.42 | — |
+
+The harness decode (18.2) reads below the live server's 19.5 because `steps=16` includes the prefill of the fixed prompt and a different session shape; only harness-vs-harness and live-vs-live comparisons are valid. The operator suite's 7 failures are pre-existing and must be diffed, not assumed fixed, by every later phase.
+
 ### Prefill kernel profile at the shipped configuration (chunk 1024, one 2 420-row pass, 3.68 s traced)
 
 | kernel | time | launches | share |
