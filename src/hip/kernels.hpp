@@ -149,7 +149,8 @@ void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
 /// `LaunchGemm` with a 32-token tile: same per-row result bit for bit (same dot order),
 /// but each weight block is read once per 32 tokens instead of once per 8. Batches are
 /// processed in 32-token slices with the narrow `LaunchGemm` for the tail, and storage
-/// types or widths the wide tile does not cover fall back to `LaunchGemm` whole.
+/// types or widths the wide tile does not cover fall back to `LaunchGemm` whole. F32
+/// weights (the router and `ssm_beta`) take the tile too: one warp per output row.
 void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                     std::size_t cols, const float* x, std::size_t batch,
                     std::size_t x_stride, float* y, std::size_t y_stride,

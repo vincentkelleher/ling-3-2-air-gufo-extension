@@ -1394,6 +1394,64 @@ __global__ void GemmDotRowKernel(const std::uint8_t* weights, const float* x, fl
   }
 }
 
+// The F32 wide tile: one warp per output row and 32 tokens per launch, so a weight row
+// is read once per 32 tokens instead of once per `kMaxGemmBatch` (8). Lane `L`
+// accumulates `i = L, L+32, ...` and the warp reduces with DotRow's shuffle tree, so
+// each token's value is bit-identical to `GemmDotRowKernel<kF32>` -- the tile only
+// changes how many tokens share a weight read. The token tile goes through LDS once
+// per block instead of once per warp (this kernel's 32 accumulators per lane are what
+// buys the weight reuse, and 8 warps re-reading the tile would cost more than the
+// weights saved: 8 x 320 KB against 80 KB per block at the router's shape).
+constexpr int kF32WideTokens = 32;   // tokens per tile (= kGemmWideBatch)
+constexpr int kF32WideWarps = 8;     // output rows per block
+constexpr int kF32WideChunk = 128;   // columns staged per LDS pass
+
+__global__ void GemmDotRowWideF32Kernel(const float* weights, const float* x, float* y,
+                                        int rows, int cols, int x_stride, int y_stride) {
+  __shared__ float tile[kF32WideTokens * kF32WideChunk];
+  const int lane = threadIdx.x & 31;
+  const int row = static_cast<int>(blockIdx.x) * kF32WideWarps + (threadIdx.x >> 5);
+  const bool active = row < rows;
+  const float* weight_row = weights + static_cast<std::size_t>(row) * cols;
+  float sum[kF32WideTokens];
+#pragma unroll
+  for (int t = 0; t < kF32WideTokens; ++t) {
+    sum[t] = 0.0f;
+  }
+  for (int c0 = 0; c0 < cols; c0 += kF32WideChunk) {
+    const int chunk = cols - c0 < kF32WideChunk ? cols - c0 : kF32WideChunk;
+    // Every warp stages (the block is uniform across the barriers); only the warps
+    // with a row consume.
+    __syncthreads();
+    for (int t = 0; t < kF32WideTokens; ++t) {
+      for (int i = threadIdx.x; i < chunk; i += blockDim.x) {
+        tile[t * kF32WideChunk + i] =
+            x[static_cast<std::size_t>(t) * x_stride + c0 + i];
+      }
+    }
+    __syncthreads();
+    if (active) {
+      for (int i = lane; i < chunk; i += 32) {
+        const float weight = weight_row[c0 + i];
+#pragma unroll
+        for (int t = 0; t < kF32WideTokens; ++t) {
+          sum[t] += weight * tile[t * kF32WideChunk + i];
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kF32WideTokens; ++t) {
+    sum[t] = WarpSum(sum[t]);
+  }
+  if (lane == 0 && active) {
+#pragma unroll
+    for (int t = 0; t < kF32WideTokens; ++t) {
+      y[static_cast<std::size_t>(t) * y_stride + row] = sum[t];
+    }
+  }
+}
+
 template <int TYPE, int BATCH>
 __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y,
                            int rows, int cols, int row_bytes, int batch,
@@ -2182,9 +2240,12 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                     std::size_t cols, const float* x_block, std::size_t batch,
                     std::size_t x_stride, float* y_block, std::size_t y_stride,
                     hipStream_t stream) {
-  const bool wide_type = type == kQ4K || type == kQ6K || type == kQ8_0;
-  if (!wide_type || cols > static_cast<std::size_t>(kPreparedCols) ||
-      cols % 256 != 0) {
+  // F32 reads its activations straight from the token tile (nothing to prepare), so the
+  // wide tile covers any width for it; the quantized types need whole 256-code groups.
+  const bool wide_type = type == kQ4K || type == kQ6K || type == kQ8_0 || type == kF32;
+  const bool staged_type = type != kF32;
+  if (!wide_type || (staged_type && (cols > static_cast<std::size_t>(kPreparedCols) ||
+                                     cols % 256 != 0))) {
     LaunchGemm(weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride,
                stream);
     return;
@@ -2199,7 +2260,11 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
   for (; offset + kGemmWideBatch <= batch; offset += kGemmWideBatch) {
     const float* x = x_block + offset * x_stride;
     float* y = y_block + offset * y_stride;
-    if (type == kQ8_0) {
+    if (type == kF32) {
+      const int blocks = (rows_int + kF32WideWarps - 1) / kF32WideWarps;
+      GemmDotRowWideF32Kernel<<<blocks, kF32WideWarps * 32, 0, stream>>>(
+          reinterpret_cast<const float*>(data), x, y, rows_int, cols_int, x_int, y_int);
+    } else if (type == kQ8_0) {
       // Quantize the tile immediately before its GEMM: same-stream ordering makes the
       // dependency hold without a synchronisation.
       const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
