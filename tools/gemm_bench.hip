@@ -20,9 +20,10 @@
 // prepared quantisers and the prepared buffers they write) is reproduced here,
 // and its kernels are the engine's text.
 //
-// GEMM_BENCH_128=1 measures the 128-row tile: the reference runs the same
-// batch as four 32-row wide slices and the tiled column is
-// `GemmVwmma128Kernel`, so both cover 128 tokens per row of the table.
+// GEMM_BENCH_128=1 measures the multi-slice tile (GEMM_BENCH_128_TILE picks which
+// shape: the shipped 128-row tile, its other slice splits, or the 256-row tile): the
+// reference runs the same batch as 32-row wide slices and the tiled column is
+// `GemmVwmmaTileKernel`, so both cover the tile's tokens per row of the table.
 //
 // What is measured, per shape, per quant: 32-token tile, prepared activations
 // (per 32 values and scales for Q8_0, per 256 plus per-32 sums for the
@@ -118,11 +119,11 @@ __device__ __forceinline__ void Q4ScaleMin(int index, const std::uint8_t* packed
 // variable, so the kernels name them directly.
 constexpr int kPreparedCols = 8192;
 constexpr int kGemmWideBatch = 32;
-constexpr int kGemm128Batch = 128;  // the 128-row tile's prepared-activation width
-__device__ signed char g_gemm_q[kGemm128Batch * kPreparedCols];
-__device__ float g_gemm_s[kGemm128Batch * (kPreparedCols / 256)];
-__device__ float g_gemm_s32[kGemm128Batch * (kPreparedCols / 32)];
-__device__ int g_gemm_sum[kGemm128Batch * (kPreparedCols / 32)];
+constexpr int kGemmTileBatch = 256;  // the multi-slice tiles' prepared-activation width
+__device__ signed char g_gemm_q[kGemmTileBatch * kPreparedCols];
+__device__ float g_gemm_s[kGemmTileBatch * (kPreparedCols / 256)];
+__device__ float g_gemm_s32[kGemmTileBatch * (kPreparedCols / 32)];
+__device__ int g_gemm_sum[kGemmTileBatch * (kPreparedCols / 32)];
 
 // The engine's tiled GEMM, compiled from its own sources.
 #include "src/hip/wmma_iu8.hip"
@@ -488,24 +489,32 @@ double Rel(const Diff& diff) {
 
 /// GEMM_BENCH_2D: which tile the `tiled` column measures (see RunCase).
 int g_tile2d_mode = 0;
-/// GEMM_BENCH_128: the `tiled` column is the 128-row tile and the reference is a
-/// 128-row batch run through the wide GEMM as four 32-row slices, so the two
-/// columns cover the same tokens.
+/// GEMM_BENCH_128: the `tiled` column is a multi-slice tile and the reference is the
+/// same batch run through the wide GEMM as 32-row slices, so the two columns cover
+/// the same tokens.
 bool g_use128 = false;
 
-/// GEMM_BENCH_128_TILE: which shape of the 128-row tile the `tiled` column
-/// measures, i.e. how the eight 16-row slices are spread over the block's warps.
-/// 0 (default) is the shipped constants in src/hip/gemm_wmma.hip; 1 = four warps
-/// with all eight slices each; 2 = four warps, two K sweeps of four slices each;
-/// 3 = eight warps, four slices each; 4 = two warps per 16 columns, four each.
+/// GEMM_BENCH_128_TILE: which shape of the multi-slice tile the `tiled` column
+/// measures, i.e. how its 16-row slices are spread over the block's warps.
+/// 0 (default) is the shipped 128-row constants in src/hip/gemm_wmma.hip; 1 = four
+/// warps with all eight slices each; 2 = four warps, two K sweeps of four slices each;
+/// 3 = eight warps, four slices each; 4 = two warps per 16 columns, four each;
+/// 5 = the shipped 32 columns; 6-9 = 256-row tiles (see kTileNames).
 int g_tile128 = 0;
 
-/// The counters above as a template argument.
-template <int kGroups, int kWarpsPerGroup, int kPasses>
+/// The activation rows of the selected tile, i.e. the batch both columns cover.
+int g_tile_batch = 8 * kTileRows;
+
+/// The counters above as a template argument. `row_tiles` is how many 16-row MMA
+/// slices the tile runs over one staged weight block, so the tile's activation rows
+/// are 16 * row_tiles and the batch is that wide.
+template <int kGroups, int kWarpsPerGroup, int kPasses, int kRowTiles, int kMinBlocks>
 struct Tile128 {
   static constexpr int groups = kGroups;
   static constexpr int warps_per_group = kWarpsPerGroup;
   static constexpr int passes = kPasses;
+  static constexpr int row_tiles = kRowTiles;
+  static constexpr int min_blocks = kMinBlocks;
 };
 
 struct Result {
@@ -521,7 +530,7 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
                std::mt19937& rng) {
   const int cols = shape.cols;
   const int rows = shape.rows;
-  const int batch = g_use128 ? kGemm128Batch : kGemmWideBatch;
+  const int batch = g_use128 ? g_tile_batch : kGemmWideBatch;
   const int row_bytes = RowBytes(spec.quant, cols);
   std::vector<std::uint8_t> weights(static_cast<std::size_t>(rows) * row_bytes);
   FillWeights(weights, spec.quant, row_bytes, rng);
@@ -580,7 +589,7 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
   // 16x32 tile (master), 1 = the 2D 64x32 tile single buffered, 2 = double
   // buffered. The kernels and the grids differ, so the mode is fixed per run.
   const auto launch_tiled = [&](int mode) {
-    if (batch == kGemm128Batch) {
+    if (g_use128) {
       launch_quantize(dev_x, batch);
       // The tile's column count, warp count and staging map all follow from its
       // slice split, so the grid and the launch are built from the config.
@@ -591,40 +600,57 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
         const dim3 grid((rows + kCols - 1) / kCols, 1);
         switch (spec.quant) {
           case kQ8_0:
-            GemmVwmma128Kernel<kQ8_0, Config::groups, Config::warps_per_group,
-                               Config::passes><<<grid, kThreads>>>(
+            GemmVwmmaTileKernel<kQ8_0, Config::groups, Config::warps_per_group,
+                                Config::passes, Config::row_tiles,
+                                Config::min_blocks><<<grid, kThreads>>>(
                 dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
             break;
           case kQ4K:
-            GemmVwmma128Kernel<kQ4K, Config::groups, Config::warps_per_group,
-                               Config::passes><<<grid, kThreads>>>(
+            GemmVwmmaTileKernel<kQ4K, Config::groups, Config::warps_per_group,
+                                Config::passes, Config::row_tiles,
+                                Config::min_blocks><<<grid, kThreads>>>(
                 dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
             break;
           default:
-            GemmVwmma128Kernel<kQ6K, Config::groups, Config::warps_per_group,
-                               Config::passes><<<grid, kThreads>>>(
+            GemmVwmmaTileKernel<kQ6K, Config::groups, Config::warps_per_group,
+                                Config::passes, Config::row_tiles,
+                                Config::min_blocks><<<grid, kThreads>>>(
                 dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
             break;
         }
       };
       switch (g_tile128) {
         case 1:
-          launch128(Tile128<4, 1, 1>{});
+          launch128(Tile128<4, 1, 1, 8, 4>{});
           break;
         case 2:
-          launch128(Tile128<4, 1, 2>{});
+          launch128(Tile128<4, 1, 2, 8, 4>{});
           break;
         case 3:
-          launch128(Tile128<4, 2, 1>{});
+          launch128(Tile128<4, 2, 1, 8, 4>{});
           break;
         case 4:
-          launch128(Tile128<1, 2, 1>{});
+          launch128(Tile128<1, 2, 1, 8, 4>{});
           break;
         case 5:
-          launch128(Tile128<2, 2, 1>{});
+          launch128(Tile128<2, 2, 1, 8, 4>{});
+          break;
+        case 6:
+          launch128(Tile128<kGemm256Groups, kGemm256WarpsPerGroup, kGemm256Passes,
+                             kGemm256RowTiles, kGemm256MinBlocks>{});
+          break;
+        case 7:
+          launch128(Tile128<1, 4, 1, 16, 4>{});
+          break;
+        case 8:
+          launch128(Tile128<2, 2, 2, 16, 4>{});
+          break;
+        case 9:
+          launch128(Tile128<2, 4, 1, 16, 1>{});
           break;
         default:
-          launch128(Tile128<kGemm128Groups, kGemm128WarpsPerGroup, kGemm128Passes>{});
+          launch128(Tile128<kGemm128Groups, kGemm128WarpsPerGroup, kGemm128Passes,
+                            kGemm128RowTiles, kGemm128MinBlocks>{});
           break;
       }
       return;
@@ -795,15 +821,19 @@ int main(int argc, char** argv) {
   g_tile128 = tile128_env != nullptr ? std::atoi(tile128_env) : 0;
   if (g_use128) {
     static const char* const kTileNames[] = {
-        "the shipped constants",
-        "64 columns, 4 warps x 8 slices",
-        "64 columns, 4 warps x 4 slices, 2 K sweeps",
-        "64 columns, 8 warps x 4 slices",
-        "16 columns, 2 warps x 4 slices",
-        "32 columns, 4 warps x 4 slices"};
-    std::printf("tile: 128 rows, %d columns, %d warps x %d slices (%s)\n", kGemm128Cols,
-                kGemm128Warps, kGemm128SlicesPerWarp,
-                kTileNames[g_tile128 >= 0 && g_tile128 <= 5 ? g_tile128 : 0]);
+        "the shipped 128-row constants",
+        "128 rows, 64 columns, 4 warps x 8 slices",
+        "128 rows, 64 columns, 4 warps x 4 slices, 2 K sweeps",
+        "128 rows, 64 columns, 8 warps x 4 slices",
+        "128 rows, 16 columns, 2 warps x 4 slices",
+        "128 rows, 32 columns, 4 warps x 4 slices",
+        "256 rows, 32 columns, 8 warps x 4 slices",
+        "256 rows, 16 columns, 4 warps x 4 slices",
+        "256 rows, 32 columns, 4 warps x 4 slices, 2 K sweeps",
+        "256 rows, 32 columns, 8 warps x 4 slices, 1 block/CU"};
+    g_tile_batch = (g_tile128 >= 6 ? kGemm256RowTiles : kGemm128RowTiles) * kTileRows;
+    std::printf("tile: %d rows, %s\n", g_tile_batch,
+                kTileNames[g_tile128 >= 0 && g_tile128 <= 9 ? g_tile128 : 0]);
   } else {
     std::printf("tile: %s\n", g_tile2d_mode == 0 ? "one warp per 16 columns x 32 rows"
                                                : g_tile2d_mode == 1
@@ -812,7 +842,7 @@ int main(int argc, char** argv) {
   }
   std::mt19937 rng(12345);
   std::printf("== tiled int8 dense GEMM vs the wide GEMM (gfx1151, chunk %d) ==\n",
-              g_use128 ? kGemm128Batch : kGemmWideBatch);
+              g_use128 ? g_tile_batch : kGemmWideBatch);
   std::printf(
       "%-15s %-5s %9s %9s %7s %8s %8s %9s %9s %8s\n", "shape", "quant", "rows", "cols",
       "wide_ms", "tiled_ms", "speedup", "wide GB/s", "tiled GB/s", "rel");
@@ -825,7 +855,7 @@ int main(int argc, char** argv) {
       // the 32-row and 128-row rows of the table.
       const double bytes = static_cast<double>(shape.rows) *
                            RowBytes(spec.quant, shape.cols) *
-                           (static_cast<double>(g_use128 ? kGemm128Batch : kGemmWideBatch) /
+                           (static_cast<double>(g_use128 ? g_tile_batch : kGemmWideBatch) /
                             kGemmWideBatch);
       const double gbps_ref = bytes / (result.ref_ms * 1e6);
       const double gbps_tiled = bytes / (result.tiled_ms * 1e6);

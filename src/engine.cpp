@@ -1525,10 +1525,20 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // wide GEMM. LING3_GEMM_128=0 restores the wide tile everywhere.
   const char* gemm_128_env = std::getenv("LING3_GEMM_128");
   const bool gemm_128 = !(gemm_128_env != nullptr && gemm_128_env[0] == '0');
+  // LING3_GEMM_256=1 widens that tile to 256 activation rows (sixteen 16-row slices over
+  // the same staged weight block, four live slices per lane over eight warps), so a weight
+  // block is read once per 256 tokens. Kept behind the knob until it is measured; the
+  // shapes it does not win keep the 128-row tile.
+  const char* gemm_256_env = std::getenv("LING3_GEMM_256");
+  const bool gemm_256 = gemm_256_env != nullptr && gemm_256_env[0] == '1';
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
                   hipStream_t chunk_stream) {
+    if (gemm_256 && hip::LaunchGemmVwmma256(matrix, type, rows, cols, x, batch, x_stride,
+                                           y, y_stride, chunk_stream)) {
+      return;
+    }
     if (gemm_128 && hip::LaunchGemmVwmma128(matrix, type, rows, cols, x, batch, x_stride,
                                            y, y_stride, chunk_stream)) {
       return;

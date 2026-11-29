@@ -419,51 +419,64 @@ __global__ void GemmTile2dKernel(const std::uint8_t* weights, float* y, int rows
 }
 
 // ---------------------------------------------------------------------------
-// 128-row tile (LING3_GEMM_128): one block owns kGemm128Cols output columns and a
-// whole kGemm128Batch-row activation tile, and stages the block's weight rows for
-// one 256-code K-block in LDS once per tile. Every warp then loops its share of the
-// eight 16-row MMA slices over that one staged weight tile, so a weight block is
-// read once per 128 tokens instead of once per 32 -- the traffic per token falls 4x
-// with the tile's LDS footprint unchanged in kind (256 bytes per staged weight row,
-// so 16 KB for 64 rows against the one-warp tile's 4 KB for 16; 16 KB still leaves
-// four blocks per CU).
+// Multi-slice tile (LING3_GEMM_128 for kGemm128RowTiles = 8, LING3_GEMM_256 for 16):
+// one block owns kTileCols output columns and a whole kRowTiles*16-row activation
+// tile, and stages the block's weight rows for one 256-code K-block in LDS once per
+// tile. Every warp then loops its share of the tile's 16-row MMA slices over that one
+// staged weight tile, so a weight block is read once per tile instead of once per 32
+// tokens -- the traffic per tile falls as the slice count rises with the tile's LDS
+// footprint unchanged in kind (256 bytes per staged weight row, so 4 KB for 16 rows
+// and 8 KB for 32 against the one-warp tile's 4 KB for 16).
 //
 // The weight tile is the thing that must be shared: the activation slice for a
 // 16-row MMA is streamed from global (L2) per fragment, as in the one-warp tile,
 // and every warp of the block reads the same fragments, so L1 serves the block.
 //
-// How the eight slices are spread decides the accumulator count. The first shape of
-// this tile -- four warps, all eight slices per warp -- needs 64 floats per lane and
-// spills (measured: VGPR 192, scratch 1 104 bytes), so the tile is parametrised by
-// three counts and the shipped values are the measured winner (tools/gemm_bench.hip,
-// GEMM_BENCH_128=1 with GEMM_BENCH_128_TILE):
-//   kGemm128Groups        16-column groups per block, i.e. kGemm128Cols columns;
-//   kGemm128WarpsPerGroup warps per group, so the eight slices are split that many
-//                         ways (and as many threads share one staged row-half, which
-//                         keeps the staging time flat as the block grows);
-//   kGemm128Passes        extra split that sweeps K once per pass instead of using
-//                         warps: it keeps the warp count but stages every weight
-//                         block once per pass.
-// The kernel also asks for four blocks per CU (`__launch_bounds__`), and the hint is
-// what actually removes the spill's cost: free to choose, the four-slice tile still
-// compiles to 192 VGPRs with 588 bytes of scratch and runs 1.5-2.0x slower than with
-// the hint, which spends 256 VGPRs, spills 172 bytes and hides them. Asking for eight
-// blocks per CU falls back to the 192/588 allocation.
+// How the slices are spread decides the accumulator count, and the accumulator count
+// decides everything else: a lane holds 8 floats per 16x16 tile, so a block of
+// `kGroups * kWarpsPerGroup` warps covering `kRowTiles` slices needs
+// 8 * kRowTiles / (kWarpsPerGroup * kPasses) floats per lane. 32 floats (four slices)
+// fits; 64 (eight slices per warp) spills (measured: VGPR 192, scratch 1 104 bytes).
+// The tile is therefore parametrised by five counts and the shipped values are the
+// measured winners (tools/gemm_bench.hip, GEMM_BENCH_128=1 with GEMM_BENCH_128_TILE):
+//   kGroups        16-column groups per block, i.e. kGroups*16 columns;
+//   kWarpsPerGroup warps per group, so the slices are split that many ways (and as
+//                  many threads share one staged row-half, which keeps the staging
+//                  time flat as the block grows);
+//   kPasses        extra split that sweeps K once per pass instead of using warps:
+//                  it keeps the warp count but stages every weight block once per
+//                  pass, so it saves nothing on traffic;
+//   kRowTiles      16-row MMA slices per tile, i.e. the tile's activation rows/16;
+//   kMinBlocks     the `__launch_bounds__` occupancy hint. The hint is what actually
+//                  removes the spill's cost: free to choose, the four-slice 128-row
+//                  tile still compiles to 192 VGPRs with 588 bytes of scratch and
+//                  runs 1.5-2.0x slower than with the hint, which spends 256 VGPRs,
+//                  spills 172 bytes and hides them. Asking for eight blocks per CU
+//                  falls back to the 192/588 allocation.
 constexpr int kGemm128Groups = 2;          // 16-column groups per block
 constexpr int kGemm128WarpsPerGroup = 2;   // warps per group: half the slices each
 constexpr int kGemm128Passes = 1;
-constexpr int kGemm128Warps = kGemm128Groups * kGemm128WarpsPerGroup;
-constexpr int kGemm128Threads = kGemm128Warps * 32;
-constexpr int kGemm128Cols = kGemm128Groups * kTileRows;  // 32 output columns
-constexpr int kGemm128Rows = 8 * kTileRows;               // 128 activation rows
-constexpr int kGemm128SlicesPerWarp =
-    (kGemm128Rows / kTileRows) / (kGemm128WarpsPerGroup * kGemm128Passes);
-static_assert(kGemm128Rows == kGemm128Batch, "one tile per 128-row slice");
+constexpr int kGemm128RowTiles = 8;        // 16-row slices per tile -> 128 rows
+constexpr int kGemm128MinBlocks = 4;
+
+// The 256-row tile: the same 32-column block and 8 KB weight tile as the 128-row one,
+// but sixteen slices instead of eight, so each weight block is read once per 256 tokens.
+// Sixteen slices over four live slices per lane needs four warps per group (eight warps,
+// 256 threads) rather than two: the alternative -- two warps and two sequential 4-slice
+// groups -- re-stages every weight block for the second group and keeps the 128-row
+// tile's traffic. Half the threads so the register budget per lane is halved, so the
+// launch-bounds hint asks for two blocks per CU instead of four.
+constexpr int kGemm256Groups = 2;          // 16-column groups per block
+constexpr int kGemm256WarpsPerGroup = 4;   // warps per group: four slices each
+constexpr int kGemm256Passes = 1;
+constexpr int kGemm256RowTiles = 16;       // 16-row slices per tile -> 256 rows
+constexpr int kGemm256MinBlocks = 2;
 
 template <int QT, int kGroups = kGemm128Groups,
-          int kWarpsPerGroup = kGemm128WarpsPerGroup, int kPasses = kGemm128Passes>
-__global__ void __launch_bounds__(kGemm128WarpsPerGroup * kGroups * 32, 4)
-    GemmVwmma128Kernel(const std::uint8_t* weights, float* y, int rows,
+          int kWarpsPerGroup = kGemm128WarpsPerGroup, int kPasses = kGemm128Passes,
+          int kRowTiles = kGemm128RowTiles, int kMinBlocks = kGemm128MinBlocks>
+__global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
+    GemmVwmmaTileKernel(const std::uint8_t* weights, float* y, int rows,
                                    int cols, int row_bytes, int batch, int y_stride) {
   constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
                          : QT == kQ5K ? sizeof(BlockQ5K)
@@ -472,13 +485,15 @@ __global__ void __launch_bounds__(kGemm128WarpsPerGroup * kGroups * 32, 4)
   constexpr bool kPairFold = QT != kQ6K;
   constexpr bool kMinTerm = QT == kQ4K || QT == kQ5K;
   constexpr int kTileCols = kGroups * kTileRows;  // output columns per block
-  constexpr int kSlices = kGemm128Rows / kTileRows;
+  constexpr int kSlices = kRowTiles;
   constexpr int kSlicesPerWarp = kSlices / (kWarpsPerGroup * kPasses);
-  // Threads sharing one (row, half) of the staged weight block: one per half is the
-  // floor, so kWarpsPerGroup == 2 splits that half in two and kWarpsPerGroup == 1
-  // has one thread per half writing both of its parts.
-  constexpr int kPartBits = kWarpsPerGroup == 1 ? 0 : 1;
-  constexpr int kThreadParts = 2 >> kPartBits;
+  constexpr int kRows = kRowTiles * kTileRows;    // activation rows per tile
+  constexpr int kBlockThreads = kGroups * kWarpsPerGroup * 32;
+  // One staging unit is 16 of a row-half's 32 dwords, so a staged tile of kTileCols
+  // rows is kTileCols*4 units: exactly one per thread for the 128-row tile's four
+  // warps, and a two-step loop for the 256-row tile's eight.
+  constexpr int kStageUnits = kTileCols * 4;
+  static_assert(kRows <= kGemmTileBatch, "one tile per prepared-row batch");
   __shared__ std::uint32_t lds[kTileCols * kTileDwords];
 
   const int tid = threadIdx.x;
@@ -491,24 +506,17 @@ __global__ void __launch_bounds__(kGemm128WarpsPerGroup * kGroups * 32, 4)
   const int group = (tid >> 5) / kWarpsPerGroup;
   const int shard = (tid >> 5) % kWarpsPerGroup;
   const int n0 = blockIdx.x * kTileCols;
-  const int m0 = blockIdx.y * kGemm128Rows;
+  const int m0 = blockIdx.y * kRows;
   const int kblocks = cols / 256;
   const int scale_stride = kPreparedCols / 256;  // per-256-block scales
   const int group_stride = kPreparedCols / 32;   // per-32 sums and Q8_0 scales
 
-  // Two weight rows per lane: the staging row (this lane dequantises part
-  // `tid & (kWarpsPerGroup - 1)` of half `(tid >> kPartBits) & 1` of tile row
-  // `tid >> (kPartBits + 1)`) and the reading row (this lane holds column col of D,
-  // so it carries that weight row's block scales). Tail tiles clamp instead of
-  // reading past the matrix.
+  // Two weight rows per lane: the staging row (a staging unit of the tile's weight
+  // block, walked below) and the reading row (this lane holds column col of D, so it
+  // carries that weight row's block scales). Tail tiles clamp instead of reading past
+  // the matrix.
   const int w_tile_row = kTileRows * group + col;
-  const int stage_tile_row = tid >> (kPartBits + 1);
-  const int stage_half = (tid >> kPartBits) & 1;
-  const int stage_part = tid & (kWarpsPerGroup - 1);
-  const int stage_n = n0 + stage_tile_row < rows ? n0 + stage_tile_row : rows - 1;
   const int read_n = n0 + w_tile_row < rows ? n0 + w_tile_row : rows - 1;
-  const std::uint8_t* const stage_row =
-      weights + static_cast<std::size_t>(stage_n) * row_bytes;
   const std::uint8_t* const read_row =
       weights + static_cast<std::size_t>(read_n) * row_bytes;
 
@@ -540,10 +548,12 @@ __global__ void __launch_bounds__(kGemm128WarpsPerGroup * kGroups * 32, 4)
 
     for (int b = 0; b < kblocks; ++b) {
       __threadfence_block();
-#pragma unroll
-      for (int part = 0; part < kThreadParts; ++part) {
-        StageTilePart<QT>(stage_row + b * kBytes, lds, stage_tile_row, stage_half,
-                          stage_part * kThreadParts + part);
+      for (int unit = tid; unit < kStageUnits; unit += kBlockThreads) {
+        // Unit -> tile row `unit / 4`, half `(unit / 2) % 2`, part `unit % 2`.
+        const int row = unit >> 2;
+        const int n = n0 + row < rows ? n0 + row : rows - 1;
+        StageTilePart<QT>(weights + static_cast<std::size_t>(n) * row_bytes + b * kBytes,
+                          lds, row, (unit >> 1) & 1, unit & 1);
       }
       __syncthreads();
       const std::uint8_t* block = read_row + b * kBytes;
