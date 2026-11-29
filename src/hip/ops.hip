@@ -23,6 +23,20 @@ __global__ void KdaGateKernel(const float* pre, const float* bias, const float* 
   out[i] = (1.0f / (1.0f + expf(-(pre[i] + bias[i]) * scale))) * lower_bound;
 }
 
+// KdaGateKernel for a chunk: `blockIdx.y` selects the row, so the per-channel bias and
+// the per-head scale are indexed exactly as in the single-row kernel.
+__global__ void KdaGateRowsKernel(const float* pre, const float* bias, const float* a,
+                                  float* out, int channels, int head_dim,
+                                  float lower_bound) {
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= channels) {
+    return;
+  }
+  const int i = blockIdx.y * channels + j;
+  const float scale = a[j / head_dim];
+  out[i] = (1.0f / (1.0f + expf(-(pre[i] + bias[j]) * scale))) * lower_bound;
+}
+
 __global__ void SigmoidKernel(const float* x, float* out, int count) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -165,6 +179,16 @@ void LaunchKdaGate(const float* pre, const float* bias, const float* a,
                                                 static_cast<int>(channels),
                                                 static_cast<int>(head_dim),
                                                 lower_bound);
+}
+
+void LaunchKdaGateRows(const float* pre, const float* bias, const float* a,
+                       float* out, std::size_t rows, std::size_t channels,
+                       std::size_t head_dim, float lower_bound, hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned>((channels + kThreads - 1) / kThreads),
+                  static_cast<unsigned>(rows));
+  KdaGateRowsKernel<<<grid, kThreads, 0, stream>>>(
+      pre, bias, a, out, static_cast<int>(channels), static_cast<int>(head_dim),
+      lower_bound);
 }
 
 void LaunchSigmoid(const float* x, float* out, std::size_t count,

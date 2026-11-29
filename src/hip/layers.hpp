@@ -21,10 +21,26 @@ void LaunchConv1dStep(const float* x, const float* weight, float* state,
                       std::size_t channels, std::size_t slot, float* out,
                       hipStream_t stream, float* debug = nullptr);
 
+/// `LaunchConv1dStep` for `rows` consecutive rows: `x` and `out` are `[rows][channels]`
+/// with stride `x_stride`/`y_stride`, the rows are convolved in order against the
+/// carried state, and the state ends holding the last three rows. Each row's sum is
+/// accumulated over the same four window values in the same order as the single step,
+/// so the result is bit-identical to calling `LaunchConv1dStep` row by row.
+void LaunchConv1dRows(const float* x, const float* weight, float* state,
+                      std::size_t channels, std::size_t rows, std::size_t x_stride,
+                      std::size_t slot, float* out, std::size_t y_stride,
+                      hipStream_t stream);
+
 /// L2 normalisation over each `head_dim` slice of a `[heads][head_dim]` row:
 /// `y = x / max(||x||_2, eps)`.
 void LaunchL2Norm(const float* x, float* y, std::size_t heads,
                   std::size_t head_dim, float eps, hipStream_t stream);
+
+/// `LaunchL2Norm` for `rows` consecutive rows of stride `row_stride`: one block per
+/// (row, head), with the same per-head reduction as the single row.
+void LaunchL2NormRows(const float* x, float* y, std::size_t heads,
+                      std::size_t head_dim, std::size_t rows, std::size_t row_stride,
+                      float eps, hipStream_t stream);
 
 /// Rotary embedding on the first `n_rot` dimensions of each head.
 /// `neox` (default for this family) rotates the pair `(i, i + n_rot/2)`;

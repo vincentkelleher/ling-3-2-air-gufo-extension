@@ -14,6 +14,11 @@ void LaunchKdaGate(const float* pre, const float* bias, const float* a,
                    float* out, std::size_t channels, std::size_t head_dim,
                    float lower_bound, hipStream_t stream);
 
+/// `LaunchKdaGate` for `rows` consecutive rows of stride `channels`.
+void LaunchKdaGateRows(const float* pre, const float* bias, const float* a,
+                       float* out, std::size_t rows, std::size_t channels,
+                       std::size_t head_dim, float lower_bound, hipStream_t stream);
+
 /// `out[i] = 1 / (1 + exp(-x[i]))`
 void LaunchSigmoid(const float* x, float* out, std::size_t count,
                    hipStream_t stream);

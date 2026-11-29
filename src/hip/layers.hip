@@ -37,6 +37,49 @@ __global__ void Conv1dStepKernel(const float* x, const float* weight,
   slice[2 * channels + c] = window[3];
 }
 
+// The same four-tap window as Conv1dStepKernel, walked over a tile of rows: rows are
+// convolved left to right inside the tile, so every row's sum sees the identical window
+// values in the identical order and only the three rows before the tile have to be read
+// back (from `x`, or from the carried state for the first three rows of the chunk).
+__global__ void Conv1dRowsKernel(const float* x, const float* weight, float* state,
+                                 float* out, int channels, int rows, int row_tile,
+                                 int x_stride, int y_stride, int slot) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int first = blockIdx.y * row_tile;
+  if (c >= channels || first >= rows) {
+    return;
+  }
+  const int last = first + row_tile < rows ? first + row_tile : rows;
+  float* slice = state + static_cast<std::size_t>(slot) * 3 * channels;
+  const float* w = weight + c * 4;
+  auto window_at = [&](int i) -> float {
+    if (i >= 0) {
+      return x[static_cast<std::size_t>(i) * x_stride + c];
+    }
+    return slice[static_cast<std::size_t>(i + 3) * channels + c];
+  };
+  float s0 = window_at(first - 3);
+  float s1 = window_at(first - 2);
+  float s2 = window_at(first - 1);
+  for (int i = first; i < last; ++i) {
+    const float v = x[static_cast<std::size_t>(i) * x_stride + c];
+    float sum = 0.0f;
+    sum += w[0] * s0;
+    sum += w[1] * s1;
+    sum += w[2] * s2;
+    sum += w[3] * v;
+    out[static_cast<std::size_t>(i) * y_stride + c] = sum;
+    s0 = s1;
+    s1 = s2;
+    s2 = v;
+  }
+  if (last == rows) {
+    slice[c] = s0;
+    slice[channels + c] = s1;
+    slice[2 * channels + c] = s2;
+  }
+}
+
 __global__ void L2NormKernel(const float* x, float* y, int heads, int head_dim,
                              float eps) {
   const int head = blockIdx.x;
@@ -45,6 +88,37 @@ __global__ void L2NormKernel(const float* x, float* y, int heads, int head_dim,
   }
   const float* source = x + static_cast<std::size_t>(head) * head_dim;
   float* target = y + static_cast<std::size_t>(head) * head_dim;
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+    sum += source[i] * source[i];
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down(sum, offset);
+  }
+  __shared__ float warp_sums[32];
+  if ((threadIdx.x & 31) == 0) {
+    warp_sums[threadIdx.x >> 5] = sum;
+  }
+  __syncthreads();
+  float total = 0.0f;
+  for (int w = 0; w < static_cast<int>((blockDim.x + 31) / 32); ++w) {
+    total += warp_sums[w];
+  }
+  const float norm = sqrtf(total);
+  const float scale = 1.0f / (norm < eps ? eps : norm);
+  for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+    target[i] = source[i] * scale;
+  }
+}
+
+__global__ void L2NormRowsKernel(const float* x, float* y, int heads, int head_dim,
+                                 int row_stride, float eps) {
+  const int head = blockIdx.x;
+  const int row = blockIdx.y;
+  const float* source = x + static_cast<std::size_t>(row) * row_stride +
+                        static_cast<std::size_t>(head) * head_dim;
+  float* target = y + static_cast<std::size_t>(row) * row_stride +
+                  static_cast<std::size_t>(head) * head_dim;
   float sum = 0.0f;
   for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
     sum += source[i] * source[i];
@@ -478,10 +552,34 @@ void LaunchConv1dStep(const float* x, const float* weight, float* state,
       debug);
 }
 
+void LaunchConv1dRows(const float* x, const float* weight, float* state,
+                      std::size_t channels, std::size_t rows, std::size_t x_stride,
+                      std::size_t slot, float* out, std::size_t y_stride,
+                      hipStream_t stream) {
+  // Rows per block: enough tiles to fill the GPU on a chunk, and each tile re-reads only
+  // the three rows the tile before it ended on.
+  constexpr std::size_t kRowTile = 32;
+  const dim3 grid(static_cast<unsigned>((channels + kThreads - 1) / kThreads),
+                  static_cast<unsigned>((rows + kRowTile - 1) / kRowTile));
+  Conv1dRowsKernel<<<grid, kThreads, 0, stream>>>(
+      x, weight, state, out, static_cast<int>(channels), static_cast<int>(rows),
+      static_cast<int>(kRowTile), static_cast<int>(x_stride), static_cast<int>(y_stride),
+      static_cast<int>(slot));
+}
+
 void LaunchL2Norm(const float* x, float* y, std::size_t heads,
                   std::size_t head_dim, float eps, hipStream_t stream) {
   L2NormKernel<<<static_cast<int>(heads), 128, 0, stream>>>(
       x, y, static_cast<int>(heads), static_cast<int>(head_dim), eps);
+}
+
+void LaunchL2NormRows(const float* x, float* y, std::size_t heads,
+                      std::size_t head_dim, std::size_t rows, std::size_t row_stride,
+                      float eps, hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(rows));
+  L2NormRowsKernel<<<grid, 128, 0, stream>>>(
+      x, y, static_cast<int>(heads), static_cast<int>(head_dim),
+      static_cast<int>(row_stride), eps);
 }
 
 void LaunchRope(float* x, std::size_t heads, std::size_t head_dim,

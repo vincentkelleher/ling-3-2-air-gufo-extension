@@ -24,6 +24,7 @@
 #include "src/hip/attention.hpp"
 #include "src/hip/layers.hpp"
 #include "src/hip/moe.hpp"
+#include "src/hip/ops.hpp"
 
 namespace {
 
@@ -171,6 +172,19 @@ void Check(bool ok, const char* what, double measured, double expected) {
   } else {
     std::printf("ok   %-28s %.6g\n", what, measured);
   }
+}
+
+/// Number of elements that differ bitwise; the batched kernels are expected to differ
+/// from the per-row reference in none, so this is the quantity to report.
+std::size_t CountDiffering(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) {
+    return a.size() > b.size() ? a.size() : b.size();
+  }
+  std::size_t differing = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    differing += a[i] == b[i] ? 0 : 1;
+  }
+  return differing;
 }
 
 #define HIP_CHECK(call)                                                       \
@@ -403,6 +417,63 @@ int main() {
     HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dw)); HIP_CHECK(hipFree(ds)); HIP_CHECK(hipFree(dy));
   }
 
+  // The batched-kernel cases below draw from their own generator: the per-row cases after
+  // them are pinned to the shared stream and their numbers are quoted in the notes.
+  std::mt19937 rows_rng(7);
+  std::uniform_real_distribution<float> rows_dist(-1.0f, 1.0f);
+
+  // Causal conv1d over a chunk of rows: every row must match the single step bit for bit
+  // (same four window values, same accumulation order) and the state must end where 67
+  // single steps leave it. 67 rows crosses the kernel's 32-row tile boundary twice.
+  {
+    const int channels = 16, rows = 67;
+    std::vector<float> xs(static_cast<std::size_t>(rows) * channels), weight(4 * channels);
+    std::vector<float> state0(3 * channels);
+    for (auto& v : xs) v = rows_dist(rows_rng);
+    for (auto& v : weight) v = rows_dist(rows_rng);
+    for (auto& v : state0) v = rows_dist(rows_rng);
+    std::vector<float> stepped_out(xs.size());
+    std::vector<float> stepped_state(state0);
+    float *sx, *sw, *ss, *sy;
+    HIP_CHECK(hipMalloc(&sx, channels * sizeof(float)));
+    HIP_CHECK(hipMalloc(&sw, weight.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&ss, state0.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&sy, channels * sizeof(float)));
+    HIP_CHECK(hipMemcpy(sw, weight.data(), weight.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ss, state0.data(), state0.size() * sizeof(float), hipMemcpyHostToDevice));
+    for (int r = 0; r < rows; ++r) {
+      HIP_CHECK(hipMemcpy(sx, xs.data() + static_cast<std::size_t>(r) * channels,
+                          channels * sizeof(float), hipMemcpyHostToDevice));
+      hipk::LaunchConv1dStep(sx, sw, ss, channels, 0, sy, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(stepped_out.data() + static_cast<std::size_t>(r) * channels, sy,
+                          channels * sizeof(float), hipMemcpyDeviceToHost));
+    }
+    HIP_CHECK(hipMemcpy(stepped_state.data(), ss, state0.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+
+    float *rx, *rs, *ry;
+    HIP_CHECK(hipMalloc(&rx, xs.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&rs, state0.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&ry, xs.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(rx, xs.data(), xs.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(rs, state0.data(), state0.size() * sizeof(float), hipMemcpyHostToDevice));
+    hipk::LaunchConv1dRows(rx, sw, rs, channels, rows, channels, 0, ry, channels, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> rows_out(xs.size()), rows_state(state0.size());
+    HIP_CHECK(hipMemcpy(rows_out.data(), ry, xs.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(rows_state.data(), rs, state0.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    Check(CountDiffering(rows_out, stepped_out) == 0,
+          "conv1d rows vs steps differ",
+          static_cast<double>(CountDiffering(rows_out, stepped_out)), 0.0);
+    Check(CountDiffering(rows_state, stepped_state) == 0,
+          "conv1d rows state vs steps differ",
+          static_cast<double>(CountDiffering(rows_state, stepped_state)), 0.0);
+    HIP_CHECK(hipFree(sx)); HIP_CHECK(hipFree(sw)); HIP_CHECK(hipFree(ss)); HIP_CHECK(hipFree(sy));
+    HIP_CHECK(hipFree(rx)); HIP_CHECK(hipFree(rs)); HIP_CHECK(hipFree(ry));
+  }
+
   // L2 normalisation per head.
   {
     const int heads = 4, dim = 32;
@@ -428,6 +499,81 @@ int main() {
     for (std::size_t i = 0; i < actual.size(); ++i) worst = std::max(worst, std::fabs(static_cast<double>(actual[i]) - expected[i]));
     Check(worst <= 1e-5, "l2norm max abs error", worst, 1e-5);
     HIP_CHECK(hipFree(dv)); HIP_CHECK(hipFree(dy));
+  }
+
+  // Batched L2 norm: a 4-row chunk normalised in one launch must equal four single rows,
+  // and the batched KDA gate must equal the per-row gate, bit for bit.
+  {
+    const int heads = 4, dim = 32, rows = 4;
+    const int channels = heads * dim;
+    std::vector<float> values(static_cast<std::size_t>(rows) * channels);
+    for (auto& v : values) v = rows_dist(rows_rng);
+    std::vector<float> single(values.size());
+    float *dv, *dy;
+    HIP_CHECK(hipMalloc(&dv, channels * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy, channels * sizeof(float)));
+    for (int r = 0; r < rows; ++r) {
+      const std::size_t offset = static_cast<std::size_t>(r) * channels;
+      HIP_CHECK(hipMemcpy(dv, values.data() + offset, channels * sizeof(float),
+                          hipMemcpyHostToDevice));
+      hipk::LaunchL2Norm(dv, dy, heads, dim, 1e-6f, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(single.data() + offset, dy, channels * sizeof(float),
+                          hipMemcpyDeviceToHost));
+    }
+    float *rv, *ry;
+    HIP_CHECK(hipMalloc(&rv, values.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&ry, values.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(rv, values.data(), values.size() * sizeof(float), hipMemcpyHostToDevice));
+    hipk::LaunchL2NormRows(rv, ry, heads, dim, rows, channels, 1e-6f, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> batched(values.size());
+    HIP_CHECK(hipMemcpy(batched.data(), ry, values.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    Check(CountDiffering(batched, single) == 0, "l2norm rows vs single rows differ",
+          static_cast<double>(CountDiffering(batched, single)), 0.0);
+    HIP_CHECK(hipFree(dv)); HIP_CHECK(hipFree(dy));
+    HIP_CHECK(hipFree(rv)); HIP_CHECK(hipFree(ry));
+  }
+  {
+    const int heads = 4, dim = 32, rows = 4;
+    const int channels = heads * dim;
+    const float lower_bound = -5.0f;
+    std::vector<float> pre(static_cast<std::size_t>(rows) * channels), bias(channels),
+        a(channels);
+    for (auto& v : pre) v = rows_dist(rows_rng);
+    for (auto& v : bias) v = rows_dist(rows_rng);
+    for (auto& v : a) v = rows_dist(rows_rng);
+    std::vector<float> single(pre.size());
+    float *dp, *db, *da, *dy;
+    HIP_CHECK(hipMalloc(&dp, channels * sizeof(float)));
+    HIP_CHECK(hipMalloc(&db, channels * sizeof(float)));
+    HIP_CHECK(hipMalloc(&da, channels * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy, channels * sizeof(float)));
+    HIP_CHECK(hipMemcpy(db, bias.data(), channels * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(da, a.data(), channels * sizeof(float), hipMemcpyHostToDevice));
+    for (int r = 0; r < rows; ++r) {
+      const std::size_t offset = static_cast<std::size_t>(r) * channels;
+      HIP_CHECK(hipMemcpy(dp, pre.data() + offset, channels * sizeof(float),
+                          hipMemcpyHostToDevice));
+      hipk::LaunchKdaGate(dp, db, da, dy, channels, dim, lower_bound, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(single.data() + offset, dy, channels * sizeof(float),
+                          hipMemcpyDeviceToHost));
+    }
+    float *rp, *ry;
+    HIP_CHECK(hipMalloc(&rp, pre.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&ry, pre.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(rp, pre.data(), pre.size() * sizeof(float), hipMemcpyHostToDevice));
+    hipk::LaunchKdaGateRows(rp, db, da, ry, rows, channels, dim, lower_bound, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> batched(pre.size());
+    HIP_CHECK(hipMemcpy(batched.data(), ry, pre.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    Check(CountDiffering(batched, single) == 0, "kda gate rows vs single rows differ",
+          static_cast<double>(CountDiffering(batched, single)), 0.0);
+    HIP_CHECK(hipFree(dp)); HIP_CHECK(hipFree(db)); HIP_CHECK(hipFree(da));
+    HIP_CHECK(hipFree(dy)); HIP_CHECK(hipFree(rp)); HIP_CHECK(hipFree(ry));
   }
 
   // RoPE (neox pairing) on the first 64 dims of a 192-wide head.

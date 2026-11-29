@@ -1575,28 +1575,31 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
            m.bh, M, n_embd, m.kchg_beta, heads, stream);
       Gemm(dev(layer.kda_g_a), Storage(layer.kda_g_a.type), kda_inner, n_embd,
            m.bh, M, n_embd, m.kchg_ga, kda_inner, stream);
-      for (int i = 0; i < M; ++i) {
-        const std::size_t row = static_cast<std::size_t>(i) * n_embd;
-        const std::size_t slot = static_cast<std::size_t>(i) * kda_inner;
-        hip::LaunchConv1dStep(m.bq + slot, static_cast<const float*>(dev(layer.kda_conv_q)),
-                              m.conv_state[il], kda_inner, 0, m.kchg_q + slot, stream);
-        hip::LaunchSilu(m.kchg_q + slot, m.kchg_q + slot, kda_inner, stream);
-        hip::LaunchConv1dStep(m.bk + slot, static_cast<const float*>(dev(layer.kda_conv_k)),
-                              m.conv_state[il], kda_inner, 1, m.kchg_k + slot, stream);
-        hip::LaunchSilu(m.kchg_k + slot, m.kchg_k + slot, kda_inner, stream);
-        hip::LaunchConv1dStep(m.bv + slot, static_cast<const float*>(dev(layer.kda_conv_v)),
-                              m.conv_state[il], kda_inner, 2, m.kchg_v + slot, stream);
-        hip::LaunchSilu(m.kchg_v + slot, m.kchg_v + slot, kda_inner, stream);
-        hip::LaunchL2Norm(m.kchg_q + slot, m.kchg_q + slot, heads, kda_dim, eps, stream);
-        hip::LaunchL2Norm(m.kchg_k + slot, m.kchg_k + slot, heads, kda_dim, eps, stream);
-        hip::LaunchKdaGate(m.kchg_gate + slot,
-                           static_cast<const float*>(dev(layer.kda_dt)),
-                           static_cast<const float*>(dev(layer.kda_a)), m.kchg_gate + slot,
-                           kda_inner, kda_dim, c.kda_gate_lower_bound, stream);
-        hip::LaunchSigmoid(m.kchg_beta + static_cast<std::size_t>(i) * heads,
-                           m.kchg_beta + static_cast<std::size_t>(i) * heads, heads,
-                           stream);
-      }
+      // The conv, SiLU, L2 norm, gate and beta sigmoid are the same per-row maths over
+      // contiguous row-major buffers, so each one is one launch for the chunk: the
+      // per-row loop was 10 launches of a few thousand elements per row (0.85 s of the
+      // 2420-row pass, essentially all launch overhead). Same per-row fp32 order.
+      const std::size_t rows = static_cast<std::size_t>(M);
+      hip::LaunchConv1dRows(m.bq, static_cast<const float*>(dev(layer.kda_conv_q)),
+                            m.conv_state[il], kda_inner, rows, kda_inner, 0, m.kchg_q,
+                            kda_inner, stream);
+      hip::LaunchSilu(m.kchg_q, m.kchg_q, rows * kda_inner, stream);
+      hip::LaunchConv1dRows(m.bk, static_cast<const float*>(dev(layer.kda_conv_k)),
+                            m.conv_state[il], kda_inner, rows, kda_inner, 1, m.kchg_k,
+                            kda_inner, stream);
+      hip::LaunchSilu(m.kchg_k, m.kchg_k, rows * kda_inner, stream);
+      hip::LaunchConv1dRows(m.bv, static_cast<const float*>(dev(layer.kda_conv_v)),
+                            m.conv_state[il], kda_inner, rows, kda_inner, 2, m.kchg_v,
+                            kda_inner, stream);
+      hip::LaunchSilu(m.kchg_v, m.kchg_v, rows * kda_inner, stream);
+      hip::LaunchL2NormRows(m.kchg_q, m.kchg_q, heads, kda_dim, rows, kda_inner, eps,
+                            stream);
+      hip::LaunchL2NormRows(m.kchg_k, m.kchg_k, heads, kda_dim, rows, kda_inner, eps,
+                            stream);
+      hip::LaunchKdaGateRows(m.kchg_gate, static_cast<const float*>(dev(layer.kda_dt)),
+                             static_cast<const float*>(dev(layer.kda_a)), m.kchg_gate, rows,
+                             kda_inner, kda_dim, c.kda_gate_lower_bound, stream);
+      hip::LaunchSigmoid(m.kchg_beta, m.kchg_beta, rows * heads, stream);
       // Chunked delta rule (sub-chunks of 16 rows, UT transform, matmuls over the state)
       // by default: 11x on the stage standalone (`tools/kda_bench.hip`), pp2048 170 ->
       // 219 tok/s, golden 4/4, decode unchanged. LING3_KDA_CHUNKWISE=0 restores the
