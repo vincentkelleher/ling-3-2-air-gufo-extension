@@ -644,3 +644,26 @@ mis-sized grid is 512 blocks of 256 threads = 512 router rows, and the 8 192 is 
 `ssm_beta` rows. Reading those two as row counts sent this lane hunting for an 8 192-row matrix
 that does not exist in the model; the trace's `workgroup_size_x / 32` (tokens per launch) is the
 cheaper cross-check.
+
+## Batched KDA epilogues: 271 -> 338.3 tok/s (2026-11-29)
+
+The KDA layers still issued three conv1d, three silu, two L2-norm and one gate/beta launch per row:
+~90k launches per pass, 0.85 s of kernel time and about 1 s of host gap. One launch per layer now
+covers the whole 256-row chunk (state carried across rows inside the kernel, same fp32 order per
+row); the per-row launch counts and times:
+
+| stage | before | after | launches |
+| --- | --- | --- | --- |
+| conv1d (3 per row) | 0.310 s | **0.033 s** | 254 205 -> 1 050 |
+| silu (3 per row) | 0.230 s | **0.027 s** | 255 107 -> 2 057 |
+| L2-norm (2 per row) | 0.200 s | **0.018 s** | 169 470 -> 700 |
+| kda gate + beta sigmoid | 0.110 s | **0.013 s** | 84 735 -> 350 |
+
+pp2048 271.0 -> **338.3-338.9** median of 3 (7.14 s per pass); golden 4/4; decode unchanged;
+live :8080 2 414-token prompt **338.92**; deployed digest `8482ee572eb1`.
+
+**Diagnosed, not taken** (`GemmDotRow<kF32>`, 0.92 s / 24 846 launches): `Storage()` maps every type
+other than Q4_0/Q5_K/Q6_K/Q8_0 to kF32, so the router `ffn_gate_inp` (512x2560, 40 layers, 0.71 s)
+and `ssm_beta` (32x2560, 35 layers, 0.21 s) never reach the wide tile; `LaunchGemm` slices F32 at
+`kMaxGemmBatch = 8`, so each weight row is read 32x per chunk (~6.7 GB at ~93 GB/s). A 32-token F32
+tile with warp-per-row keeps `DotRow<kF32>`'s lane order, so this one can be done exactly.
