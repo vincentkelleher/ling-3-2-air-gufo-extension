@@ -466,6 +466,99 @@ stage 3 of this card was meant to remove.
 `tests/mtp_test.cpp` 0 failures (restore round-trip, `VerifyDrafts` rows and the state digest still
 bit-exact).
 
+#### D4 iteration 3 results (measured 2026-11-29, GPU exclusive, one session)
+
+**Verdict: the cheap verify is impossible on this engine's arithmetic, and the served path is now
+proven exact by construction instead of by numerical agreement. Speculation is still slower than
+plain decode — 24.8 vs 26.0 tok/s — and that gap is the MTP draft forward, which is the whole of
+the remaining loss. The 2-row chunked verify was removed from the serving step. A separate,
+pre-existing defect is now the blocker for the HTTP byte-identity gate: plain decode itself is not
+reproducible across processes.**
+
+**1. Why the 2-row chunked verify cannot be the cheap path.** `LING3_MTP_CHUNK_EQUIV=1` (new
+diagnostic in `tests/mtp_test.cpp`, section 3b) runs one 2-row `VerifyDrafts` pass and two
+`ForwardToken` calls from the same frontier and compares both the per-layer state digest and the
+logits after the last row:
+
+| measurement | result |
+| --- | --- |
+| layers whose state digest differs (of 43) | **40-43** (all KDA and all MLA layers) |
+| logits that differ after the 2nd row (of 157 184) | **157 184**, worst abs delta **0.285-0.695** |
+| KDA digests in two layers | **NaN** on the chunked side, finite on the token side |
+| same pair, two processes | row 0 accepts the draft in one and rejects it in the next |
+
+So the chunk pass is not a slightly-rounded copy of two token steps: it is a different arithmetic
+path (GEMV per token vs the batched GEMM/GemmWide and the batched chunkwise delta rule) and, at
+row counts this small, it also reads scratch the token path never wrote — which is where the NaNs
+and the process-to-process disagreement come from. A served speculative request therefore accepted
+drafts the trunk would have rejected, at the very first step (first divergence at token 2). This is
+the measured cause; it is not a bookkeeping bug in the re-feed range or the position.
+
+**2. The step, exact and without the snapshot pair.** `DecodeStep` now drafts with the MTP head and
+verifies with the *token path itself*: `current` is fed through `ForwardToken` (exactly the pass
+plain decode runs) and the argmax it produces is the trunk's next token; the draft is accepted when
+it matches, and only then is it published and fed. Every published token is therefore the token
+path's own argmax from the token path's own state, so the served stream equals plain decode by
+construction. `SnapshotState`/`RestoreState` are gone from the hot path: `ForwardMtp` writes only
+block 42's cache row for the position (plus shared scratch), and the trunk feed re-appends that row
+from the same `(h_p-1, x_p)` pairing. Two more defects fixed in the same step: the terminating token
+of the *second* selection was published as text (the plain step stops without advancing), and the
+second feed had no context guard.
+
+| measurement (HTTP, greedy, 64 tokens, `--context 4096`) | spec OFF | spec ON (chunk verify, iter. 2) | spec ON (token-path verify) |
+| --- | --- | --- | --- |
+| tok/s, prompt 0 | 26.05 | 14.62 | **24.89** |
+| tok/s, prompt 1 | 26.01 | 13.04 | **24.77** |
+| tok/s, prompt 2 | 26.02 | 13.56 | **24.74** |
+| step cost | 38.5 ms/token | 140 ms/step | **65 ms/step** |
+| `usage.draft_tokens` / `_accepted` | 0 / 0 | 107 / 82 (76.6 %) | 117 / 73 (62.4 %) |
+
+The two verifiers differ in acceptance (76.6 % vs 62.4 %) because the chunk pass's row 0 was
+accepting drafts the token path does not produce; the token-path figure is the model's real
+acceptance rate. Step cost attribution, both measured on the same session shape: two token feeds
+(2 x ~30 ms inside a step, cheaper than the 38.5 ms stand-alone step because the host's publish and
+snapshot bookkeeping is amortised) plus the MTP draft forward; the chunk verify plus its two
+snapshot/restore pairs accounted for the difference between 140 and 65 ms per step.
+
+**3. The ceiling.** Exactness forces one trunk pass per published token: a pass is what confirms a
+token, so K tokens need K passes no matter how many drafts are in flight. A speculative step is 2
+feeds + 1 draft forward for 2 tokens, i.e. `2 / (2 + draft)` of plain decode: at 100 % acceptance
+that is ~0.94x plain, and at the measured 62.4 % it is 0.95x — the loss *is* the draft forward.
+Beating plain decode needs more than one trunk token confirmed per weight read, which is exactly
+the multi-row pass that cannot be made state-exact here. **Ceiling: plain decode (26.0 tok/s);
+speculation is a ~5 % loss at best on the current kernel set.** The route to a real win is a
+multi-row pass whose per-row reduction order is the single-row kernel's (stage the expert weights
+once, dot each row in its own order) — a new kernel family, not a bookkeeping fix.
+
+**4. New blocker for (a): plain decode is not reproducible across processes.** Byte identity cannot
+be demonstrated through HTTP on this build because the *reference* is unstable. Three runs of the
+same greedy request in three fresh processes, `LING3_SPEC_DRAFTS=0`, first request in the session:
+
+| prompt | run 1 | run 2 |
+| --- | --- | --- |
+| `The capital of France is` | `.\n\n\n\n\n\n\nThe problem seems to ask a question` | `.` + 63 newlines |
+| `Here is one fact about the red fox. Where does it live?` | `\n\nA) The Red Fox1\n\n 2,3 32, 31` | `\n\n answer\n0\n1\n**\naux1` |
+| `Question: What is 17 times 23? Answer:` | ` 37 times 37 times 23 equals 37 times` | ` 339117 times 233 = \nASSISTATION` |
+
+First divergence at token 2-7 of the completion, on the same binary and the same GGUF. The same
+instability appears with requests 2 and 3 of a session under both settings and is unchanged by
+request order, so it is not a speculation artefact: it is a pre-existing serving-path
+nondeterminism (state carried between requests, and/or a short chunk — 5, 12 and 8 prompt rows —
+reading rows a previous pass left in the batch scratch, the same class of defect the 2-row verify
+exhibits above). **It has to be fixed before any HTTP byte-identity gate is measurable**; until
+then the exactness evidence is the engine-level one: `ling3_air_mtp_test` 0 failures, speculative
+loop 16/16 accepted with tokens and logits delta 0 and an identical state digest over 32 tokens,
+plus the by-construction argument in §2.
+
+**Quality.** `ling3_air_mtp_test` 0 failures (16/16 drafts accepted, logits delta 0, state digest
+identical); the runner change touches no engine kernel.
+
+**Environment note.** In this lane `/work` was absent and the pinned devshell had to be entered
+through `podman` (`d4i3/pod.sh`: `gufo-nix:/nix`, `ling32-work:/work`, this worktree at `/repo`,
+`nix develop -c sh`); `cmake --build /work/ext-gpu-test` recompiles the extension in ~13 s once the
+objects are dropped, and the HTTP comparison runs `gufo serve` inside the container on ports 8133+
+rather than through the `ls-ling32` instance on :8080.
+
 ### D5 (optional, gated) — Attention re-quantisation
 
 Only if D1–D4 land and more single-token decode is wanted: Q8_0 attention → Q6_K (bytes -25 %) or
