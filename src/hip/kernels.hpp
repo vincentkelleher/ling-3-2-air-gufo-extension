@@ -155,6 +155,17 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                     std::size_t x_stride, float* y, std::size_t y_stride,
                     hipStream_t stream);
 
+/// Tiled int8 GEMM (LING3_GEMM_WMMA) for the chunk projections: the same shapes and the
+/// same prepared activations as `LaunchGemmWide`, on the wave32 IU8 matrix cores. A block
+/// stages 16 weight rows into LDS per 256-code block, feeds them to two 16-row MMAs (32
+/// tokens per weight read) and applies the prepared per-block/per-group float scales after
+/// the integer accumulation. Returns false for a storage or shape it does not stage
+/// (F32, non-multiple-of-256 widths), and the caller keeps `LaunchGemmWide` for those.
+[[nodiscard]] bool LaunchGemmVwmma(const void* weights, StorageType type,
+                                   std::size_t rows, std::size_t cols, const float* x,
+                                   std::size_t batch, std::size_t x_stride, float* y,
+                                   std::size_t y_stride, hipStream_t stream);
+
 /// Quantizes `cols` activations in 256-wide blocks into `values` (cols int8s)
 /// and `scales` (cols/256 floats). Powers the prepared-activation GEMV path.
 void LaunchQuantizeActivations(const float* x, std::size_t cols,

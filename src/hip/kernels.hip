@@ -1078,140 +1078,14 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
 }
 
 // ---------------------------------------------------------------------------
-// Tiled WMMA iu8 expert GEMM (LING3_WMMA_MOE, tools/expert_gemm_bench.hip).
-//
-// gfx1151 wave32 v_wmma_i32_16x16x16_iu8. The fragment map below is measured by
-// tools/wmma_iu8_layout_probe.hip -- it is not the wave64 map, not the f16 map
-// and not llama.cpp's RDNA3 tile, so do not re-guess it:
-//   A (activations, signed): 16 rows x 16 k. Row r lives in lane 2r for r < 8 and
-//     lane 2r + 1 for r >= 8, and that lane's 16 bytes are k 0..15. The other 16
-//     lanes of the operand space are dead.
-//   B (weight codes, signed): 16 columns x 16 k. Column c lives in lanes c and
-//     c + 16 (2x replication, which is why 512 operand bytes carry a 256-value
-//     matrix), 16 bytes = k 0..15.
-//   D: (lane L, dword d) = row d + 8*(L/16), column L%16; 8 int32 per lane.
-//   neg_a / neg_b select each operand's *signedness* (both true = signed x
-//     signed); they are not negations.
-//
-// The mma is 16 deep in K, which is exactly one Q6_K group, so Q6_K needs one
-// mma and one float fold per group. Q6_K codes are centred at 32 while staging
-// (a per-byte -32 with no borrow, see Centre32), which cancels the engine dot's
-// -32*sum(q) term; Q4_K keeps uncentred codes and pays its dmin*m*sum(q) term
-// with a per-group activation sum read.
+// Tiled int8 matrix-core GEMMs (the routed expert path behind LING3_WMMA_MOE and
+// the dense chunk projections behind LING3_GEMM_WMMA). The measured wave32 IU8
+// fragment map and the LDS weight-tile staging are shared, so they live in
+// src/hip/wmma_iu8.hip; the dense GEMM is in src/hip/gemm_wmma.hip and both are
+// compiled here and by tools/gemm_bench.hip and tools/expert_gemm_bench.hip.
 // ---------------------------------------------------------------------------
-typedef int v4i __attribute__((ext_vector_type(4)));
-typedef int v8i __attribute__((ext_vector_type(8)));
-
-__device__ __forceinline__ v8i MmaIu8(const uint4& a, const uint4& b,
-                                      const v8i& c) {
-  v4i av;
-  v4i bv;
-  std::memcpy(&av, &a, sizeof(av));
-  std::memcpy(&bv, &b, sizeof(bv));
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, av, true, bv, c, false);
-}
-
-constexpr int kWmmaWarps = 4;
-constexpr int kWmmaThreads = kWmmaWarps * 32;
-constexpr int kWmmaColumns = kWmmaWarps * 16;  // output columns per block
-constexpr int kTileRows = 16;                  // activation rows per mma tile
-constexpr int kTileDwords = 64;  // one 256-code block of one weight row
-
-/// LDS dword index of dword d (0..63, holding codes 4d..4d+3) of tile row n. The
-/// swizzle permutes whole 16-byte quads, so the 16 lanes reading the same quad of
-/// 16 different rows spread over the banks while a lane's uint4 load stays
-/// contiguous (a XOR by a multiple of 4).
-__device__ __forceinline__ int Swzl(int n, int d) {
-  return n * kTileDwords + 4 * ((d >> 2) ^ (n & 7)) + (d & 3);
-}
-
-/// Per-byte subtraction of 32 from 6-bit Q6_K codes: x + 0x60 per byte cannot
-/// carry out of a byte (codes <= 63), and the final XOR of the top bit turns
-/// code + 96 into code - 32 in two's complement.
-__device__ __forceinline__ std::uint32_t Centre32(std::uint32_t codes) {
-  return (codes + 0x60606060u) ^ 0x80808080u;
-}
-
-/// GGUF K-quant blocks are 144/210 bytes and a Q6_K row is a multiple of 210, so
-/// a block's fields are only guaranteed 2-byte aligned: every read below is a
-/// plain 4-byte global load through a byte pointer (memcpy form, so no alignment
-/// assumption), which the ISA serves for any address.
-__device__ __forceinline__ std::uint32_t LoadU32(const std::uint8_t* p) {
-  std::uint32_t value = 0;
-  std::memcpy(&value, p, sizeof(value));
-  return value;
-}
-
-/// Dequantise one 256-code block of one weight row into the LDS tile. Lane l
-/// owns tile row l/2 and half a = l%2 of the block's K range, i.e. 128 codes =
-/// 32 dwords.
-template <int QT>
-__device__ __forceinline__ void StageTile(const std::uint8_t* block,
-                                          std::uint32_t* tile, int row, int a) {
-  if constexpr (QT == kQ4K || QT == kQ5K) {
-    // Q5_K shares Q4_K's 4-bit `qs` layout and its 12-byte scale array; it adds a
-    // fifth bit per code in `qh`, where byte `index % 32` holds bit
-    // `index / 32` of each code. Tile dword d therefore takes its high bits from
-    // `qh[4*(d%8) .. +3]` at bit `d/8` (one bit per byte, so the shift keeps each
-    // bit inside its own byte), which is `16` per byte where the bit is set.
-    const std::uint8_t* packed =
-        (QT == kQ4K ? reinterpret_cast<const BlockQ4K*>(block)->qs
-                    : reinterpret_cast<const BlockQ5K*>(block)->qs) +
-        64 * a;
-    const std::uint8_t* qh =
-        QT == kQ5K ? reinterpret_cast<const BlockQ5K*>(block)->qh : nullptr;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {           // qs dwords inside the lane's half
-      const std::uint32_t word = LoadU32(packed + 4 * i);
-      const int p = 2 * a + (i >> 3);        // Q4_K group pair
-      const int d = 16 * p + (i & 7);
-      std::uint32_t high_lo = 0;
-      std::uint32_t high_hi = 0;
-      if constexpr (QT == kQ5K) {
-        const std::uint32_t bits = LoadU32(qh + 4 * (i & 7));
-        high_lo = ((bits >> (2 * p)) & 0x01010101u) << 4;
-        high_hi = ((bits >> (2 * p + 1)) & 0x01010101u) << 4;
-      }
-      tile[Swzl(row, d)] = (word & 0x0F0F0F0Fu) | high_lo;
-      tile[Swzl(row, d + 8)] = ((word >> 4) & 0x0F0F0F0Fu) | high_hi;
-    }
-  } else if constexpr (QT == kQ8_0) {
-    // Q8_0 codes are already int8: no unpack, just the copy into the swizzled
-    // tile. The 256 codes are 8 Q8_0 blocks of 32, so the lane's half is blocks
-    // 4a..4a+3 and tile dword 32a + 8*bi + i holds codes 128a + 32bi + 4i.
-    const std::uint8_t* qs = block;
-#pragma unroll
-    for (int bi = 0; bi < 4; ++bi) {
-      const std::uint8_t* codes = qs + 34 * (4 * a + bi) + 2;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        tile[Swzl(row, 32 * a + 8 * bi + i)] = LoadU32(codes + 4 * i);
-      }
-    }
-  } else {
-    const auto* blocks = reinterpret_cast<const BlockQ6K*>(block);
-    const std::uint8_t* ql = blocks->ql + 64 * a;
-    const std::uint8_t* qh = blocks->qh + 32 * a;
-    std::uint32_t qlw[16];
-    std::uint32_t qhw[8];
-#pragma unroll
-    for (int i = 0; i < 16; ++i) qlw[i] = LoadU32(ql + 4 * i);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) qhw[i] = LoadU32(qh + 4 * i);
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const int ql_shift = (s >> 1) * 4;
-      const int qh_shift = 2 * s;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const std::uint32_t low = (qlw[(s & 1) * 8 + j] >> ql_shift) & 0x0F0F0F0Fu;
-        const std::uint32_t high = (qhw[j] >> qh_shift) & 0x03030303u;
-        const int d = 32 * a + 8 * s + j;
-        tile[Swzl(row, d)] = Centre32(low | (high << 4));
-      }
-    }
-  }
-}
+#include "src/hip/wmma_iu8.hip"
+#include "src/hip/gemm_wmma.hip"
 
 /// One bucket's rows through the tiled GEMM: Y[pair][n] = sum_k A[row][k] *
 /// W[expert][n][k], int8 x int8 -> int32 matrix cores with the prepared dot's
@@ -1439,12 +1313,15 @@ constexpr int kGemmWideBatch = 32;
 constexpr int kPreparedCols = 8192;
 
 // Prepared activations for the batched K-quant GEMM: one int8 value and one
-// 256-block scale per token. Quantizing inside the weight loop cost 5x. The Q8_0
-// tile adds one scale per 32 values; kPreparedCols is the widest `cols` the wide
-// tile handles, and `LaunchGemmWide` falls back to the narrow tile above it.
+// 256-block scale per token, plus one integer sum per 32-value group (the
+// Q4_K/Q5_K `dmin*m*sum(a)` term, which the tiled GEMM folds itself). Quantizing
+// inside the weight loop cost 5x. The Q8_0 tile adds one scale per 32 values;
+// kPreparedCols is the widest `cols` the wide tile handles, and `LaunchGemmWide`
+// falls back to the narrow tile above it.
 __device__ signed char g_gemm_q[kGemmWideBatch * kPreparedCols];
 __device__ float g_gemm_s[kGemmWideBatch * (kPreparedCols / 256)];
 __device__ float g_gemm_s32[kGemmWideBatch * (kPreparedCols / 32)];
+__device__ int g_gemm_sum[kGemmWideBatch * (kPreparedCols / 32)];
 
 __global__ void QuantizeGemmActivationsKernel(const float* x, int batch, int cols,
                                               int x_stride) {
@@ -1462,10 +1339,20 @@ __global__ void QuantizeGemmActivationsKernel(const float* x, int batch, int col
   const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
   const float inverse = 1.0f / scale;
   g_gemm_s[m * (kPreparedCols / 256) + b] = scale;
+  signed char* quantized = g_gemm_q + static_cast<std::size_t>(m) * kPreparedCols +
+                           b * 256;
   for (int j = 0; j < 256; ++j) {
     int a = __float2int_rn(row[j] * inverse);
     a = a > 127 ? 127 : (a < -127 ? -127 : a);
-    g_gemm_q[m * kPreparedCols + b * 256 + j] = static_cast<signed char>(a);
+    quantized[j] = static_cast<signed char>(a);
+  }
+  int* sums = g_gemm_sum + static_cast<std::size_t>(m) * (kPreparedCols / 32) + b * 8;
+  for (int g = 0; g < 8; ++g) {
+    int total = 0;
+    for (int j = 0; j < 32; ++j) {
+      total += static_cast<int>(quantized[g * 32 + j]);
+    }
+    sums[g] = total;
   }
 }
 
@@ -2341,6 +2228,77 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
     LaunchGemm(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
                x_stride, y_block + offset * y_stride, y_stride, stream);
   }
+}
+
+template <int QT>
+void LaunchGemmWmmaTile(const std::uint8_t* data, float* y, int rows, int cols,
+                        int row_bytes, int batch, int y_stride, dim3 grid,
+                        hipStream_t stream) {
+  GemmVwmmaKernel<QT><<<grid, kWmmaThreads, 0, stream>>>(
+      data, y, rows, cols, row_bytes, batch, y_stride, g_gemm_q, g_gemm_s,
+      g_gemm_sum, g_gemm_s32);
+}
+
+/// Tiled int8 GEMM for the chunk projections (LING3_GEMM_WMMA): the same shapes the
+/// wide tile owns, on the matrix cores instead of the integer dot. Returns false for a
+/// storage or shape it does not stage, so the caller keeps the wide GEMM for those.
+bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
+                     std::size_t cols, const float* x_block, std::size_t batch,
+                     std::size_t x_stride, float* y_block, std::size_t y_stride,
+                     hipStream_t stream) {
+  const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
+  if (!tiled || rows == 0 || batch == 0 || cols == 0 || cols % 256 != 0 ||
+      cols > static_cast<std::size_t>(kPreparedCols)) {
+    return false;
+  }
+  const int row_bytes = static_cast<int>(RowBytes(type, cols));
+  const auto* data = static_cast<const std::uint8_t*>(weights);
+  const int rows_int = static_cast<int>(rows);
+  const int cols_int = static_cast<int>(cols);
+  const int x_int = static_cast<int>(x_stride);
+  const int y_int = static_cast<int>(y_stride);
+  for (std::size_t offset = 0; offset < batch; offset += kGemmWideBatch) {
+    const std::size_t slice =
+        batch - offset < kGemmWideBatch ? batch - offset : kGemmWideBatch;
+    const int slice_int = static_cast<int>(slice);
+    const float* x = x_block + offset * x_stride;
+    float* y = y_block + offset * y_stride;
+    // Quantize the tile immediately before its GEMM: same-stream ordering makes the
+    // dependency hold without a synchronisation.
+    if (type == kQ8_0) {
+      const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
+                      static_cast<unsigned>(slice_int));
+      QuantizeGemmActivations32Kernel<<<grid, 32, 0, stream>>>(x, slice_int, cols_int,
+                                                               x_int);
+    } else {
+      const dim3 grid(static_cast<unsigned>((cols / 256 + 31) / 32),
+                      static_cast<unsigned>(slice_int));
+      QuantizeGemmActivationsKernel<<<grid, 32, 0, stream>>>(x, slice_int, cols_int,
+                                                             x_int);
+    }
+    const dim3 grid(
+        static_cast<unsigned>((rows_int + kWmmaColumns - 1) / kWmmaColumns),
+        static_cast<unsigned>((slice_int + kGemmWmmaRows - 1) / kGemmWmmaRows));
+    switch (type) {
+      case kQ4K:
+        LaunchGemmWmmaTile<kQ4K>(data, y, rows_int, cols_int, row_bytes, slice_int,
+                                 y_int, grid, stream);
+        break;
+      case kQ5K:
+        LaunchGemmWmmaTile<kQ5K>(data, y, rows_int, cols_int, row_bytes, slice_int,
+                                 y_int, grid, stream);
+        break;
+      case kQ6K:
+        LaunchGemmWmmaTile<kQ6K>(data, y, rows_int, cols_int, row_bytes, slice_int,
+                                 y_int, grid, stream);
+        break;
+      default:
+        LaunchGemmWmmaTile<kQ8_0>(data, y, rows_int, cols_int, row_bytes, slice_int,
+                                  y_int, grid, stream);
+        break;
+    }
+  }
+  return true;
 }
 
 /// One scale per 32 values (the Q8_0 layout). The 256-value quantiser above is what the

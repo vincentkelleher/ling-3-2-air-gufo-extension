@@ -1512,10 +1512,19 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // the 8-row tile.
   const char* gemm_env = std::getenv("LING3_GEMM_WIDE");
   const bool gemm_wide = !(gemm_env != nullptr && gemm_env[0] == '0');
+  // LING3_GEMM_WMMA=1 puts the projections the tiled int8 GEMM stages (Q8_0/Q4_K/Q5_K/Q6_K,
+  // cols a multiple of 256) on the wave32 IU8 matrix cores, with the same prepared
+  // activations and the same float fold as the wide tile; the rest stay on the wide GEMM.
+  const char* gemm_wmma_env = std::getenv("LING3_GEMM_WMMA");
+  const bool gemm_wmma = gemm_wmma_env != nullptr && gemm_wmma_env[0] == '1';
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
                   hipStream_t chunk_stream) {
+    if (gemm_wmma && hip::LaunchGemmVwmma(matrix, type, rows, cols, x, batch, x_stride, y,
+                                         y_stride, chunk_stream)) {
+      return;
+    }
     if (gemm_wide) {
       hip::LaunchGemmWide(matrix, type, rows, cols, x, batch, x_stride, y, y_stride,
                           chunk_stream);
