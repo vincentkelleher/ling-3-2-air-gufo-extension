@@ -287,6 +287,265 @@ __global__ void MlaChunkAttendKernel(const float* q_abs, const float* q_pe,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Tiled (flash-style) chunk attention (`LING3_MLA_TILED`, tools/mla_bench.hip).
+//
+// The per-(row, head) kernel re-reads every cache row once per query and once per head,
+// which is ~216 GB of L2 traffic per MLA layer at pp2048 and leaves the stage
+// bandwidth-bound. One block now owns 16 query rows of one head and keeps the cache in
+// LDS tiles of 16 keys, so a cache row is read once for 16 queries: 16x fewer bytes.
+//
+// Thread map, one block = head x 16 queries x 256 threads:
+//   absorb: (r = t/16, ci = t%16) owns 32 of the 512 absorbed query values of row r;
+//   scores: (r = t/16, c = t%16) owns the 36 query dims [36c, 36c+36) of row r, so the
+//           16 lanes of a group reduce the tile's 16 key scores with an xor butterfly;
+//   values: (i4 = t%128, qg = t/128) owns latent columns [4*i4, 4*i4+4) of query rows
+//           [8*qg, 8*qg+8), i.e. 32 fp32 accumulators carried across key tiles.
+// Accumulation is fp32 in a different order than the per-row path (so the result agrees
+// to fp32 noise, not bit for bit), and the online softmax rescales the accumulators by
+// exp(m_old - m_new) per tile exactly like a flash kernel.
+// ---------------------------------------------------------------------------
+constexpr int kTiledQueries = 16;
+constexpr int kTiledKeys = 16;
+constexpr int kTiledThreads = 256;
+constexpr int kTiledDim = static_cast<int>(kMlaLatent + kMlaRope);  // 576, cache stride
+constexpr int kTiledScoreDims = kTiledDim / kTiledQueries;         // 36 dims per lane
+constexpr int kTiledVecs = static_cast<int>(kMlaLatent) / 4;       // 128 float4 per row
+
+__global__ void MlaTiledAttendKernel(const float* q_nope, const float* q_pe,
+                                     const float* wk_b, const float* cache,
+                                     const float* wv_b, const float* gate, int heads,
+                                     int position0, int cache_len, int rows, float* out,
+                                     std::size_t out_stride,
+                                     std::size_t gate_stride) {
+  const int head = blockIdx.x % heads;
+  const int row0 = (blockIdx.x / heads) * kTiledQueries;
+  if (row0 >= rows) {
+    return;
+  }
+  const int lane = threadIdx.x;
+  extern __shared__ float shared[];
+  // The query tile (fp32, [16][576]) becomes the key/value tile of every iteration and
+  // then the [16][512] latent result, so one 36 KB buffer serves all three.
+  float* tile = shared;
+  float* qn = tile + kTiledQueries * kTiledDim;                     // [16][128]
+  float* probs = qn + kTiledQueries * static_cast<int>(kMlaNope);    // [16][16]
+  float* row_scale = probs + kTiledQueries * kTiledKeys;             // [16]
+  float* row_sum = row_scale + kTiledQueries;                        // [16]
+  float* row_max = row_sum + kTiledQueries;                          // [16]
+
+  if (lane < kTiledQueries) {
+    row_sum[lane] = 0.0f;
+    row_max[lane] = -INFINITY;
+    row_scale[lane] = 0.0f;
+  }
+
+  // Stage the raw query rows, then absorb them into the latent space with `attn_k_b` and
+  // copy the rope half of the query next to them: after this the query tile has the
+  // cache's own 576-wide layout, so scoring is one flat dot.
+  for (int idx = lane; idx < kTiledQueries * static_cast<int>(kMlaNope);
+       idx += kTiledThreads) {
+    const int r = idx / static_cast<int>(kMlaNope);
+    const int d = idx % static_cast<int>(kMlaNope);
+    const int source = row0 + r;
+    qn[idx] = source < rows
+                  ? q_nope[(static_cast<std::size_t>(source) * heads + head) * kMlaNope +
+                           d]
+                  : 0.0f;
+  }
+  for (int idx = lane; idx < kTiledQueries * static_cast<int>(kMlaRope);
+       idx += kTiledThreads) {
+    const int r = idx / static_cast<int>(kMlaRope);
+    const int j = idx % static_cast<int>(kMlaRope);
+    const int source = row0 + r;
+    tile[r * kTiledDim + static_cast<int>(kMlaLatent) + j] =
+        source < rows
+            ? q_pe[(static_cast<std::size_t>(source) * heads + head) * kMlaRope + j]
+            : 0.0f;
+  }
+  __syncthreads();
+  {
+    const int r = lane / kTiledQueries;
+    const int ci = lane % kTiledQueries;
+    const float* qrow = qn + r * static_cast<int>(kMlaNope);
+    for (int i = 32 * ci; i < 32 * ci + 32; ++i) {
+      const float* w = wk_b + (static_cast<std::size_t>(head) * kMlaLatent + i) * kMlaNope;
+      float acc = 0.0f;
+#pragma unroll 4
+      for (int d = 0; d < static_cast<int>(kMlaNope); d += 4) {
+        acc += qrow[d] * w[d] + qrow[d + 1] * w[d + 1] + qrow[d + 2] * w[d + 2] +
+               qrow[d + 3] * w[d + 3];
+      }
+      tile[r * kTiledDim + i] = acc;
+    }
+  }
+  __syncthreads();
+
+  // The block's own query dims in registers, reused by every key tile.
+  const int qr_row = lane / kTiledQueries;
+  const int qr_chunk = lane % kTiledQueries;
+  float qreg[kTiledScoreDims];
+#pragma unroll
+  for (int i = 0; i < kTiledScoreDims; ++i) {
+    qreg[i] = tile[qr_row * kTiledDim + kTiledScoreDims * qr_chunk + i];
+  }
+  __syncthreads();  // the tile buffer becomes the key/value tile below
+
+  const int i4 = lane % kTiledVecs;  // latent columns [4*i4, 4*i4+4)
+  const int qg = lane / kTiledVecs;  // query rows [8*qg, 8*qg+8)
+  float acc[8][4];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[r][j] = 0.0f;
+  }
+
+  const int tile_rows = rows - row0 < kTiledQueries ? rows - row0 : kTiledQueries;
+  const int max_limit = position0 + row0 + tile_rows - 1;
+  const float4* key4 = reinterpret_cast<const float4*>(tile + kTiledScoreDims * qr_chunk);
+  for (int k0 = 0; k0 <= max_limit; k0 += kTiledKeys) {
+    for (int idx = lane; idx < kTiledKeys * kTiledDim; idx += kTiledThreads) {
+      const int r = idx / kTiledDim;
+      const int d = idx % kTiledDim;
+      const int p = k0 + r;
+      tile[idx] =
+          p < cache_len ? cache[static_cast<std::size_t>(p) * kMlaCacheStride + d] : 0.0f;
+    }
+    __syncthreads();
+
+    float part[kTiledKeys];
+#pragma unroll
+    for (int p = 0; p < kTiledKeys; ++p) part[p] = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kTiledKeys; ++p) {
+      const float4* row = key4 + p * (kTiledDim / 4);
+#pragma unroll
+      for (int i = 0; i < kTiledScoreDims / 4; ++i) {
+        const float4 kv = row[i];
+        part[p] += qreg[4 * i] * kv.x + qreg[4 * i + 1] * kv.y + qreg[4 * i + 2] * kv.z +
+                   qreg[4 * i + 3] * kv.w;
+      }
+    }
+#pragma unroll
+    for (int offset = 1; offset < kTiledQueries; offset <<= 1) {
+#pragma unroll
+      for (int p = 0; p < kTiledKeys; ++p) {
+        part[p] += __shfl_xor_sync(0xffffffffffffffffull, part[p], offset);
+      }
+    }
+    if (qr_chunk == 0) {
+#pragma unroll
+      for (int p = 0; p < kTiledKeys; ++p) {
+        probs[qr_row * kTiledKeys + p] = part[p] * kMlaScoreScale;
+      }
+    }
+    __syncthreads();
+
+    // Online softmax: the tile's max joins the running max, the row's probabilities are
+    // exp(score - m_new) with the causal mask applied (keys past the row's own position
+    // score -inf, i.e. 0), and the running sum is rescaled with the accumulators.
+    if (lane < kTiledQueries) {
+      const int r = lane;
+      const int limit = r < tile_rows ? position0 + row0 + r : -1;
+      float tmax = -INFINITY;
+#pragma unroll
+      for (int p = 0; p < kTiledKeys; ++p) {
+        if (k0 + p <= limit) tmax = fmaxf(tmax, probs[r * kTiledKeys + p]);
+      }
+      if (tmax == -INFINITY) {
+        // Every key of this tile is past the row's causal limit: it contributes nothing,
+        // so the probabilities must be zeroed rather than left from the previous tile.
+        row_scale[r] = 1.0f;
+#pragma unroll
+        for (int p = 0; p < kTiledKeys; ++p) probs[r * kTiledKeys + p] = 0.0f;
+      } else {
+        const float m_old = row_max[r];
+        const float m_new = fmaxf(m_old, tmax);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kTiledKeys; ++p) {
+          const float v = k0 + p <= limit ? expf(probs[r * kTiledKeys + p] - m_new) : 0.0f;
+          probs[r * kTiledKeys + p] = v;
+          sum += v;
+        }
+        const float scale = m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
+        row_scale[r] = scale;
+        row_sum[r] = row_sum[r] * scale + sum;
+        row_max[r] = m_new;
+      }
+    }
+    __syncthreads();
+
+    // Rescale the running latent sums, then add this tile's p.v.
+    float scale[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) scale[r] = row_scale[8 * qg + r];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[r][j] *= scale[r];
+    }
+#pragma unroll
+    for (int p = 0; p < kTiledKeys; ++p) {
+      const float4 v = *reinterpret_cast<const float4*>(tile + p * kTiledDim + 4 * i4);
+      const float* w = probs + 8 * qg * kTiledKeys + p;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const float pv = w[r * kTiledKeys];
+        acc[r][0] += pv * v.x;
+        acc[r][1] += pv * v.y;
+        acc[r][2] += pv * v.z;
+        acc[r][3] += pv * v.w;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Normalise the latent sums into the tile buffer, which the key loop has finished with.
+  float* latent = tile;  // [16][512]
+  for (int r = 0; r < 8; ++r) {
+    const float total = row_sum[8 * qg + r];
+    const float inv = total > 0.0f ? 1.0f / total : 0.0f;
+    float4 out4;
+    out4.x = acc[r][0] * inv;
+    out4.y = acc[r][1] * inv;
+    out4.z = acc[r][2] * inv;
+    out4.w = acc[r][3] * inv;
+    *reinterpret_cast<float4*>(latent + (8 * qg + r) * static_cast<int>(kMlaLatent) +
+                               4 * i4) = out4;
+  }
+  __syncthreads();
+
+  // Value absorb, fused so the latent sum never reaches global memory: lane owns query row
+  // `t/16` and outputs `[(t%16)*8, +8)` of that row, over the 512 shared latent values.
+  {
+    const int r = lane / 16;
+    const int o0 = (lane % 16) * 8;
+    float sums[8];
+#pragma unroll
+    for (int o = 0; o < 8; ++o) sums[o] = 0.0f;
+    for (int v = 0; v < kTiledVecs; ++v) {
+      const float4 lv = *reinterpret_cast<const float4*>(
+          latent + r * static_cast<int>(kMlaLatent) + 4 * v);
+#pragma unroll
+      for (int o = 0; o < 8; ++o) {
+        const float4 w = *reinterpret_cast<const float4*>(
+            wv_b + (static_cast<std::size_t>(head) * kMlaV + o0 + o) * kMlaLatent + 4 * v);
+        sums[o] += lv.x * w.x + lv.y * w.y + lv.z * w.z + lv.w * w.w;
+      }
+    }
+    const int source = row0 + r;
+    if (source < rows) {
+      const float sig =
+          1.0f / (1.0f + expf(-gate[static_cast<std::size_t>(source) * gate_stride + head]));
+      float* dst = out + static_cast<std::size_t>(source) * out_stride +
+                   static_cast<std::size_t>(head) * kMlaV + o0;
+#pragma unroll
+      for (int o = 0; o < 8; ++o) dst[o] = sums[o] * sig;
+    }
+  }
+}
+
 }  // namespace
 
 void LaunchMlaAbsorbQ(const float* q_nope, const float* wk_b, float* q_abs,
@@ -343,6 +602,21 @@ void LaunchMlaChunkAttend(const float* q_abs, const float* q_pe, const float* ca
       q_abs, q_pe, cache, wv_b, gate, static_cast<int>(heads),
       static_cast<int>(position0), static_cast<int>(max_len), static_cast<int>(rows), out,
       out_stride, gate_stride);
+}
+
+void LaunchMlaTiledAttend(const float* q_nope, const float* q_pe, const float* wk_b,
+                          const float* cache, const float* wv_b, const float* gate,
+                          std::size_t rows, std::size_t heads, std::size_t position0,
+                          std::size_t cache_len, float* out, std::size_t out_stride,
+                          std::size_t gate_stride, hipStream_t stream) {
+  const std::size_t q_tiles = (rows + kTiledQueries - 1) / kTiledQueries;
+  const std::size_t shared_floats = kTiledQueries * (kTiledDim + static_cast<int>(kMlaNope)) +
+                                    kTiledQueries * kTiledKeys + 3 * kTiledQueries;
+  MlaTiledAttendKernel<<<static_cast<int>(q_tiles * heads), kTiledThreads,
+                         shared_floats * sizeof(float), stream>>>(
+      q_nope, q_pe, wk_b, cache, wv_b, gate, static_cast<int>(heads),
+      static_cast<int>(position0), static_cast<int>(cache_len), static_cast<int>(rows),
+      out, out_stride, gate_stride);
 }
 
 }  // namespace gufo::ext::ling3_air::hip

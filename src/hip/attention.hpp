@@ -67,4 +67,22 @@ void LaunchMlaChunkAttend(const float* q_abs, const float* q_pe, const float* ca
                           std::size_t out_stride, std::size_t gate_stride,
                           hipStream_t stream);
 
+/// Tiled (flash-style) chunk attention, behind `LING3_MLA_TILED`: one block per (head, 16
+/// query rows) instead of one per (row, head), so a cache row is read once per 16 queries
+/// instead of once per query -- the stage is L2-bandwidth bound, and that is a 16x cut in
+/// the bytes it moves. The
+/// block absorbs the query itself (`q_nope` x `attn_k_b`, so `LaunchMlaAbsorbQRows`
+/// disappears from the path), then walks key tiles of 16 over the cache up to the last
+/// row's causal limit with an online softmax (running max/sum per row), keeping the
+/// latent sum and the value absorb inside the block, and writes `out[row][head][o]`
+/// exactly like `LaunchMlaChunkAttend`. Accumulation is fp32 in a different order than
+/// the per-row path, so the result agrees to fp32 noise rather than bit for bit.
+/// `cache_len` is the number of valid cache rows (`position0 + rows`); keys past it are
+/// never scored and rows `>= rows` are not written.
+void LaunchMlaTiledAttend(const float* q_nope, const float* q_pe, const float* wk_b,
+                          const float* cache, const float* wv_b, const float* gate,
+                          std::size_t rows, std::size_t heads, std::size_t position0,
+                          std::size_t cache_len, float* out, std::size_t out_stride,
+                          std::size_t gate_stride, hipStream_t stream);
+
 }  // namespace gufo::ext::ling3_air::hip

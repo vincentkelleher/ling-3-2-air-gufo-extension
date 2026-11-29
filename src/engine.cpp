@@ -1649,12 +1649,25 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // storage `LaunchGemm` runs the GEMV's own dot, so its values match the per-row path.
       Gemm(dev(layer.mla_gate), Storage(layer.mla_gate.type), heads, n_embd,
            m.bh, M, n_embd, m.bmla_gate, heads, stream);
-      hip::LaunchMlaAbsorbQRows(m.bq_nope, m.k_absorb[il], m.bq_abs, rows, heads, stream);
-      // Writes the layer's `bgated` rows directly, which is where the per-row path's
-      // `mla_out` copy put them.
-      hip::LaunchMlaChunkAttend(m.bq_abs, m.bq_rope, m.mla_cache[il], m.v_absorb[il],
-                                m.bmla_gate, rows, heads, start_position, m.bgated, v_dim,
-                                heads, stream);
+      // Tiled attention (`LING3_MLA_TILED=1`): one block per (head, 16 query rows) walks
+      // key tiles over the cache with an online softmax, absorbing the query first, so
+      // `LaunchMlaAbsorbQRows` disappears and the whole cache is read 16x less often.
+      // Same fp32 maths in a different order, so it agrees to fp32 noise rather than bit
+      // for bit; opt-in until the golden set has been re-measured.
+      const char* mla_tiled_env = std::getenv("LING3_MLA_TILED");
+      const bool mla_tiled = mla_tiled_env != nullptr && mla_tiled_env[0] != '0';
+      if (mla_tiled) {
+        hip::LaunchMlaTiledAttend(m.bq_nope, m.bq_rope, m.k_absorb[il], m.mla_cache[il],
+                                  m.v_absorb[il], m.bmla_gate, rows, heads, start_position,
+                                  start_position + rows, m.bgated, v_dim, heads, stream);
+      } else {
+        hip::LaunchMlaAbsorbQRows(m.bq_nope, m.k_absorb[il], m.bq_abs, rows, heads, stream);
+        // Writes the layer's `bgated` rows directly, which is where the per-row path's
+        // `mla_out` copy put them.
+        hip::LaunchMlaChunkAttend(m.bq_abs, m.bq_rope, m.mla_cache[il], m.v_absorb[il],
+                                  m.bmla_gate, rows, heads, start_position, m.bgated,
+                                  v_dim, heads, stream);
+      }
     }
 
     for (int i = 0; i < M; ++i) {
