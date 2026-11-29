@@ -4,7 +4,8 @@
 //
 // Header-only and currently unwired: nothing includes it yet, so adding it cannot
 // change decode or prefill. The consumer keeps its own fp32 accumulators and only
-// the 16x16x16 fp16 multiply itself runs on the matrix cores.
+// the 16x16x16 fp16 multiply itself runs on the matrix cores. Include it at file
+// scope, like the benches do: it pulls in <hip/hip_runtime.h> itself.
 //
 // gfx1151 wave32 v_wmma_f32_16x16x16_f16. The map below is measured by
 // tools/wmma_f16_layout_probe.hip -- it is not the wave64 map and not the iu8
