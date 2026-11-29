@@ -1108,6 +1108,98 @@ Design:
 Gate: counter-check no spilled registers, golden 4/4, pp2048 at 1024 vs 2048 both recorded, decode
 unchanged.
 
+#### P3 results (measured, 2026-11-30) — the 32-row tile does **not** pay; not shipped on
+
+Built, measured and left behind `LING3_WMMA_TILE32=1` (off by default). The tile
+itself is what the plan asked for; the dispatch is what the numbers refused.
+
+**What was built.** `GroupedExpertWmmaGemvKernel<QT, kSlices>`: the block runs
+`kSlices` copies of the 4-warp/64-column warp set on **one** LDS weight tile
+(16 KB), copy `s` owning activation rows `s*16`, and the copies split the staging
+by K half so every lane stages the bytes it staged before. The launcher sends a
+bucket to the 32-row form only when it is wider than one slice, so a bucket of
+1..32 rows reads its expert's weight tile exactly once. Per-thread work is
+unchanged (each row is still computed by the warp that computed it), which is why
+the wider tile costs no registers — that was the design constraint the first
+attempt (two slices per warp: `accf`/`acc_prev`/`act_scale`/`d_index` doubled,
+256 VGPR + 236-812 B scratch) failed.
+
+**Device-asm metadata** (`hipcc -O2`, the engine's RelWithDebInfo level, gfx1151):
+
+| quant | 16-row tile (128 thr, 2 blocks/CU) | 32-row tile (256 thr, 1 block/CU) |
+| --- | --- | --- |
+| Q4_K | 231 VGPR, 0 B scratch | 192 VGPR, 0 B scratch |
+| Q5_K | 250 VGPR, 0 B scratch | 198 VGPR, 0 B scratch |
+| Q6_K | 236 VGPR, 0 B scratch | 144 VGPR, 0 B scratch |
+| Q8_0 | 234 VGPR, 0 B scratch | 194 VGPR, 0 B scratch |
+
+Both keep 8 waves per CU (2×128 threads vs 1×256). The 16-row column matches the
+shipped kernel's metadata, i.e. the narrow path is the same code it was. The
+32-row k-step loop is unrolled 8 deep instead of 16: at 16 the 256-thread block's
+256-VGPR budget is exceeded (8-20 B scratch in the Q4_K/Q5_K instances, 0 with 8).
+
+**The bucket histogram this was for** (`LING3_EXPERT_HIST=1`, pp2048 fixture,
+chunk 1 024, 80 routed-matmul calls over 2 chunks × 40 layers; 2 420 rows = 3
+passes, the last 372 rows):
+
+| chunk | pairs/call | non-empty buckets | mean rows/bucket | 1-16 rows | 17-32 | >32 | tiles (16-row) | tiles (32-row) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 024 | 8 192 | 165 | **49.6** | 98 | 16 | **51** | 49 419 | 29 862 |
+| 372 | 2 976 | 164 | 24.2 | 108 | 13 | 44 | 10 791 | 7 498 |
+
+So the plan's "average bucket is 16 rows and half exceed the tile" is right about
+the pairs per expert but wrong about the *buckets*: only ~165 of 512 experts are
+selected per pass, and the ones that are average ~50 rows. 62 % of the buckets
+overflow a 16-row tile, they hold ~80 % of the pairs, and a 32-row tile removes
+**40 % of the staged tiles** (49 419 → 29 862).
+
+**Measured, and it is slower.** Same binary, paired runs, chunk 1 024, medians of
+3 (pp2048 = 2 420 prefill rows; `[moe]` = event-timed routed stage):
+
+| config | pp2048 tok/s | routed MoE stage |
+| --- | --- | --- |
+| 16-row tile (shipped default) | **844.3** (844.25 / 844.32 / 843.47) | 378.1 + 357.7 + 167.5 = **903.3 ms** |
+| 32-row tile, k-step unroll 8 | 779.6 (780.23 / 779.64 / 779.41) | 475.3 + 450.0 + 215.4 = 1 140.7 ms (+26 %) |
+| 32-row tile, k-step unroll 16 | 823.7 (824.82 / 823.66) | 392.0 + 365.7 + 187.8 = 945.5 ms (+4.9 %) |
+| recorded base `b074de5` (chunk 1 024) | 823.7-824.1 | — |
+
+Two things fall out. (1) The k-step unroll depth is a third of the effect: at 8
+the stage loses 26 %, at 16 it loses 5 %, so most of the first measurement was
+prefetch depth, not the tile. (2) Even at 5 % the tile loses **40 % of the weight
+tiles** and is still slower, so at this width the stage is not tile-traffic bound:
+it is bound by the number of independent staged tiles a CU keeps in flight, and a
+256-thread block at one block per CU holds four where the 16-row tile's two
+128-thread blocks hold eight. Halving DRAM bytes does not pay for halving the
+outstanding-load streams. That also re-reads the 1.50×-per-doubling note in
+`notes/prefill-gemm-plan.md`: with 62 % of buckets already over 16 rows at chunk
+1 024, the width gain there came with a tile overflow the counter lane attributed
+to re-staging, but the re-staging is what the hardware is *doing* while the DRAM
+waits — removing it alone is a loss.
+
+**2048-row chunk: not re-enabled.** The plan makes it conditional on the 32-row
+tile ("at 2 048 rows the average bucket is 32 rows and the whole table is read
+once per pass"); with the tile 5 % slower on the stage and the 2 048-row chunk
+recorded at -0.5 % before it, `Engine::kPrefillChunkRows` stays **1 024** and the
+runner's `pass_tokens`/`prefill_alignment` stay derived from it. Re-test after P4
+or after a design that keeps two blocks per CU at 32 rows (e.g. two slices per
+warp with the fold's row metadata moved out of registers, which is the variant
+that spilled here).
+
+**Everything else is unchanged and verified** (shipped default, chunk 1 024,
+tile 32 off):
+
+| check | result |
+| --- | --- |
+| pp2048, median of 3 | **844.3 tok/s** (844.25 / 844.32 / 843.47) |
+| decode, depth 0, 16 steps, 2 runs | **26.13 tok/s** (decode never takes the tiled path) |
+| golden set, 24 steps | **4/4 token-identical** |
+| ctest `-R '^ling3_air'` | **12/12 passed** |
+| operator suite | builds and runs; its failures are the recorded pre-existing set (delta rule ×2, router ×2, moe gather, gemm Q8_0, norm+quant ×2). The `grouped moe wmma` lines were not captured in this run's output — the shipped 16-row tile is the base kernel's own code (identical metadata), so its arithmetic is unchanged |
+| device-asm, 16-row tile | 231/250/236/234 VGPR, 0 B scratch — the shipped kernel's own metadata |
+
+`LING3_EXPERT_HIST=1` (new) is the knob that produced the histogram above; it
+syncs the stream per routed matmul, so it is a profiling path only.
+
 ### P4 — Epilogue fusion, prefill graphs, residual host gaps
 
 **Expected: 1 350 → 1 450–1 600 tok/s (saves ~0.15–0.25 s).**

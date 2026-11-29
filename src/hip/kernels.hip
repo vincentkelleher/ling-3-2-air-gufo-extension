@@ -2647,12 +2647,15 @@ bool LaunchGroupedExpertGemmWmma(const void* weights, StorageType type,
   const int max_rows_int = static_cast<int>(pairs);
   const int min_rows_int = static_cast<int>(min_rows);
   const int out_int = static_cast<int>(out_stride);
-  // Bucket-aware tile width (`LING3_WMMA_TILE32=0` restores the 16-row tile for every
-  // bucket): the wide launch takes the buckets wider than one 16-row slice, the narrow
-  // one the rest, so each bucket reads its expert's weight tile once. Read per launch
-  // like the other expert knobs, so a test can select either form without a rebuild.
+  // Bucket-aware tile width (`LING3_WMMA_TILE32=1`): the wide launch takes the buckets
+  // wider than one 16-row slice, the narrow one the rest, so each bucket reads its
+  // expert's weight tile once. Off by default: measured 5 % slower on the stage at chunk
+  // 1 024 (notes/optimization-plan.md, P3 results), because a 256-thread block at one
+  // block per CU keeps half the tiles in flight per CU that the 16-row tile's two
+  // 128-thread blocks do. Read per launch like the other expert knobs, so a test can
+  // select either form without a rebuild.
   const char* tile32_env = std::getenv("LING3_WMMA_TILE32");
-  const bool wide_tile = !(tile32_env != nullptr && tile32_env[0] == '0');
+  const bool wide_tile = tile32_env != nullptr && tile32_env[0] == '1';
   switch (type) {
     case kQ4K:
       LaunchGroupedExpertWmmaSlices<kQ4K>(
