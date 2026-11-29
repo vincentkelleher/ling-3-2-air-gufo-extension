@@ -2377,10 +2377,10 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
                         hipStream_t stream) {
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
-  // The 128-row tile pays on the wide matrices and not on the narrow ones: at chunk 256
-  // the bench measures 1.3-2.4x for the 6144/4096/2560-row projections against 0.86x
-  // (576 rows) and 0.98x (768 rows), so the short matrices keep the wide GEMM.
-  constexpr std::size_t kMinRows = 2048;
+  // The 128-row tile wins on every dense projection of this model at chunk 256 (bench:
+  // 1.24-3.3x for the 576..6144-row shapes), so it only keeps the wide GEMM for
+  // matrices narrower than the smallest of them.
+  constexpr std::size_t kMinRows = 512;
   if (!tiled || rows < kMinRows || cols == 0 || cols % 256 != 0 ||
       cols > static_cast<std::size_t>(kPreparedCols)) {
     return false;

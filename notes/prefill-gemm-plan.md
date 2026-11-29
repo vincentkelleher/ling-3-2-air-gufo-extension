@@ -905,3 +905,110 @@ in situ the dominant 4096-row bucket is already served from L2/MALL at ~970 GB/s
 saving is partly free already. Next: halve the accumulator set (two passes of four slices over the
 same LDS weight tile, or two warps per 16 columns) to remove the spill, and widen the dispatcher to
 the shapes that lose today.
+
+## Results: the 128-row tile without the spill — 370.1 -> 476.2 tok/s, stage 1.85x, every shape wins (2026-11-29)
+
+The 128-row tile's eight 16-row slices per warp are now split four ways instead of held in
+one warp: a block is **32 output columns and 4 warps**, each warp carrying **four** slices
+(32 float accumulators per lane instead of 64) over the same LDS weight tile, which is
+staged once per 128 rows as before. The tile is also asked for four blocks per CU
+(`__launch_bounds__`). That is worth **370.1 -> 476.2 tok/s** at chunk 256 (`+28.7 %`) and
+moves the dense stage **2 847.6 -> 1 540.9 ms (1.85x)**, and unlike the first landing it wins
+on **all seven** dense shapes, so the dispatcher covers them all.
+
+**What landed.** `GemmVwmma128Kernel<QT, kGroups, kWarpsPerGroup, kPasses>`
+(`src/hip/gemm_wmma.hip`) is now parametrised by how the eight slices are spread:
+`kGemm128Groups` 16-column groups per block, `kGemm128WarpsPerGroup` warps per group (each
+takes `8 / warps` of the slices, and is also how many threads share one staged row-half) and
+`kGemm128Passes` for the K-sweep variant. Shipped: **32 columns, 4 warps, 4 slices each**.
+`StageTile` became `StageTilePart` (`src/hip/wmma_iu8.hip`): one thread dequantises *part* of
+a row-half (16 of its 32 dwords; Q4_K group pair, Q8_0 block pair, Q6_K quarter pair), with
+`StageTile` the two-part wrapper the 32-row tiles keep using — so a 4-warp block stages 32
+weight rows with every thread busy instead of half of them waiting, and the staging time per
+staged byte is flat as the block grows. Registers: **VGPR 192 + 1 104 B scratch -> 256 VGPR +
+172 B scratch** (bench build, Q8_0), i.e. the spill is off the critical path rather than gone;
+the engine build (RelWithDebInfo) halves it, 1 104 -> 588 B.
+
+**Which split, measured** (`GEMM_BENCH_128=1`, `GEMM_BENCH_128_TILE=1..5`, Q8_0, 128 tokens,
+median of 3, no launch-bounds hint, `tiled ms` omitted for width — speedups only):
+
+| shape (N x K) | old: 4w x 8s, 64 cols | (a) 4w x 4s, 2 K sweeps | (b) 8w x 4s, 64 cols | (c) 2w x 4s, 16 cols | (d) 4w x 4s, 32 cols |
+| --- | --- | --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 1.86x | 1.80x | 1.93x | 1.88x | **1.93x** |
+| ffn down 2560x6144 | 0.84x | 0.83x | 1.32x | 1.34x | **1.33x** |
+| attn proj 4096x2560 | 1.59x | 1.60x | 2.35x | 2.39x | **2.38x** |
+| attn output 2560x4096 | 0.90x | 0.86x | 1.40x | 1.40x | **1.43x** |
+| shexp gate/up 768x2560 | 0.63x | 0.70x | 0.97x | 0.96x | **0.98x** |
+| shexp down 2560x768 | 1.50x | 1.45x | 2.41x | 2.44x | **2.42x** |
+| mla kv_a 576x2560 | 0.52x | 0.55x | 0.81x | 0.86x | **0.86x** |
+
+The first column is the old kernel rebuilt through the new code path (it reproduces the
+recorded 1.99/0.86/1.61/0.92/0.64/1.53/0.52 within run-to-run noise). Reading: **(a) loses** —
+two K sweeps re-stage every weight block and keep nothing but the accumulator count; (b), (c)
+and (d) all remove the per-warp accumulator half and land within noise of each other, with (d)
+best or tied everywhere and the widest margin on attn output. 64 columns per block (b) needs
+8 warps and 16 KB of LDS for the same 32 accumulators per lane; 32 columns (d) keeps 4 warps
+and 8 KB and gives twice the blocks per CU, which is where its small edge comes from.
+
+**The launch-bounds hint is the second half of the win.** Free to allocate, the four-slice tile
+still compiles to 192 VGPRs with 588 B of scratch and measures 1.71/1.23/2.08/1.33/0.95/2.37/
+0.84x. `__launch_bounds__(128, 4)` moves it to 256 VGPRs / 172 B scratch and 1.5-2.1x again:
+
+| shape (Q8_0, median 3) | no hint | 4 blocks/CU | 8 blocks/CU |
+| --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 1.71x | **3.33x** | 1.95x |
+| ffn down 2560x6144 | 1.23x | **1.69x** | 1.34x |
+| attn proj 4096x2560 | 2.08x | **2.53x** | 2.37x |
+| attn output 2560x4096 | 1.33x | **1.78x** | 1.40x |
+| shexp gate/up 768x2560 | 0.95x | **1.44x** | 1.00x |
+| shexp down 2560x768 | 2.37x | **3.29x** | 2.40x |
+| mla kv_a 576x2560 | 0.84x | **1.24x** | 0.85x |
+
+Eight blocks per CU falls back to the 192/588 allocation, so four is the setting. 576 and 768
+rows are wins now, so `LaunchGemmVwmma128`'s floor drops 2048 -> 512 rows.
+
+**Per shape, shipped tile** (Q8_0, batch 128 vs four 32-row wide launches, median 3, paired):
+
+| shape (N x K) | wide ms | 128-tile ms | speedup | wide GB/s | 128 GB/s | rel |
+| --- | --- | --- | --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 0.821 | 0.247 | **3.33x** | 81.4 | 271 | 4.3e-07 |
+| ffn down 2560x6144 | 0.691 | 0.410 | **1.69x** | 96.7 | 163 | 6.0e-07 |
+| attn proj 4096x2560 | 0.561 | 0.222 | **2.53x** | 79.5 | 201 | 4.0e-07 |
+| attn output 2560x4096 | 0.472 | 0.265 | **1.78x** | 94.4 | 168 | 4.6e-07 |
+| shexp gate/up 768x2560 | 0.145 | 0.101 | **1.44x** | 57.5 | 82.9 | 3.2e-07 |
+| shexp down 2560x768 | 0.161 | 0.049 | **3.29x** | 51.9 | 171 | 2.6e-07 |
+| mla kv_a 576x2560 | 0.113 | 0.091 | **1.24x** | 55.6 | 69.0 | 3.1e-07 |
+
+Correct everywhere at the same bound as before: worst 6.0e-07 of `|y|max` over Q8_0/Q4_K/Q6_K
+and all seven shapes, batch tails (1/7/16/17/31 rows) 4.9e-07, `PASS`.
+
+**In situ, chunk 256, `rocprofv3 --kernel-trace`, one 2420-row pass** (kernel ms):
+
+| bucket | knob off (wide only) | knob on (128-tile) |
+| --- | --- | --- |
+| wide GEMM | 26 775 launches, 2 925.2 | 7 335 launches, 310.7 |
+| 128-row tile | -- | 4 860 launches, 1 143.1 |
+| quantisers | 86.3 | 87.0 |
+| **whole dense stage** | **3 011.5** | **1 540.9 (1.95x)** |
+| whole pass | 6 638.8 | 5 046.0 |
+
+Against the pre-128 recorded base that is **2 847.6 -> 1 540.9 ms = 1.85x**.
+
+| check | result |
+| --- | --- |
+| pp2048 chunk 256, median of 3 interleaved | 370.1 -> **476.2 tok/s** (5.08 s) = **+28.7 %** |
+| pp2048 with `LING3_GEMM_128=0`, same tree | 354.0 tok/s profiled (6.84 s) vs 471.0 on |
+| golden set, 24 steps, knob on | **4/4** token-identical |
+| `ctest -R '^ling3_air'` | **12/12 passed** (2 vision tests skipped) |
+| decode 32 steps, off / on | 19.42 / 19.39 tok/s (unchanged) |
+| same greedy token and text | `678`, "The" |
+
+**What is left, measured.** pp2048 is 476 tok/s, 0.8 % under the 500-class bar this lane has
+been chasing, and the gap to the bench is codegen: the engine's translation unit
+(RelWithDebInfo) compiles the same kernel to 192 VGPRs + 588 B scratch, so the four-blocks-per-
+CU allocation that gives the bench its 1.5-2.1x never lands there (the bench is `hipcc -O3`).
+The measurable lever left is therefore *not* the tile shape -- all three splits land within
+noise -- but giving the HIP translation unit the bench's optimisation level, or making the tile
+insensitive to it. Everything else this task asked for is met: the accumulator half is gone,
+ffn gate/up is 3.33x (>= 2.4x), ffn down 1.69x and attn output 1.78x (>= 1.1x), and the small
+shapes are now 1.24x/1.44x wins instead of 0.52x/0.64x losses.

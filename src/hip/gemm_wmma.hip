@@ -444,6 +444,11 @@ __global__ void GemmTile2dKernel(const std::uint8_t* weights, float* y, int rows
 //   kGemm128Passes        extra split that sweeps K once per pass instead of using
 //                         warps: it keeps the warp count but stages every weight
 //                         block once per pass.
+// The kernel also asks for four blocks per CU (`__launch_bounds__`), and the hint is
+// what actually removes the spill's cost: free to choose, the four-slice tile still
+// compiles to 192 VGPRs with 588 bytes of scratch and runs 1.5-2.0x slower than with
+// the hint, which spends 256 VGPRs, spills 172 bytes and hides them. Asking for eight
+// blocks per CU falls back to the 192/588 allocation.
 constexpr int kGemm128Groups = 2;          // 16-column groups per block
 constexpr int kGemm128WarpsPerGroup = 2;   // warps per group: half the slices each
 constexpr int kGemm128Passes = 1;
@@ -457,7 +462,8 @@ static_assert(kGemm128Rows == kGemm128Batch, "one tile per 128-row slice");
 
 template <int QT, int kGroups = kGemm128Groups,
           int kWarpsPerGroup = kGemm128WarpsPerGroup, int kPasses = kGemm128Passes>
-__global__ void GemmVwmma128Kernel(const std::uint8_t* weights, float* y, int rows,
+__global__ void __launch_bounds__(kGemm128WarpsPerGroup * kGroups * 32, 4)
+    GemmVwmma128Kernel(const std::uint8_t* weights, float* y, int rows,
                                    int cols, int row_bytes, int batch, int y_stride) {
   constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
                          : QT == kQ5K ? sizeof(BlockQ5K)

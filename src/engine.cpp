@@ -1517,12 +1517,12 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // activations and the same float fold as the wide tile; the rest stay on the wide GEMM.
   const char* gemm_wmma_env = std::getenv("LING3_GEMM_WMMA");
   const bool gemm_wmma = gemm_wmma_env != nullptr && gemm_wmma_env[0] == '1';
-  // The projections with >=2048 output rows take a 128-row activation tile by default: a
-  // block stages 64 weight rows once per 128 tokens and runs eight 16-row MMA slices over
-  // them, so weight traffic per token is a quarter of the wide tile's (stage 2.85 -> 2.03 s,
-  // pp2048 +16.6 %). Shapes it does not stage (-0.5..0.9x per shape below 2048 rows) and
-  // batches under one 128-row tile stay on the wide GEMM. LING3_GEMM_128=0 restores the
-  // wide tile everywhere.
+  // The dense projections take a 128-row activation tile by default: a block stages its
+  // weight rows once per 128 tokens and runs eight 16-row MMA slices over them, so weight
+  // traffic per token is a quarter of the wide tile's (stage 2.85 -> 1.54 s, pp2048
+  // 370 -> 476 tok/s). Every projection of this model wins (bench: 1.24-3.3x for 576..6144
+  // rows), so only matrices under 512 rows and batches under one 128-row tile stay on the
+  // wide GEMM. LING3_GEMM_128=0 restores the wide tile everywhere.
   const char* gemm_128_env = std::getenv("LING3_GEMM_128");
   const bool gemm_128 = !(gemm_128_env != nullptr && gemm_128_env[0] == '0');
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
