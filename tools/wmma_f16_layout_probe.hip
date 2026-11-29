@@ -8,20 +8,20 @@
 //   * a one-hot element in one operand with the other operand all ones lights
 //     the D elements of exactly one operand row (A) or column (B), so equal lit
 //     sets identify slots that share a row / column;
-//   * for a one-hot B element, D holds A's value of the slot with the same k, so
-//     pumping 1.0/0.0 bitplanes of the A slot index through A recovers, for every
-//     D element, which A slot fed it -- no pairwise one-hot sweep needed;
-//   * therefore the k correspondence, the row/column of every operand slot and
-//     the D element map all follow, and a random 16x16x16 product can be checked
-//     against a scalar reference using only the recovered maps.
+//   * a one-hot A element and a one-hot B element light exactly one D element iff
+//     they are on the same k, which fixes the k classes and the D element of every
+//     (row, column);
+//   * columns follow from the same data: every A row class lights one D element
+//     per column, so the row's lit set numbers the columns, and the B classes must
+//     agree with that numbering.
 //
-// The wave32 f16 operand is 16 half per lane (32 bytes, 8 VGPRs) x 32 lanes =
-// 512 slots for a 256-element matrix, so the operand space carries 2x
-// replication; the probe reports which slots are live. D is 8 elements per lane
-// (8 f32 for the f32-out form, 8 f16 for the f16-out form) = 256 = 16x16.
+// The wave32 f16 operand is 16 half per lane (32 bytes, 8 VGPRs) x 32 lanes = 512
+// slots for a 256-element matrix. Measured: half the A slots are dead and all 512
+// B slots are live. D is 8 elements per lane for the f32-out form (8 f16 for the
+// f16-out form, which has 16 halves per lane and uses half of them) = 256 = 16x16.
 //
-// Everything is one launch per (A slot, B slot) pair, batched into one grid, so
-// the whole sweep costs seconds instead of minutes.
+// The (A slot, B slot) sweep is one launch per pair, batched into a single grid, so
+// the whole thing costs seconds instead of minutes.
 //
 // Also measures 16x16x16 f16 MMA throughput from LDS, and the same for the int8
 // MmaIu8, so the plan knows the fp16 ceiling per instruction issue.
@@ -41,8 +41,6 @@
 #include <random>
 #include <set>
 #include <vector>
-
-namespace gufo::ext::ling3_air::hip::wmma_f16 {}  // the shipped header's namespace
 
 namespace {
 
@@ -92,9 +90,9 @@ __device__ __forceinline__ v16h OperandOneHot(int slot, int lane) {
 }
 
 /// Nonzero mask of the accumulator readouts of each lane, bit h = readout h. The
-/// f16-out form takes a v16f16 accumulator (measured: 16 halves per lane for 256
-/// values, i.e. 2x replication), the f32-out form 8 floats, so the readout count
-/// differs per form and is carried through the extraction.
+/// f16-out form takes a v16f16 accumulator (measured: 16 halves per lane, of which
+/// only the even ones carry the 256 D values), the f32-out form 8 floats, so the
+/// readout count differs per form and is carried through the extraction.
 constexpr int kDOutPerLane(bool f16_out) { return f16_out ? 16 : 8; }
 
 template <bool kF16Out>
