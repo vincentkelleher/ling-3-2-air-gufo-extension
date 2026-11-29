@@ -238,6 +238,20 @@ repack (`LaunchFfn`'s crash in `IMPROVEMENTS.md` is why the shared expert stayed
 path). Both would only move the ~10.5 ms projection block, which is already at ~310 GB/s;
 they are not worth doing before D2.
 
+#### D1 — parent verification (2026-11-29, separate session, clean build)
+
+Re-measured after merging with the server stopped: golden 4/4; decode **18.66 / 18.13 / 17.41** tok/s
+at depth 0/512/2048 (baseline 18.21 / 17.95 / 17.25) and tg128 **18.36** (18.17); pp2048
+**666.0–666.3** (baseline 668.6, flat inside the documented drift). So the gain is +1.0–2.5 % in this
+session rather than the subagent's ~9 % — positive at every depth, but small. The `v_dot4` path stays
+opt-in (measured 5 % slower) and the fused norm+quant stays on (bit-identical). The **corrected root
+cause is the important result**: the dense Q8_0 GEMV set already runs at ~310 GB/s, while `ffn/moe`
+costs 28.98 ms for 1.52 GB (~52 GB/s) — that is where D2's effort belongs.
+
+Operator-failure diff: the parent baseline build (commit `d7b701c`) already reports **7** failures and
+one of them is the grouped-moe wmma relative-error check; if a *distinct* `q8_0/q5_k relative error`
+line appears, capture it from the same baseline build before treating it as new.
+
 ### D2 — Decode routed-expert lane map + `v_dot4` + launch bounds
 
 **Expected: 31 → 38–41 tok/s (saves ~6–8 ms/token).**
