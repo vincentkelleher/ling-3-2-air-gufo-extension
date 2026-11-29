@@ -403,7 +403,7 @@ TextRunnerDescriptor Ling3Runner::Descriptor() const {
   // One pass covers the chunk the engine's prefill actually batches (PrefillChunk's
   // width); it is not split across layer groups, and one decoder is stepped at a time.
   // Both widths follow the chunk buffers' width: the routed experts read each selected
-  // expert's weights once per pass, so a wider pass halves that traffic per token.
+  // expert's weights once per pass, so a wider pass reads them fewer times per token.
   descriptor.scheduling.pass_tokens = Engine::kPrefillChunkRows;
   // A restored frontier continues the prompt exactly only from a pass boundary: the
   // chunked kernels accumulate per pass, so a checkpoint taken inside a pass would be
