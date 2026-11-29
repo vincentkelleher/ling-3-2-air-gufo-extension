@@ -843,6 +843,70 @@ Design (reuses D1's 3.5 GB repack):
 
 Gate: golden 4/4, logits top-5 agreement, `ctest` 12/12, pp2048 median of 3 > 1 050, decode unchanged.
 
+#### P2 results (measured 2026-11-29, GPU exclusive, one session, timeboxed)
+
+**Stage 4 shipped (fp16 WMMA router/beta/gate); stages 1, 2 and 5 not attempted in this box; the
+1 050 tok/s gate was not reached (742.9 tok/s).**
+
+Item 4 landed first because it was the only P2 stage whose numbers could be taken inside a
+120-minute box: it needs no new weight format, no new dispatch policy and no numerics gate beyond
+the router's own.
+
+| measurement (pp2048, chunk 1024, interleaved, same session) | `LING3_GEMM_F16=0` | `=1` (default) |
+| --- | --- | --- |
+| runs | 698.56 / 698.75 / 698.70 | **742.98 / 742.94 / 742.95** |
+| median | 698.70 tok/s | **742.95 tok/s** (+6.3 %) |
+| per pass | 3.464 s | **3.257 s** (−0.207 s) |
+
+The 0.207 s is the whole of the stage: the profile's 0.24 s `GemmDotRowWideF32Kernel` row
+(`ffn_gate_inp` 512x2560 x40, `ssm_beta` 32x2560 x35) leaves only the F32 matrices nothing else
+reads, so the remaining ~0.03 s is dispatch and the 40 small `attn_gate` tiles.
+
+What it is: the three F32 dense matrices are cast to fp16 once at load (`+105 MB` device,
+`LaunchCastF32ToF16`) and run through `GemmF16TileKernel` — 64 output columns per block (four warps
+of 16), a 64-row activation tile (four 16-row MMA slices per warp), fp16 operands and fp32
+accumulators on `v_wmma_f32_16x16x16_f16`. A weight is therefore read once per 64 tokens instead of
+once per 32, at half the bytes. No repack is needed on the weight side: an fp16 weight row is
+contiguous in k and the fp16 B map gives the two lanes of a column the *same* 16 k values, so both
+read the same 32 bytes of the row. The kernel takes no LDS and no barriers — the A operand is four
+`float4` loads converted per lane per k-step, which is L2-resident at these tile sizes.
+
+Gates, all with the fp16 router on by default:
+
+| gate | result |
+| --- | --- |
+| golden set, 24 tokens, 4 cases | **4/4 token-identical** (plain / arithmetic / tool-call / thinking-on) |
+| top-5 logits, 2 400-row prefill | top-1 **identical** (678, 22.348 → 22.651), top-3 identical, ranks 4-5 swap (`40`=15.72 / `2496`=15.33 vs `2496`=15.46 / `1666`=14.10); max logit delta 0.30 on the argmax, ≤1.0 on rank 4 |
+| `ctest -R '^ling3_air'` | **12/12 passed** (vision + image_forward skipped), all targets relinked at this source |
+| decode, steps 16 | **26.05 / 26.07 tok/s**, unchanged (the recorded 26.04 / 26.05): the chunk GEMM path is `M > 1` only |
+| `LING3_GEMM_F16=0` | restores the pre-P2 code path (the F32 wide tile), on by default |
+
+**Not done, and why.** Stages 1, 2, 3 and 5 are the 1.72 s the gate needs (dense 0.94 s, tails
+0.24 s, quantise 0.09 s, and the chunk-width re-measure), and every one of them is a restructure
+rather than a knob:
+
+- **Stage 1 (pre-swizzled dense weights)**: the format is only worth writing once, so it has to be
+  the format the tile kernel *and* the 128/256-row launchers read, with the per-32 fp16 scales and
+  the byte-faithful repack checks D1 established. Not startable inside the remaining box, and a
+  half-migrated second format in the tree would be worse than none.
+- **Stage 2 (predicated tails)**: the tile kernel *already* predicates rows and columns (it clamps
+  and drops stores), so what is left is the launcher's `rows < 512` and `batch < 128` policy — but
+  the measured tail bucket is the 32-row F32 `beta`/`gate` matrices, which stage 4 has now removed
+  from it, so the remaining tail is the last partial chunk's sub-128-row rows on `LaunchGemmWide`.
+  Needs a re-trace before it is worth a policy change, and `rocprofv3` is not on the devshell
+  this session used (the section-1 traces were taken earlier), so the bucket was not re-measured
+  after stage 4.
+- **Stage 3 (one quantisation per norm)**: the prepared-activation buffers hold 256 rows
+  (`kGemmTileBatch`), so reusing one quantisation across Q/K/V and gate/up needs a 1 024-row
+  prepared buffer (8 MB `g_gemm_q` + 1.1 MB of scales/sums/s32) plus a prepared-offset launcher. Bounded
+  work, no numeric risk, ~0.09 s + ~7 000 launches — the cheapest of the four, and the one to take
+  first in the next box.
+- **Stage 5 (chunk width)**: only meaningful after the tails are gone.
+
+Recorded boundary: at 742.9 tok/s the pass is 3.257 s; the plan's remaining 1.51 s is dense int8 GEMM
+0.94 + tails 0.24 + quantise 0.09 + the item-4 remainder, i.e. **1 050 tok/s needs ≥1.0 s of it
+recovered**, and no combination of the cheap levers reaches that without stage 1.
+
 ### P3 — 32-row expert bucket tile + 2 048-row chunk
 
 **Expected: 1 150 → 1 300–1 450 tok/s (saves ~0.30–0.40 s).**
