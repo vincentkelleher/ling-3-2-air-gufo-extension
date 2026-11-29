@@ -1231,3 +1231,93 @@ the other half is the per-block serialisation this lane has now measured twice. 
 still unbuilt is the one that removes the *activation* re-reads instead of the weight ones: a
 LDS-staged activation tile (the `GemmTile2dKernel` shape, which lost at 32 rows because of its 16 KB
 LDS footprint, and which at 256 rows would amortise that footprint over eight times the work).
+
+## Results: the expert launch bound in the engine, and a 1024-row chunk — 605.6 -> 656.8 tok/s (2026-11-29, lane 3ff697bd)
+
+The counter lane's two recommendations, taken in order: the one-line launch bound on
+`GroupedExpertWmmaGemvKernel` and then `kPrefillChunkRows` 512 -> 1024. Together they are
+**605.6 -> 656.8 tok/s** on pp2048 (median of 3, 2 420 prefill rows): +6.0 % from the bound at
+chunk 512 and a further +2.3 % from the width. The branch's bar was >680; **656.8 misses it by
+3.4 %**, and the section's last paragraph is where the missing 3.4 % is.
+
+**What landed.** `__launch_bounds__(kWmmaThreads, kExpertWmmaMinBlocks)` with
+`kExpertWmmaMinBlocks = 2` on the grouped expert kernel (the counter lane's `bounds2`, the value its
+bench picked: 2, 3 and 4 blocks per CU land within 1 % of each other, so the mechanism is the
+allocation, not the occupancy target), and `Engine::kPrefillChunkRows = 1024`. Nothing else: every
+chunk buffer, the grouped-MoE workspace (`bslots`, `bpair_*`) and the Q8_0 per-32 buffers are sized
+from `Impl::kMaxChunk`, and the runner's `pass_tokens` / `prefill_alignment` / clamp read the
+constant, so the width change is one number.
+
+**In situ, the launch bound alone** (one binary with the line, one without; same tree, same harness,
+pp2048 `LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=512`, interleaved, medians of 3):
+
+| build | pp2048 tok/s (3 runs) | median | routed MoE, event-timed |
+| --- | --- | --- | --- |
+| 192 VGPR + 12-28 B spill (shipped) | 605.51 / 605.64 / 606.71 | **605.6** | 1 246.4 ms, 5 passes, 249.3 ms/pass |
+| `__launch_bounds__(128, 2)` | 641.56 / 641.92 / 642.68 | **641.9** (+6.0 %) | 1 012.7 ms, 5 passes, **202.5 ms/pass (1.23x)** |
+
+1.23x on the stage is the top of the counter lane's 1.10-1.25x range, so the engine build
+(RelWithDebInfo) lands on the better end: the allocation fix transfers, and the pass wall clock drops
+4.00 -> 3.77 s without a line of arithmetic changing. That is the whole stage gain the counters
+promised -- no further tile/occupancy work on this kernel can reach, because it is now at 190-218 GB/s
+of unique weight bytes, this box's DRAM read ceiling.
+
+**Then the width.** With the bound in place a 512-row pass costs each selected expert one weight
+read and touches 511 of 512 experts, so the expert traffic per token is set by the *number of
+passes*; 1 024 rows halves them (2 420 rows: 5 passes -> 3, of which the last is 372 rows):
+
+| chunk | pp2048 tok/s (3 runs) | median | routed MoE, event-timed |
+| --- | --- | --- | --- |
+| 512 | 640.46 / 643.21 / 642.15 | 642.2 | 1 014.6 ms, 5 passes, 202.9 ms/pass |
+| **1 024** | 656.26 / 656.81 / 657.45 | **656.8** (+2.3 %) | **915.8 ms, 3 passes, 305.3 ms/pass (1.11x)** |
+
+So the two levers compose to **+8.4 %** (605.6 -> 656.8), and the width is worth less than the
+bound. The reason is measurable in the per-pass cost: a 1 024-row pass puts 8 192 pair slots over
+512 experts, i.e. **16 rows per bucket on average**, and the kernel's weight tile is one 16-row row
+tile. Every bucket wider than 16 rows loops over row tiles and **re-stages its weight tiles per
+tile** (the kernel's documented `max_rows` loop), so roughly half the buckets read their expert
+twice: 305.3 ms per 1 024 rows against 202.9 per 512 is 1.50x time for 2x rows, not the 1.0x a pure
+traffic halving gives. The counter lane predicted "somewhere between the 512 step's 1.22x and the
+ideal 2x" for the width; the measured stage gain is 1.11x for that reason.
+
+**Memory and admission.** Chunk scratch is 546 408 B/row (measured at the 512 step), so 1 024 rows
+is +267 MiB on top of the 512-row allocation. Measured peak RSS: 78 727 344 KiB at chunk 512 vs
+78 726 996 KiB at 1 024 -- below resolution against the 74.87 GiB of mapped weights, as at the 512
+step; the live server reports `rss_mib=77380` and `host_available_mib=120476` while serving the
+2 433-token prompt. Not an admission question.
+
+**Correctness.** The launch bound changes no output, checked two ways:
+
+- **Operator suite built twice**, with and without the bound, from the same tree: every numeric line
+  is byte-identical between the two logs (only bench timings differ). The grouped cases read
+  `grouped moe wmma matches per-row 0.015625`, `max abs 1.562e-02, max rel 3.343e-03` and the
+  Q8_0/Q5_K pair `max rel 6.924e-04` in *both* builds -- that path's accuracy against the float
+  per-row dot (int8 activation quantisation), unchanged by the allocation. The suite's 7 failures
+  (delta rule, router ids/weight, moe gather, gemm Q8_0, the grouped wmma relative-error threshold)
+  are the same 7 in both builds and predate this change.
+- **Engine level:** the harness's logits line is identical at both widths and in both builds
+  (`top5: 678=23.013 1921=17.491 3544=16.108 2496=15.494 40=14.782`), the golden set is **4/4
+  token-identical** at 24 steps, `ctest -R '^ling3_air'` is **12/12 passed** (2 vision tests
+  skipped), and decode 32 steps is **19.66 / 19.66 tok/s** (unchanged; live 19.5).
+
+**Deployed and live.** Module built from this tree into a fresh store and installed over
+`~/Inference/ling-3-2-air/runtime/ext` (backup `ext.bak-20261129-172313`; module sha256
+`21d87f262d0ee9422bb2dbe6e4eb4eb6932dc035fac322826b136639e8b5a420`, extension API 0.3.42):
+
+| live check | result |
+| --- | --- |
+| `/ready` after `sh /tmp/start-ls-ling32.sh` | **200** |
+| Paris through the authenticated :8080 door | **`Paris`** (25 completion tokens, 19.5 tok/s) |
+| 2 433-token prompt, `prompt_tokens_per_second` | **685.3** (previous live at 512: 609.1) |
+| server's chunk grid (`--log-progress`) | `tokens=1024/2048/2433`, `max_prefill_chunk_tokens=1024` |
+| live decode | 19.5 tok/s |
+
+**Reading, and where the missing 3.4 % is.** The bound was the free one and it landed at the good
+end (1.23x, +6.0 %); the width paid 1.11x because a 1 024-row pass's 16-row average bucket overflows
+the 16-row weight tile. The next lever is therefore *not* a bigger chunk and not occupancy: it is
+either an expert bucket tile of 32 rows (two row tiles' worth of activations over one staged weight
+tile -- the same "stage once, sweep more slices" move the dense 128-row tile made, and here it
+applies exactly to the half of the buckets that overflow) or a bucket-aware launcher that keeps each
+launch's buckets inside one row tile. Either turns the measured 1.50x-per-doubling into the 1.0x the
+traffic model has been promising since the 512 step, which is ~3.45 s per pass = ~700 tok/s; the
+>680 bar sits between those two numbers.
