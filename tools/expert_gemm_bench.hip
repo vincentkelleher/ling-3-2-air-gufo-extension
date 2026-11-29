@@ -519,7 +519,8 @@ __global__ void WmmaExpertGemmKernel(const std::uint8_t* weights,
       const bool fold = (QT == kQ6K) || ((t & 1) == 1);
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        const uint4 afrag = *reinterpret_cast<const uint4*>(a_row[mt] + 16 * t);
+        const uint4 afrag = *reinterpret_cast<const uint4*>(
+            a_row[mt] + 256 * b + 16 * t);
         acc[mt] = MmaIu8(afrag, bfrag, fold && (QT == kQ4K) ? acc[mt] : zero);
       }
       if (!fold) continue;
@@ -859,8 +860,18 @@ int RunSelftest() {
         }
       }
     }
+    // Row and k dependent activations: a constant activation row would hide an
+    // A-row mix-up.
     std::vector<std::int8_t> aq(static_cast<std::size_t>(shape.experts) * 32 * cols,
-                                1);
+                                0);
+    for (int e = 0; e < shape.experts; ++e) {
+      for (int r = 0; r < 32; ++r) {
+        for (int k = 0; k < cols; ++k) {
+          aq[(static_cast<std::size_t>(e) * 32 + r) * cols + k] =
+              static_cast<std::int8_t>((r * 7 + k * 3) % 41 - 20);
+        }
+      }
+    }
     // Distinct per-block activation scales as well.
     std::vector<float> ascales(shape.experts * 32 * kblocks, 1.0f);
     for (std::size_t i = 0; i < ascales.size(); ++i) {
@@ -914,14 +925,20 @@ int RunSelftest() {
     for (int e = 0; e < shape.experts; ++e) {
       for (int r = 0; r < shape.rows; ++r) {
         for (int n = 0; n < out_rows; ++n) {
+          // The host built weight row `wr` from the GLOBAL row index.
+          const int wr = e * out_rows + n;
           double ref = 0.0;
           for (int b = 0; b < kblocks; ++b) {
             const double act_scale =
                 ascales[(static_cast<std::size_t>(e) * 32 + r) * kblocks + b];
             for (int g = 0; g < 16; ++g) {
-              const int sc = (g + n + b) % 5 - 2;
+              const int sc = (g + wr + b) % 5 - 2;
               long long group_sum = 0;
-              for (int i = 0; i < 16; ++i) group_sum += (n + g * 16 + i) % 64 - 32;
+              for (int i = 0; i < 16; ++i) {
+                const int k = b * 256 + g * 16 + i;
+                const int act = (r * 7 + k * 3) % 41 - 20;
+                group_sum += ((wr + g * 16 + i) % 64 - 32) * act;
+              }
               ref += act_scale * static_cast<double>(sc) * group_sum;
             }
           }
@@ -929,6 +946,10 @@ int RunSelftest() {
               (static_cast<std::size_t>(e) * 32 + r) * out_rows + n;
           const double err = std::fabs(static_cast<double>(got[index]) - ref);
           ++checked;
+          if (err > 1e-2 && kernel_bad < 3) {
+            std::printf("    (e) miss e=%d r=%d n=%d got %.3f want %.3f\n", e, r, n,
+                        got[index], ref);
+          }
           if (err > 1e-2) {
             ++kernel_bad;
             if (first_bad < 0) first_bad = n;
@@ -936,20 +957,9 @@ int RunSelftest() {
         }
       }
     }
-    {
-      double want = 0.0;
-      for (int b = 0; b < kblocks; ++b) {
-        for (int g = 0; g < 16; ++g) {
-          long long group_sum = 0;
-          for (int i = 0; i < 16; ++i) group_sum += (g * 16 + i) % 64 - 32;
-          want += static_cast<double>(ascales[b]) *
-                  static_cast<double>((g + 0 + b) % 5 - 2) * group_sum;
-        }
-      }
-      std::printf("(e) kernel K=%4d N=%3d E=%d R=%d: %d/%d outputs wrong (first "
-                  "n=%d); col0 got %.3f want %.3f\n", cols, out_rows, shape.experts,
-                  shape.rows, kernel_bad, checked, first_bad, got[0], want);
-    }
+    std::printf("(e) kernel K=%4d N=%3d E=%d R=%d: %d/%d outputs wrong (first "
+                "n=%d)\n", cols, out_rows, shape.experts, shape.rows, kernel_bad,
+                checked, first_bad);
     failures += kernel_bad != 0;
     hipFree(dev_w);
     hipFree(dev_q);
@@ -1350,29 +1360,18 @@ int main(int argc, char** argv) {
                        host_wmma.size() * sizeof(float), hipMemcpyDeviceToHost),
              "copy wmma y");
 
-    if (experts <= 2) {
-      int zeros_w = 0;
-      int zeros_e = 0;
-      double row_max = 0.0;
-      int row_max_n = -1;
-      for (int n = 0; n < m.out_rows; ++n) {
-        const double a = host_engine[n];
-        const double b = host_wmma[n];
-        zeros_w += b == 0.0;
-        zeros_e += a == 0.0;
-        if (std::fabs(a - b) > row_max) {
-          row_max = std::fabs(a - b);
-          row_max_n = n;
-        }
-      }
-      std::printf("  row scan e=0 r=0: %d/%d wmma zeros (%d engine zeros), max "
-                  "diff %.4e at n=%d; first 12 columns:", zeros_w, m.out_rows,
-                  zeros_e, row_max, row_max_n);
-      for (int n = 0; n < 12; ++n) {
-        std::printf(" %d:%.4f/%.4f", n, host_engine[n], host_wmma[n]);
-      }
-      std::printf("\n");
+    // Whole-row check over every output column of the first bucket, which is a
+    // much stronger statement than the sample sweep below.
+    double row_max_abs = 0.0;
+    double row_max_rel = 0.0;
+    for (int n = 0; n < m.out_rows; ++n) {
+      const double ref_v = host_engine[n];
+      const double got_v = host_wmma[n];
+      const double d = std::fabs(ref_v - got_v);
+      row_max_abs = std::max(row_max_abs, d);
+      if (std::fabs(ref_v) > 1e-3) row_max_rel = std::max(row_max_rel, d / std::fabs(ref_v));
     }
+
     double max_abs = 0.0;
     double max_rel = 0.0;
     double ref_vs_engine = 0.0;
@@ -1399,11 +1398,6 @@ int main(int argc, char** argv) {
           ref_vs_wmma = std::max(ref_vs_wmma, std::fabs(ref - host_wmma[index]));
           const double diff = std::fabs(static_cast<double>(host_engine[index]) -
                                         static_cast<double>(host_wmma[index]));
-          if (experts <= 2) {
-            std::printf("    sample e=%d r=%d n=%d: engine %.6f wmma %.6f ref "
-                        "%.6f diff %.3e\n", e, r, n, host_engine[index],
-                        host_wmma[index], ref, diff);
-          }
           max_abs = std::max(max_abs, diff);
           const double denom = std::fabs(static_cast<double>(host_engine[index]));
           if (denom > 1e-3) max_rel = std::max(max_rel, diff / denom);
@@ -1425,6 +1419,8 @@ int main(int argc, char** argv) {
     std::printf("  numerics   : max|engine-wmma| = %.3e, max rel = %.3e "
                 "(%d samples); |ref-engine| = %.3e, |ref-wmma| = %.3e\n",
                 max_abs, max_rel, samples, ref_vs_engine, ref_vs_wmma);
+    std::printf("  full row 0 : max|engine-wmma| = %.3e, max rel = %.3e\n",
+                row_max_abs, row_max_rel);
 
     hipFree(buf.weights);
     hipFree(buf.q);
