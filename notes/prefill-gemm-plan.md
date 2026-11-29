@@ -482,3 +482,29 @@ re-stages its weight tile per row tile -- the same two items that were already o
 longer routed MoE; re-profile before changing it. On this line the two measured items left are the
 16-row tile re-staging (one weight-staged pass per bucket, MT=2 in the bench's terms) and a Q8_0
 staging that reads `uint4` per half-block instead of 32 dwords.
+
+## Q5_K and Q8_0 on the tile: 105 -> 172.3 tok/s (2026-11-29)
+
+The routed fallbacks were type-identified with `LING3_ROUTED_TRACE=1`: the gate of 20 layers is
+**Q8_0** (cols n_embd) and the down of 20 layers is **Q5_K** (cols 768), and `LaunchGroupedExpertGemmWmma`
+accepted only Q4_K/Q6_K, so those ran the prepared dot — 8.6 s of a 21.6 s pass.
+
+Both types now stage into the same int8 tiles: Q5_K folds the fifth bit from `qh` into the Q4_K
+layout (same `d*sc*Σ(qa) - dmin*m*Σ(a)` form), Q8_0 copies its int8 blocks straight into the
+swizzled tile and chains the eight 32-code blocks through the accumulator with each block's own `d`
+and a per-32 activation scale (new `QuantizeActivation32BatchKernel`, because Q8_0's activation
+granularity differs from the per-256 K-quant preparation).
+
+| check | result |
+| --- | --- |
+| routed fallbacks at chunk 256 | **0** (trace shows no type=1/type=4 lines) |
+| pp2048, chunk 256 | 105.0 -> **171.95-172.39** median of 3 (14.04 s per pass) |
+| routed-MoE stage | ~9 s -> **~1.5 s** (~11 % of the pass) |
+| golden set | **4/4** token-identical |
+| ctest / decode | 12/12; 19.43-19.45 identical |
+| operator grouped Q8_0-gate/Q5_K-down | 1.17e-2 abs / 6.18e-4 rel (Q5_K's `DotRow` rounds activations with `rintf(x/scale)` while the prepared quantisers use `x*(1/scale)`; that is the residual, not the tile) |
+| live :8080, 2 414-token prompt | **169.68** `prompt_tokens_per_second` |
+| deployed | install digest `4a3d2efa039c` |
+
+Remaining pass at 14.0 s: KDA ~3.4 s (24 %), MLA ~3.2 s (22 %), wide GEMM ~2.8 s (20 %), the rest
+~4.6 s. Next lever: the chunkwise (parallel-over-tokens) KDA recurrence.
