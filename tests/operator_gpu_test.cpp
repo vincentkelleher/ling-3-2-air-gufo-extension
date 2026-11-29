@@ -1574,6 +1574,201 @@ int main() {
     HIP_CHECK(hipFree(dy_prep)); HIP_CHECK(hipFree(dv)); HIP_CHECK(hipFree(ds));
   }
 
+  // D1: the repacked (structure-of-arrays) Q8_0 dense weights. `LaunchRepackQ8_0Soa` must
+  // carry the fp16 scale bits and the int8 codes over verbatim, so the `v_dot4` prepared
+  // dot over the repacked copy has to reproduce the GGUF-layout prepared dot on the same
+  // bytes bit for bit, and both have to agree with the host dequantisation of the original
+  // blocks (the reference `DotRow<kQ8_0>` uses).
+  {
+    const int soa_rows = 5;    // more rows than one warp's worth of blocks
+    const int soa_cols = 96;   // three 32-value blocks: lanes 3..31 idle, as in the real shapes
+    const std::size_t soa_row_bytes =
+        static_cast<std::size_t>(soa_cols) / 32 * sizeof(BlockQ8_0);
+    const int block_count = soa_cols / 32;
+    const std::size_t blocks = static_cast<std::size_t>(soa_rows) * block_count;
+    std::vector<std::uint8_t> weights(soa_row_bytes * soa_rows);
+    for (auto& value : weights) value = static_cast<std::uint8_t>(byte(rng));
+    for (int row = 0; row < soa_rows; ++row) {
+      for (int b = 0; b < block_count; ++b) {
+        auto* block = reinterpret_cast<BlockQ8_0*>(
+            weights.data() + row * soa_row_bytes + b * sizeof(BlockQ8_0));
+        block->d = FloatToHalf(0.01f + 0.001f * static_cast<float>(row * block_count + b));
+      }
+    }
+    std::vector<float> activation(soa_cols);
+    for (auto& value : activation) value = dist(rng);
+    // The activation quantisation the prepared dot expects, on the host.
+    std::vector<signed char> values(soa_cols);
+    std::vector<float> scales(block_count);
+    for (int b = 0; b < block_count; ++b) {
+      float amax = 0.0f;
+      for (int j = 0; j < 32; ++j) {
+        amax = std::max(amax, std::fabs(activation[b * 32 + j]));
+      }
+      const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+      scales[b] = scale;
+      for (int j = 0; j < 32; ++j) {
+        int a = static_cast<int>(std::lrint(activation[b * 32 + j] / scale));
+        a = a > 127 ? 127 : (a < -127 ? -127 : a);
+        values[b * 32 + j] = static_cast<signed char>(a);
+      }
+    }
+    std::vector<float> expected(soa_rows);
+    for (int row = 0; row < soa_rows; ++row) {
+      const std::uint8_t* base = weights.data() + row * soa_row_bytes;
+      double sum = 0.0;
+      for (int b = 0; b < block_count; ++b) {
+        const auto* block =
+            reinterpret_cast<const BlockQ8_0*>(base + b * sizeof(BlockQ8_0));
+        int total = 0;
+        for (int j = 0; j < 32; ++j) {
+          total += static_cast<int>(block->qs[j]) * static_cast<int>(values[b * 32 + j]);
+        }
+        sum += static_cast<double>(HalfToFloat(block->d)) * scales[b] * total;
+      }
+      expected[row] = static_cast<float>(sum);
+    }
+    std::uint8_t* d_weights = nullptr;
+    std::uint16_t* d_soa_scales = nullptr;
+    std::int8_t* d_soa_codes = nullptr;
+    signed char* d_values = nullptr;
+    float* d_scales = nullptr;
+    float* d_gguf = nullptr;
+    float* d_dot4 = nullptr;
+    HIP_CHECK(hipMalloc(&d_weights, weights.size()));
+    HIP_CHECK(hipMalloc(&d_soa_scales, blocks * sizeof(std::uint16_t)));
+    HIP_CHECK(hipMalloc(&d_soa_codes, blocks * 32));
+    HIP_CHECK(hipMalloc(&d_values, soa_cols));
+    HIP_CHECK(hipMalloc(&d_scales, scales.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_gguf, soa_rows * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_dot4, soa_rows * sizeof(float)));
+    HIP_CHECK(hipMemset(d_soa_codes, 0, blocks * 32));
+    HIP_CHECK(hipMemcpy(d_weights, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_values, values.data(), values.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_scales, scales.data(), scales.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    hipk::LaunchRepackQ8_0Soa(d_weights, soa_rows, soa_cols, d_soa_scales, d_soa_codes, 0);
+    hipk::LaunchGemvPrepared(d_weights, hipk::kQ8_0, soa_rows, soa_cols, d_values, d_scales,
+                             d_gguf, 0);
+    hipk::LaunchGemvPreparedDot4(d_soa_scales, d_soa_codes, soa_rows, soa_cols, d_values,
+                                 d_scales, d_dot4, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<std::uint16_t> soa_scale_bits(blocks);
+    std::vector<std::int8_t> soa_code_bytes(blocks * 32);
+    HIP_CHECK(hipMemcpy(soa_scale_bits.data(), d_soa_scales, blocks * sizeof(std::uint16_t),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(soa_code_bytes.data(), d_soa_codes, blocks * 32,
+                        hipMemcpyDeviceToHost));
+    int repack_mismatches = 0;
+    for (int row = 0; row < soa_rows; ++row) {
+      for (int b = 0; b < block_count; ++b) {
+        const auto* block = reinterpret_cast<const BlockQ8_0*>(
+            weights.data() + row * soa_row_bytes + b * sizeof(BlockQ8_0));
+        const std::size_t index = static_cast<std::size_t>(row) * block_count + b;
+        if (soa_scale_bits[index] != block->d) ++repack_mismatches;
+        for (int j = 0; j < 32; ++j) {
+          if (soa_code_bytes[index * 32 + j] != block->qs[j]) ++repack_mismatches;
+        }
+      }
+    }
+    Check(repack_mismatches == 0, "q8_0 soa repack is byte-faithful", repack_mismatches, 0);
+    std::vector<float> gguf_out(soa_rows), dot4_out(soa_rows);
+    HIP_CHECK(hipMemcpy(gguf_out.data(), d_gguf, soa_rows * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(dot4_out.data(), d_dot4, soa_rows * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    double worst_dot4 = 0.0;
+    double worst_host = 0.0;
+    for (int row = 0; row < soa_rows; ++row) {
+      worst_dot4 = std::max(worst_dot4,
+                            std::fabs(static_cast<double>(gguf_out[row]) - dot4_out[row]));
+      const double magnitude = std::max(1.0, std::fabs(static_cast<double>(expected[row])));
+      worst_host = std::max(worst_host,
+                            std::fabs(static_cast<double>(expected[row]) - dot4_out[row]) /
+                                magnitude);
+    }
+    Check(worst_dot4 == 0.0, "q8_0 dot4 equals the GGUF-layout prepared dot", worst_dot4,
+          0.0);
+    Check(worst_host <= 1e-5, "q8_0 repacked dot vs host reference", worst_host, 1e-5);
+    HIP_CHECK(hipFree(d_weights));
+    HIP_CHECK(hipFree(d_soa_scales));
+    HIP_CHECK(hipFree(d_soa_codes));
+    HIP_CHECK(hipFree(d_values));
+    HIP_CHECK(hipFree(d_scales));
+    HIP_CHECK(hipFree(d_gguf));
+    HIP_CHECK(hipFree(d_dot4));
+  }
+
+  // D1: the fused RMSNorm + 32-value quantisation must produce the norm's output and the
+  // quantiser's values/scales bit for bit, because that is what lets the layer prologue
+  // quantise the normalised hidden once instead of once per projection.
+  {
+    const int norm_rows = 2;
+    const int norm_cols = 256;
+    const float eps = 1e-5f;
+    std::vector<float> source(norm_rows * norm_cols);
+    std::vector<float> weight(norm_cols);
+    for (auto& value : source) value = dist(rng);
+    for (auto& value : weight) value = 0.5f + 0.5f * std::fabs(dist(rng));
+    const int norm_blocks = norm_cols / 32;
+    float* d_source = nullptr;
+    float* d_weight = nullptr;
+    float* d_y_separate = nullptr;
+    float* d_y_fused = nullptr;
+    signed char* d_values_separate = nullptr;
+    signed char* d_values_fused = nullptr;
+    float* d_scales_separate = nullptr;
+    float* d_scales_fused = nullptr;
+    HIP_CHECK(hipMalloc(&d_source, source.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_weight, weight.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_y_separate, source.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_y_fused, source.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_values_separate, source.size()));
+    HIP_CHECK(hipMalloc(&d_values_fused, source.size()));
+    HIP_CHECK(hipMalloc(&d_scales_separate, norm_rows * norm_blocks * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_scales_fused, norm_rows * norm_blocks * sizeof(float)));
+    HIP_CHECK(hipMemcpy(d_source, source.data(), source.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_weight, weight.data(), weight.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    hipk::LaunchRmsNorm(d_source, d_weight, d_y_separate, norm_rows, norm_cols, eps, 0);
+    hipk::LaunchQuantizeActivations32(d_y_separate, norm_cols, d_values_separate,
+                                      d_scales_separate, 0);
+    hipk::LaunchRmsNormQuant32(d_source, d_weight, d_y_fused, d_values_fused,
+                               d_scales_fused, norm_rows, norm_cols, eps, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> y_separate(source.size()), y_fused(source.size());
+    std::vector<signed char> values_separate(source.size()), values_fused(source.size());
+    std::vector<float> scales_separate(norm_rows * norm_blocks), scales_fused(norm_rows * norm_blocks);
+    HIP_CHECK(hipMemcpy(y_separate.data(), d_y_separate, source.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(y_fused.data(), d_y_fused, source.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(values_separate.data(), d_values_separate, source.size(),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(values_fused.data(), d_values_fused, source.size(),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(scales_separate.data(), d_scales_separate,
+                        scales_separate.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(scales_fused.data(), d_scales_fused,
+                        scales_fused.size() * sizeof(float), hipMemcpyDeviceToHost));
+    Check(std::memcmp(y_separate.data(), y_fused.data(), source.size() * sizeof(float)) == 0,
+          "norm+quant norm output bit-identical", 0.0, 0.0);
+    Check(std::memcmp(values_separate.data(), values_fused.data(), source.size()) == 0,
+          "norm+quant values bit-identical", 0.0, 0.0);
+    Check(std::memcmp(scales_separate.data(), scales_fused.data(),
+                      scales_separate.size() * sizeof(float)) == 0,
+          "norm+quant scales bit-identical", 0.0, 0.0);
+    HIP_CHECK(hipFree(d_source));
+    HIP_CHECK(hipFree(d_weight));
+    HIP_CHECK(hipFree(d_y_separate));
+    HIP_CHECK(hipFree(d_y_fused));
+    HIP_CHECK(hipFree(d_values_separate));
+    HIP_CHECK(hipFree(d_values_fused));
+    HIP_CHECK(hipFree(d_scales_separate));
+    HIP_CHECK(hipFree(d_scales_fused));
+  }
+
   // Wide chunk GEMM: one 32-token launch must equal four 8-token `LaunchGemm` slices
   // bit for bit on every row, because the wide tile only changes how many tokens share
   // a weight block, not any row's dot order.

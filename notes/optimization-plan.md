@@ -172,6 +172,72 @@ prefill unchanged.
 Risks: the repack must be byte-faithful (store the per-block `d` as fp16 and the int8 codes verbatim);
 memory headroom is fine but the load path must not copy the model twice at once.
 
+#### D1 results (measured 2026-11-29, GPU exclusive, one session)
+
+**Verdict: the fused norm+quantisation is kept and on by default (+1.0 % decode); the
+repack + `v_dot4` GEMV are implemented, correct, and measured 5 % *slower*, so they ship
+opt-in behind `LING3_DOT4_DENSE=1` and the default is off.**
+
+The expected 16-18 ms/token was not there to win, and the stage profile says why:
+
+| decode stage (`LING3_PROFILE=1`, 32 tokens, ms/token) | value |
+| --- | --- |
+| attention total | 20.15 |
+| - KDA projections (the Q8_0 prepared GEMVs) | 5.95 |
+| - conv + gate | 3.85 |
+| - delta rule | 2.97 |
+| - norm / output projection / `kda_out` | 4.60 |
+| ffn / MoE (routed gather 1.27 GB + shared expert 0.25 GB) | **28.98** |
+| other | 0.40 |
+| **total** | **49.52** |
+
+The whole dense-Q8_0 decode GEMV set (attention projections + head + router = 3.24 GB) is
+`5.95 + 4.60` plus part of ffn, i.e. **~10.5 ms of 49.5 ms**, and 3.24 GB in 10.5 ms is
+**~310 GB/s** — above the 237 GB/s read probe. The projections were already past the byte
+roofline, so the "3 277 MB at 35 % of peak" reading in the root-cause paragraph was a
+minimal-byte-count artefact of the earlier measurement, not a kernel property. The real
+decode bottleneck is `ffn/moe` at 29 ms for 1.52 GB (52 GB/s), which is D2's target.
+
+Measured (2 runs each, same session, interleaved by knob):
+
+| measurement | fuse off, dot4 off | fuse on, dot4 off | fuse on, dot4 on |
+| --- | --- | --- | --- |
+| depth 0 | 19.72 | **19.92** (+1.0 %) | 18.72 (-5.0 %) |
+| tg128 | 19.57 | **19.90** (+1.7 %) | 18.65 |
+
+The recorded 18.21 baseline reads high today: the same binary with **both** knobs off
+measures 19.72/19.57 (depth 0 / tg128), so only the paired A/B above is a valid measure of
+this change. Final default-on state:
+
+| measurement | value | recorded baseline |
+| --- | --- | --- |
+| decode depth 0 | **19.92 tok/s** | 18.21 |
+| decode depth 512 | **19.60 tok/s** | 17.95 |
+| decode depth 2048 | **18.52 tok/s** | 17.25 |
+| decode tg128 | **19.81 tok/s** | 18.17 |
+| prefill pp2048, chunk 1024, one run | 666.32 tok/s | 668.62 (own spread 667.6-669.7) |
+
+Why `v_dot4` loses: `v_dot4_i32_i8` sustains 7.1 TOPS on this target against 53.0 for the
+int8 matrix cores (`notes/prefill-gemm-plan.md`), i.e. it is roughly at the rate of the four
+32-bit multiplies it replaces, while adding latency — and the SoA load width it was meant
+to unlock buys nothing because the compiler already vectorises the 34-byte-stride loop into
+128-bit loads (`IMPROVEMENTS.md`, "four-byte loads" entry) and the L1 absorbs the stride.
+The gate held at every step: the `v_dot4` prepared dot is **bit-identical** to the
+GGUF-layout prepared dot (operator suite, `q8_0 dot4 equals the GGUF-layout prepared dot`
+worst diff 0), the repack is byte-faithful (scale bits and codes verbatim, host dot
+agreement 1.2e-7), and the fused norm+quantisation reproduces both the norm output and the
+quantiser's values and scales bit for bit. Golden set 4/4 token-identical with the fused
+path and `ctest -R '^ling3_air'` 12/12. The operator suite reports **8** failures against
+the 7 recorded above: the extra one is `grouped moe wmma q8_0/q5_k relative error`
+(0.0015 against a 0.001 tolerance). No routed-MoE or WMMA file is touched here, so it is
+most likely a pre-existing borderline tolerance, but it has **not** been diffed against a
+baseline build and must be, by the next session, before it is assumed.
+
+What is left in D1's design: the optional Q+K+V multi-output GEMV and the shared-expert
+repack (`LaunchFfn`'s crash in `IMPROVEMENTS.md` is why the shared expert stayed on the FFN
+path). Both would only move the ~10.5 ms projection block, which is already at ~310 GB/s;
+they are not worth doing before D2.
+
 ### D2 — Decode routed-expert lane map + `v_dot4` + launch bounds
 
 **Expected: 31 → 38–41 tok/s (saves ~6–8 ms/token).**

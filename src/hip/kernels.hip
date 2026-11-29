@@ -17,6 +17,9 @@
 namespace gufo::ext::ling3_air::hip {
 namespace {
 
+/// Threads per block for the one-warp-per-row GEMVs and the small elementwise kernels.
+constexpr int kThreads = 256;
+
 #pragma pack(push, 1)
 struct BlockQ8_0 {
   std::uint16_t d;
@@ -1734,6 +1737,75 @@ __global__ void GemvPreparedKernel(const std::uint8_t* weights,
   }
 }
 
+/// Four signed int8 products per instruction (`v_dot4_i32_i8`): result = c + a[0]*b[0] + ...
+/// for the four packed int8 lanes. The toolchain's `__builtin_amdgcn_sdot4` needs a target
+/// feature that is unavailable for gfx1151 here, and forcing it on produced wrong numbers
+/// (IMPROVEMENTS.md); the inline asm is the route the expert bench verified by disassembly.
+__device__ __forceinline__ int VDot4I32I8(int a, int b, int c) {
+  int result;
+  asm("v_dot4_i32_i8 %0, %1, %2, %3" : "=v"(result) : "v"(a), "v"(b), "v"(c));
+  return result;
+}
+
+/// Q8_0's 34-byte blocks split into a structure of arrays: every block's fp16 scale in
+/// `scales`, every block's 32 codes verbatim in `codes` at a 32-byte stride. The codes and
+/// the scale *bits* are copied, never converted, so the repack is byte-faithful.
+__global__ void RepackQ8_0SoaKernel(const std::uint8_t* weights, int blocks,
+                                    std::uint16_t* scales, std::int8_t* codes) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= blocks) {
+    return;
+  }
+  const auto* block = reinterpret_cast<const BlockQ8_0*>(weights) + b;
+  scales[b] = block->d;
+  std::int8_t* target = codes + static_cast<std::size_t>(b) * 32;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    target[j] = block->qs[j];
+  }
+}
+
+/// The Q8_0 prepared dot over the repacked layout. Identical arithmetic to
+/// `GemvPreparedKernel<kQ8_0>` -- the per-block integer product sums are exact, so the
+/// instruction that computes them cannot change the result -- with four independent
+/// accumulator chains over the eight packed words of a block.
+__global__ void __launch_bounds__(kThreads) GemvPreparedDot4Kernel(
+    const std::uint16_t* scales, const std::int8_t* codes, const signed char* values,
+    const float* value_scales, float* y, int rows, int cols) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (warp >= rows) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+  const int count = cols / 32;
+  const std::uint16_t* row_scales = scales + static_cast<std::size_t>(warp) * count;
+  const std::int8_t* row_codes = codes + static_cast<std::size_t>(warp) * count * 32;
+  float sum = 0.0f;
+  for (int b = lane; b < count; b += 32) {
+    const int* q = reinterpret_cast<const int*>(row_codes + static_cast<std::size_t>(b) * 32);
+    const int* a = reinterpret_cast<const int*>(values + static_cast<std::size_t>(b) * 32);
+    int c0 = 0;
+    int c1 = 0;
+    int c2 = 0;
+    int c3 = 0;
+#pragma unroll
+    for (int k = 0; k < 8; k += 4) {
+      c0 = VDot4I32I8(q[k + 0], a[k + 0], c0);
+      c1 = VDot4I32I8(q[k + 1], a[k + 1], c1);
+      c2 = VDot4I32I8(q[k + 2], a[k + 2], c2);
+      c3 = VDot4I32I8(q[k + 3], a[k + 3], c3);
+    }
+    const int total = (c0 + c1) + (c2 + c3);
+    sum += HalfToFloat(row_scales[b]) * value_scales[b] * static_cast<float>(total);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down(sum, offset);
+  }
+  if (lane == 0) {
+    y[warp] = sum;
+  }
+}
+
 __global__ void RmsNormKernel(const float* x, std::size_t x_stride, const float* weight,
                               float* y, std::size_t y_stride, int rows, int cols,
                               float eps) {
@@ -1766,6 +1838,58 @@ __global__ void RmsNormKernel(const float* x, std::size_t x_stride, const float*
   }
 }
 
+/// RmsNorm and the 32-value (Q8_0) activation quantisation in one launch. The normalised
+/// value is computed once -- the same expression `RmsNormKernel` stores, so `y` is
+/// bit-identical -- and the quantiser sees exactly those values, so `values`/`scales` match
+/// a separate `LaunchQuantizeActivations32(y)` byte for byte. One launch instead of two, and
+/// the redundant re-quantisations of the same vector in the layer prologue can be dropped.
+__global__ void RmsNormQuant32Kernel(const float* x, std::size_t x_stride,
+                                     const float* weight, float* y,
+                                     std::size_t y_stride, signed char* values,
+                                     float* scales, int rows, int cols, float eps) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const float* source = x + static_cast<std::size_t>(row) * x_stride;
+  float* target = y + static_cast<std::size_t>(row) * y_stride;
+  __shared__ float warp_sums[32];
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    sum += source[i] * source[i];
+  }
+  sum = WarpSum(sum);
+  if ((threadIdx.x & 31) == 0) {
+    warp_sums[threadIdx.x >> 5] = sum;
+  }
+  __syncthreads();
+  float total = 0.0f;
+  for (int w = 0; w < static_cast<int>((blockDim.x + 31) / 32); ++w) {
+    total += warp_sums[w];
+  }
+  const float inverse_rms = rsqrtf(total / static_cast<float>(cols) + eps);
+  const int count = cols / 32;
+  for (int b = threadIdx.x; b < count; b += blockDim.x) {
+    float normalized[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const int i = b * 32 + j;
+      normalized[j] = source[i] * inverse_rms * weight[i];
+      target[i] = normalized[j];
+      amax = fmaxf(amax, fabsf(normalized[j]));
+    }
+    const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+    const float inverse = 1.0f / scale;
+    for (int j = 0; j < 32; ++j) {
+      int a = __float2int_rn(normalized[j] * inverse);
+      a = a > 127 ? 127 : (a < -127 ? -127 : a);
+      values[b * 32 + j] = static_cast<signed char>(a);
+    }
+    scales[b] = scale;
+  }
+}
+
 __global__ void SiluKernel(const float* x, float* y, std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -1783,7 +1907,6 @@ __global__ void SiluMulKernel(const float* x, const float* gate, float* y,
   }
 }
 
-constexpr int kThreads = 256;
 
 }  // namespace
 
@@ -2546,6 +2669,34 @@ void LaunchGemvPrepared(const void* weights, StorageType type, std::size_t rows,
         data, values, scales, y, static_cast<int>(rows), static_cast<int>(cols),
         row_bytes);
   }
+}
+
+void LaunchGemvPreparedDot4(const std::uint16_t* scales, const std::int8_t* codes,
+                            std::size_t rows, std::size_t cols,
+                            const signed char* values, const float* value_scales,
+                            float* y, hipStream_t stream) {
+  const int warps = static_cast<int>(rows);
+  const int blocks = (warps * 32 + kThreads - 1) / kThreads;
+  GemvPreparedDot4Kernel<<<blocks, kThreads, 0, stream>>>(
+      scales, codes, values, value_scales, y, static_cast<int>(rows),
+      static_cast<int>(cols));
+}
+
+void LaunchRepackQ8_0Soa(const void* weights, std::size_t rows, std::size_t cols,
+                         std::uint16_t* scales, std::int8_t* codes,
+                         hipStream_t stream) {
+  const std::size_t blocks = rows * (cols / 32);
+  RepackQ8_0SoaKernel<<<static_cast<int>((blocks + kThreads - 1) / kThreads), kThreads,
+                        0, stream>>>(static_cast<const std::uint8_t*>(weights),
+                                     static_cast<int>(blocks), scales, codes);
+}
+
+void LaunchRmsNormQuant32(const float* x, const float* weight, float* y,
+                          signed char* values, float* scales, std::size_t rows,
+                          std::size_t cols, float eps, hipStream_t stream) {
+  RmsNormQuant32Kernel<<<static_cast<int>(rows), kThreads, 0, stream>>>(
+      x, cols, weight, y, cols, values, scales, static_cast<int>(rows),
+      static_cast<int>(cols), eps);
 }
 
 void LaunchRmsNorm(const float* x, const float* weight, float* y,

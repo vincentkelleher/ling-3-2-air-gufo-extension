@@ -205,10 +205,31 @@ void LaunchGemvPrepared(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const signed char* values,
                         const float* scales, float* y, hipStream_t stream);
 
+/// y = x * rsqrt(mean(x^2) + eps) * weight, one block per row, and the 32-value (Q8_0)
+/// activation quantisation of the same row in the same launch: `y`, `values` and `scales`
+/// are all bit-identical to `LaunchRmsNorm` followed by `LaunchQuantizeActivations32`.
+void LaunchRmsNormQuant32(const float* x, const float* weight, float* y,
+                          signed char* values, float* scales, std::size_t rows,
+                          std::size_t cols, float eps, hipStream_t stream);
+
 /// y = x * rsqrt(mean(x^2) + eps) * weight, one block per row.
 void LaunchRmsNorm(const float* x, const float* weight, float* y,
                    std::size_t rows, std::size_t cols, float eps,
                    hipStream_t stream);
+
+/// Rewrites Q8_0 rows into a structure of arrays: one fp16 scale per 32-value block in
+/// `scales` (`rows * cols/32` of them) and the int8 codes verbatim in `codes`
+/// (`rows * cols` bytes, 32 per block). `codes` must be 16-byte aligned.
+void LaunchRepackQ8_0Soa(const void* weights, std::size_t rows, std::size_t cols,
+                         std::uint16_t* scales, std::int8_t* codes,
+                         hipStream_t stream);
+
+/// The prepared Q8_0 dot over a repacked tensor (`LaunchRepackQ8_0Soa`): four int8
+/// products per instruction, bit-identical to `LaunchGemvPrepared` on the same bytes.
+void LaunchGemvPreparedDot4(const std::uint16_t* scales, const std::int8_t* codes,
+                            std::size_t rows, std::size_t cols,
+                            const signed char* values, const float* value_scales,
+                            float* y, hipStream_t stream);
 
 /// The same normalisation when the source and destination rows have different strides
 /// (the MLA chunk path norms the 512 latent values of a 576-wide `kv_a` row in place).

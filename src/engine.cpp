@@ -238,6 +238,51 @@ struct Engine::Impl {
   std::vector<float*> v_absorb;
   bool rope_neox{true};
 
+  /// A dense Q8_0 tensor repacked once at load into a structure of arrays: all per-block
+  /// fp16 scales in one array and all 32-byte code blocks at a 32-byte stride, so a decode
+  /// warp reads contiguous 16-byte-aligned words instead of 32 bytes 34 apart. The GGUF
+  /// mapping stays live for every other path (prefill GEMMs and the knob-off fallback).
+  struct SoaQ8_0 {
+    const void* source{nullptr};
+    std::uint16_t* scales{nullptr};
+    std::int8_t* codes{nullptr};
+    std::size_t rows{0};
+    std::size_t cols{0};
+  };
+  std::vector<SoaQ8_0> soa;
+  std::size_t soa_bytes{0};
+  /// `LING3_DOT4_DENSE`: use the repacked tensors and the `v_dot4` prepared dot. Off reads
+  /// the GGUF mapping through `GemvPreparedKernel<kQ8_0>`, which produces the same numbers.
+  bool dot4_dense{false};
+  /// `LING3_FUSE_NORM_QUANT`: the layer prologue's RMSNorm also produces the 32-value
+  /// activation quantisation, replacing three to five re-quantisations of the same vector.
+  bool fuse_norm_quant{false};
+
+  [[nodiscard]] const SoaQ8_0* FindSoa(const void* source) const {
+    for (const auto& entry : soa) {
+      if (entry.source == source) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
+  /// Decode-path Q8_0 GEMV: the repacked copy with `v_dot4` when the tensor has one and the
+  /// knob is on, the GGUF mapping through the prepared kernel otherwise. Both compute the
+  /// same per-block integer sums, so the two are bit-identical.
+  void DenseQ8Gemv(const Tensor& tensor, std::size_t rows, std::size_t cols,
+                   const signed char* values, const float* scales, float* y,
+                   hipStream_t stream) {
+    const SoaQ8_0* repacked = dot4_dense ? FindSoa(tensor.data) : nullptr;
+    if (repacked != nullptr && repacked->rows == rows && repacked->cols == cols) {
+      hip::LaunchGemvPreparedDot4(repacked->scales, repacked->codes, rows, cols, values,
+                                  scales, y, stream);
+      return;
+    }
+    hip::LaunchGemvPrepared(Dev(tensor), Storage(tensor.type), rows, cols, values, scales,
+                            y, stream);
+  }
+
   [[nodiscard]] const void* Dev(const Tensor& tensor) const {
     const auto* pointer = static_cast<const std::uint8_t*>(tensor.data);
     for (std::size_t i = 0; i < host_base.size(); ++i) {
@@ -586,6 +631,57 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
     hip::LaunchDequantize(m.Dev(layer.mla_v_b), RawType(layer.mla_v_b.type),
                           heads * config.n_head_dim_v_mla * latent, m.v_absorb[il], 0);
   }
+  // Dense Q8_0 weights get a second, structure-of-arrays copy (3.2 GiB here) that the
+  // token path reads coalesced with four int8 products per instruction; see
+  // notes/optimization-plan.md D1. The routed expert table is untouched, and the GGUF
+  // mapping stays live for the prefill GEMMs and for `LING3_DOT4_DENSE=0`.
+  // Measured 2026-11-29: the `v_dot4` decode dot reads 5 % *slower* than the byte-wise
+  // prepared dot (the compiler already vectorises that loop and the dense projections are
+  // already at ~300 GB/s), so the repack stays opt-in; the fused norm+quantisation is a
+  // measured 1-1.7 % win and is on by default. See notes/optimization-plan.md D1.
+  m.dot4_dense = std::getenv("LING3_DOT4_DENSE") != nullptr &&
+                 std::atoi(std::getenv("LING3_DOT4_DENSE")) != 0;
+  m.fuse_norm_quant = true;
+  if (const char* knob = std::getenv("LING3_FUSE_NORM_QUANT")) {
+    m.fuse_norm_quant = std::atoi(knob) != 0;
+  }
+  if (m.dot4_dense) {
+    std::vector<const Tensor*> dense;
+    for (const LayerWeights& layer : weights.layers) {
+      for (const Tensor* tensor :
+           {&layer.kda_q, &layer.kda_k, &layer.kda_v, &layer.kda_f_a, &layer.kda_g_a,
+            &layer.kda_out, &layer.mla_q, &layer.mla_kv_a, &layer.mla_out,
+            &layer.gate_inp}) {
+        if (tensor->Valid() && tensor->type == core::GgmlType::kQ8_0) {
+          dense.push_back(tensor);
+        }
+      }
+    }
+    if (weights.output.Valid() && weights.output.type == core::GgmlType::kQ8_0) {
+      dense.push_back(&weights.output);
+    }
+    for (const Tensor* tensor : dense) {
+      Impl::SoaQ8_0 entry;
+      entry.source = tensor->data;
+      entry.rows = tensor->Rows();
+      entry.cols = tensor->Cols();
+      const std::size_t blocks = entry.rows * (entry.cols / 32);
+      const void* source = m.Dev(*tensor);
+      if (source == nullptr ||
+          hipMalloc(reinterpret_cast<void**>(&entry.scales),
+                    blocks * sizeof(std::uint16_t)) != hipSuccess ||
+          hipMalloc(reinterpret_cast<void**>(&entry.codes), blocks * 32) != hipSuccess) {
+        return fail("engine: cannot allocate the repacked dense weights");
+      }
+      m.soa_bytes += blocks * (sizeof(std::uint16_t) + 32);
+      hip::LaunchRepackQ8_0Soa(source, entry.rows, entry.cols, entry.scales, entry.codes,
+                               m.queue);
+      m.soa.push_back(entry);
+    }
+    if (hipStreamSynchronize(m.queue) != hipSuccess) {
+      return fail("engine: the repacked dense weights did not finish loading");
+    }
+  }
   if (error != nullptr) {
     error->clear();
   }
@@ -631,6 +727,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   hipStream_t stream = m.queue;
 
   auto dev = [&m](const Tensor& tensor) { return m.Dev(tensor); };
+  // With the repacked dense weights on, the layer's RMSNorm also produces the 32-value
+  // activation quantisation, so the three to five re-quantisations of the same normalised
+  // vector that feed Q/K/V/f_a/g_a (and the MLA projections) collapse to one. The quantiser
+  // sees the same values, so every consumer's input is unchanged.
+  const bool quantize_in_norm = m.fuse_norm_quant;
   const bool stats = std::getenv("LING3_STATS") != nullptr;
   std::vector<float> host_row;
   auto dump_raw = [&](const char* path, const float* device, std::size_t count) {
@@ -744,8 +845,13 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     if (il >= 30) {
       report_buf("pre-norm x", m.x, n_embd);
     }
-    hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.attn_norm)), m.h, 1,
-                       n_embd, eps, stream);
+    if (quantize_in_norm) {
+      hip::LaunchRmsNormQuant32(m.x, static_cast<const float*>(dev(layer.attn_norm)), m.h,
+                                m.act_values, m.act_scales32, 1, n_embd, eps, stream);
+    } else {
+      hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.attn_norm)), m.h, 1,
+                         n_embd, eps, stream);
+    }
     dump_lp("/work/anorm_%u_%u.bin", m.h, n_embd, il, position);
     if (il >= 30) {
       report_buf("post-norm h", m.h, n_embd);
@@ -756,25 +862,34 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       if (Storage(layer.kda_q.type) == hip::kQ8_0) {
         // Quantise the activation once and reuse it across all rows; the per-row path was the
         // measured bottleneck (35 % of peak bandwidth on a minimal byte count).
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.kda_q), hip::kQ8_0, kda_inner, n_embd,
-                                m.act_values, m.act_scales32, m.q, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.kda_q, kda_inner, n_embd, m.act_values, m.act_scales32, m.q,
+                      stream);
       } else {
         hip::LaunchGemv(dev(layer.kda_q), Storage(layer.kda_q.type), kda_inner, n_embd,
                         m.h, m.q, stream);
       }
       if (Storage(layer.kda_k.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.kda_k), hip::kQ8_0, kda_inner, n_embd,
-                                m.act_values, m.act_scales32, m.k, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.kda_k, kda_inner, n_embd, m.act_values, m.act_scales32, m.k,
+                      stream);
       } else {
         hip::LaunchGemv(dev(layer.kda_k), Storage(layer.kda_k.type), kda_inner,
                         n_embd, m.h, m.k, stream);
       }
       if (Storage(layer.kda_v.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.kda_v), hip::kQ8_0, kda_inner, n_embd,
-                                m.act_values, m.act_scales32, m.v, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.kda_v, kda_inner, n_embd, m.act_values, m.act_scales32, m.v,
+                      stream);
       } else {
         hip::LaunchGemv(dev(layer.kda_v), Storage(layer.kda_v.type), kda_inner,
                         n_embd, m.h, m.v, stream);
@@ -830,9 +945,12 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       hip::LaunchSilu(m.cv, m.cv, kda_inner, stream);
 
       if (Storage(layer.kda_f_a.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.kda_f_a), hip::kQ8_0, kda_inner, n_embd,
-                                m.act_values, m.act_scales32, m.gate_pre, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.kda_f_a, kda_inner, n_embd, m.act_values, m.act_scales32,
+                      m.gate_pre, stream);
       } else {
         hip::LaunchGemv(dev(layer.kda_f_a), Storage(layer.kda_f_a.type), kda_inner,
                         n_embd, m.h, m.gate_pre, stream);
@@ -901,9 +1019,12 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         dump_raw("/work/d_onorm.bin", m.qn, kda_inner);
       }
       if (Storage(layer.kda_g_a.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.kda_g_a), hip::kQ8_0, kda_inner, n_embd,
-                                m.act_values, m.act_scales32, m.gate_pre, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.kda_g_a, kda_inner, n_embd, m.act_values, m.act_scales32,
+                      m.gate_pre, stream);
       } else {
         hip::LaunchGemv(dev(layer.kda_g_a), Storage(layer.kda_g_a.type), kda_inner,
                         n_embd, m.h, m.gate_pre, stream);
@@ -917,8 +1038,8 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       if (Storage(layer.kda_out.type) == hip::kQ8_0) {
         hip::LaunchQuantizeActivations32(m.qn, kda_inner, m.act_values, m.act_scales32,
                                          stream);
-        hip::LaunchGemvPrepared(dev(layer.kda_out), hip::kQ8_0, n_embd, kda_inner,
-                                m.act_values, m.act_scales32, m.attn_out, stream);
+        m.DenseQ8Gemv(layer.kda_out, n_embd, kda_inner, m.act_values, m.act_scales32,
+                      m.attn_out, stream);
       } else {
         hip::LaunchGemv(dev(layer.kda_out), Storage(layer.kda_out.type), n_embd,
                         kda_inner, m.qn, m.attn_out, stream);
@@ -932,18 +1053,24 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       }
     } else {
       if (Storage(layer.mla_q.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.mla_q), hip::kQ8_0, q_dim, n_embd,
-                                m.act_values, m.act_scales32, m.q, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.mla_q, q_dim, n_embd, m.act_values, m.act_scales32, m.q,
+                      stream);
       } else {
         hip::LaunchGemv(dev(layer.mla_q), Storage(layer.mla_q.type), q_dim, n_embd,
                       m.h, m.q, stream);
       }
       hip::LaunchSplitQ(m.q, m.qn, m.q_pe, heads, c.NopeDim(), c.n_rot, stream);
       if (Storage(layer.mla_kv_a.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.mla_kv_a), hip::kQ8_0, latent + c.n_rot, n_embd,
-                                m.act_values, m.act_scales32, m.kvq, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.mla_kv_a, latent + c.n_rot, n_embd, m.act_values,
+                      m.act_scales32, m.kvq, stream);
       } else {
         hip::LaunchGemv(dev(layer.mla_kv_a), Storage(layer.mla_kv_a.type),
                       latent + c.n_rot, n_embd, m.h, m.kvq, stream);
@@ -1012,8 +1139,8 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       }
       if (Storage(layer.mla_out.type) == hip::kQ8_0) {
         hip::LaunchQuantizeActivations32(m.mla_out, v_dim, m.act_values, m.act_scales32, stream);
-        hip::LaunchGemvPrepared(dev(layer.mla_out), hip::kQ8_0, n_embd, v_dim,
-                                m.act_values, m.act_scales32, m.attn_out, stream);
+        m.DenseQ8Gemv(layer.mla_out, n_embd, v_dim, m.act_values, m.act_scales32,
+                      m.attn_out, stream);
       } else {
         hip::LaunchGemv(dev(layer.mla_out), Storage(layer.mla_out.type), n_embd, v_dim,
                       m.mla_out, m.attn_out, stream);
@@ -1025,8 +1152,14 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     hip::LaunchAxpy(m.x, m.attn_out, 1.0f, n_embd, stream);
     hipMemcpyAsync(m.ffn_inp, m.x, n_embd * sizeof(float),
                    hipMemcpyDeviceToDevice, stream);
-    hip::LaunchRmsNorm(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
-                       m.ffn_h, 1, n_embd, eps, stream);
+    if (quantize_in_norm) {
+      hip::LaunchRmsNormQuant32(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
+                                m.ffn_h, m.act_values, m.act_scales32, 1, n_embd, eps,
+                                stream);
+    } else {
+      hip::LaunchRmsNorm(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
+                         m.ffn_h, 1, n_embd, eps, stream);
+    }
 
     dump_lp("/work/ffnh_%u_%u.bin", m.ffn_h, n_embd, il, position);
     mark(il, 1);
@@ -1038,10 +1171,12 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                      m.expert_down, stream);
     } else {
       if (Storage(layer.gate_inp.type) == hip::kQ8_0) {
-        hip::LaunchQuantizeActivations32(m.ffn_h, n_embd, m.act_values, m.act_scales32,
-                                         stream);
-        hip::LaunchGemvPrepared(dev(layer.gate_inp), hip::kQ8_0, c.n_expert, n_embd,
-                                m.act_values, m.act_scales32, m.moe_logits, stream);
+        if (!quantize_in_norm) {
+          hip::LaunchQuantizeActivations32(m.ffn_h, n_embd, m.act_values, m.act_scales32,
+                                           stream);
+        }
+        m.DenseQ8Gemv(layer.gate_inp, c.n_expert, n_embd, m.act_values, m.act_scales32,
+                      m.moe_logits, stream);
       } else {
         hip::LaunchGemv(dev(layer.gate_inp), Storage(layer.gate_inp.type), c.n_expert,
                         n_embd, m.ffn_h, m.moe_logits, stream);
@@ -1245,8 +1380,8 @@ void Engine::RunOutputHead() {
     // activation quantiser; the K-quants use the 256-value one.
     if (head_q8) {
       hip::LaunchQuantizeActivations32(m.h, n_embd, m.act_values, m.act_scales32, stream);
-      hip::LaunchGemvPrepared(dev(weights.output), head_type, c.n_vocab, n_embd,
-                              m.act_values, m.act_scales32, m.logits, stream);
+      m.DenseQ8Gemv(weights.output, c.n_vocab, n_embd, m.act_values, m.act_scales32,
+                    m.logits, stream);
     } else {
       hip::LaunchQuantizeActivations(m.h, n_embd, m.act_values, m.act_scales, stream);
       hip::LaunchGemvPrepared(dev(weights.output), head_type, c.n_vocab, n_embd,
