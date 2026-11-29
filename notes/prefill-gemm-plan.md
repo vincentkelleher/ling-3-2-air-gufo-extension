@@ -508,3 +508,75 @@ granularity differs from the per-256 K-quant preparation).
 
 Remaining pass at 14.0 s: KDA ~3.4 s (24 %), MLA ~3.2 s (22 %), wide GEMM ~2.8 s (20 %), the rest
 ~4.6 s. Next lever: the chunkwise (parallel-over-tokens) KDA recurrence.
+
+## Results: a tiled int8 GEMM for the chunk projections — built, measured, 1.5 % not 1.8x (2026-11-29)
+
+The dense chunk GEMM is now on the wave32 IU8 matrix cores behind `LING3_GEMM_WMMA=1`, with
+`tools/gemm_bench.hip` measuring it against `LaunchGemmWide` at the real projection shapes. It is
+*correct* (0 new operator failures, golden 4/4, ctest 12/12) and it *barely pays*: **+1.5 % on
+pp2048**, not the 1.8x the task asked for. The reason is measured, not guessed, and it is the one
+item the task fixed by construction: at 32 tokens per weight read the tiled GEMM moves exactly the
+same weight bytes as the wide GEMM, and the wide GEMM is already at 80-98 GB/s on them.
+
+**What landed.** `src/hip/wmma_iu8.hip` is the measured fragment map + `StageTile` moved verbatim out
+of `kernels.hip` (so the bench compiles the engine's primitives, not a copy); `src/hip/gemm_wmma.hip`
+is the dense kernel: one warp per 16 output columns, 32 activation rows (two 16-row MMAs per staged
+weight tile), int32 accumulation per (256-code block, 32-code group) with the prepared
+per-block/per-group float scales applied after it — the same math as `GemmWideQ8_0Kernel`/
+`GemmKernel<T,32>`, reordered. Q8_0 reads its per-32 prepared values and scales; the K-quants read
+the per-256 values/scales plus a new per-32 activation-sum buffer (`g_gemm_sum`, written by
+`QuantizeGemmActivationsKernel`) for Q4_K/Q5_K's `dmin*m*sum(a)` term. `LaunchGemmVwmma` slices the
+chunk into 32-token tiles exactly like `LaunchGemmWide` and returns false for F32 and for widths that
+are not a multiple of 256, so the wide GEMM keeps the router and `ssm_beta`.
+
+**Numerics.** `tools/gemm_bench.hip` (`hipcc -O3 --offload-arch=gfx1151 tools/gemm_bench.hip -I.`,
+medians of 5 paired repeats, diff against the wide path on the same synthetic-but-format-valid
+weights and the real shapes): worst **max abs / |y|max = 7.3e-07** across Q8_0/Q4_K/Q6_K at all seven
+shapes, and the batch tails (1/7/16/17/31 rows per launch) agree to 4.2e-07. The two paths share the
+quantiser and every scale; only the fold order differs. `PASS`.
+
+**Speed, Q8_0 (the storage every dense tensor in the pinned GGUF uses), chunk 32 per launch:**
+
+| shape (N x K) | wide ms | tiled ms | speedup | wide GB/s | tiled GB/s |
+| --- | --- | --- | --- | --- | --- |
+| ffn gate/up 6144x2560 | 0.207 | 0.186 | **1.11x** | 81 | 90 |
+| ffn down 2560x6144 | 0.170 | 0.282 | **0.61x** | 97 | 59 |
+| attn proj 4096x2560 | 0.141 | 0.139 | 1.02x | 79 | 80 |
+| attn output 2560x4096 | 0.118 | 0.186 | 0.63x | 95 | 60 |
+| shexp gate/up 768x2560 | 0.038 | 0.082 | 0.46x | 55 | 25 |
+| shexp down 2560x768 | 0.042 | 0.042 | 1.02x | 49 | 50 |
+| mla kv_a 576x2560 | 0.031 | 0.070 | 0.44x | 51 | 22 |
+
+Q4_K/Q6_K over the same shapes are 19-147x faster than the wide K-quant tile (0.6-1.1 GB/s: that
+kernel gives each 6144-row block 10 256-code blocks of work across 256 threads), but no dense tensor
+in this GGUF is a K-quant, so that column does not occur in situ.
+
+**In situ** (`LING3_PROMPT_FILE=/work/pp2048.txt LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=256`,
+medians of 3, paired):
+
+| check | result |
+| --- | --- |
+| pp2048, knob off | 9.004 / 9.012 / 9.014 s = **268.5 tok/s** |
+| pp2048, `LING3_GEMM_WMMA=1` | 8.811 / 8.897 / 8.881 s = **272.5 tok/s** (**+1.5 %**) |
+| golden set, 24 steps, off / on | **4/4 / 4/4** token-identical |
+| decode 32 steps | 19.39 / 19.37 / 19.38 tok/s (decode never takes the chunk GEMM) |
+| `ctest -R '^ling3_air'` | **12/12 passed** (2 vision tests skipped) |
+| operator suite | **7 pre-existing failures**, re-verified against base `5e6d0a0` built and run the same way: the same 7 (delta rule x2, router x2, `moe gather`, `gemm Q8_0`, `grouped moe wmma q8_0/q5_k` rel 1.51e-3 vs a 1e-3 bound). No new ones. |
+
+**Why 1.5 % and not 1.8x.** A weight byte read once per 32 tokens is the traffic both kernels pay:
+the wide GEMM is already at 80-98 GB/s of weight reads on these shapes, so a tile with identical
+traffic can only win on instruction efficiency, and it wins at most 11 % (ffn gate/up). The tiled
+kernel is in fact *slower* where the shape has few output-row tiles (0.44-0.63x: 768-2560 rows is
+9-40 column tiles against 40 CUs) or a long K (6144 cols = 24 staged blocks per row tile). Two
+negative results worth keeping: a warp-per-column-tile grid (16 columns/block) changed nothing
+(1.11x before and after), so parallelism is not the gap; and the wide GEMM's own in-situ launches
+run at ~150 GB/s, i.e. the L2 keeps the 15.7 MB ffn matrices warm across a chunk's eight 32-token
+slices, which the bench's isolated repeats cannot see.
+
+The lever that is left is traffic, not the tile's shape: **64 or 128 tokens per staged weight tile**
+halves or quarters the weight bytes, which is where a 1.8-2x lives (the expert path's flat
+1.5 -> 2.3 ms from 1 to 32 rows per bucket is the same effect measured the other way). It needs a
+64-row prepared-activation buffer (`kGemmWideBatch` is 32 in
+`kernels.hip`, shared with `LaunchGemmWide`) and a matching quantiser grid — a change to shared
+engine state that this lane did not make unilaterally. Until then the knob stays opt-in and default
+prefill is unchanged at 268.5 tok/s.

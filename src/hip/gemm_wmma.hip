@@ -8,13 +8,17 @@
 //
 // Included by src/hip/kernels.hip and by tools/gemm_bench.hip, so the bench
 // compiles this kernel rather than a copy. The includer supplies the GGUF block
-// layouts and includes src/hip/wmma_iu8.hip (the fragment map and the LDS
-// staging) first.
+// layouts, the prepared-activation buffers below (`g_gemm_q`, `g_gemm_s`,
+// `g_gemm_s32`, `g_gemm_sum`, which are device globals: a host cannot take their
+// address) and src/hip/wmma_iu8.hip (the fragment map and the LDS staging) first.
 //
-// One block covers kWmmaColumns (64) output columns -- four warps of 16 -- and
-// 32 activation rows, the width the prepared-activation buffers hold, so a
-// staged weight tile feeds two 16-row MMAs and a weight block is read once per
-// 32 tokens. The arithmetic is the prepared dot's: int32 accumulation per
+// One warp owns 16 output columns and 32 activation rows -- the width the
+// prepared-activation buffers hold -- so a staged weight tile feeds two 16-row
+// MMAs and a weight block is read once per 32 tokens. A warp, not a block, per
+// column tile: at the dense projections' widths a 64-column block leaves only
+// rows/64 blocks, one wave of blocks on 40 CUs, and the staging then runs at 91
+// GB/s instead of the 150-220 the same tile reaches with the expert grid's
+// parallelism. The arithmetic is the prepared dot's: int32 accumulation per
 // (256-code block, 32-code group) with the per-block/per-group float scales
 // applied after it, never inside the integer sum.
 #pragma once
@@ -23,9 +27,7 @@ constexpr int kGemmWmmaRows = 2 * kTileRows;  // activation rows per block
 
 template <int QT>
 __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
-                                int cols, int row_bytes, int batch, int y_stride,
-                                const std::int8_t* act, const float* act_scales,
-                                const int* act_sums, const float* act_scales32) {
+                                int cols, int row_bytes, int batch, int y_stride) {
   constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
                          : QT == kQ5K ? sizeof(BlockQ5K)
                          : QT == kQ8_0 ? 8 * sizeof(BlockQ8_0)  // one 256-code group
@@ -35,21 +37,23 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
   // the folded integer is the exact 32-code sum.
   constexpr bool kPairFold = QT != kQ6K;
   constexpr bool kMinTerm = QT == kQ4K || QT == kQ5K;
-  __shared__ std::uint32_t lds[kWmmaWarps][kTileRows * kTileDwords];
+  __shared__ std::uint32_t lds[kTileRows * kTileDwords];
 
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x;
   const int col = lane & 15;       // B operand: weight row n0 + col
   const int half_row = lane >> 4;  // D rows 8*half_row + 0..7 of this lane
   // A operand: row r sits in lane 2r (r < 8) or 2r + 1 (r >= 8); the other lanes
   // are ignored by the hardware, so they may load any in-range row.
   const int act_row = (lane < 16) ? (lane >> 1) : 8 + ((lane - 16) >> 1);
-  const int n0 = blockIdx.x * kWmmaColumns + warp * 16;
-  const bool warp_active = n0 < rows;
-  const int n_base = warp_active ? n0 : 0;
+  const int n0 = blockIdx.x * kTileRows;
+  const bool lane_active = n0 < rows;
+  const int n_base = lane_active ? n0 : 0;
   const int m0 = blockIdx.y * kGemmWmmaRows;
   const int kblocks = cols / 256;
-  const int groups = cols / 32;
+  // The prepared buffers are the batching GEMM's, so their row strides are the
+  // buffer's, not the matrix's.
+  const int scale_stride = kPreparedCols / 256;  // per-256-block scales
+  const int group_stride = kPreparedCols / 32;   // per-32 sums and Q8_0 scales
 
   // This lane's A fragment row per 16-row tile, and the activation row behind
   // each of its D elements. A tail tile clamps instead of reading past the
@@ -57,11 +61,11 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
   const int act_tok0 = m0 + act_row < batch ? m0 + act_row : batch - 1;
   const int act_tok1 = m0 + kTileRows + act_row < batch ? m0 + kTileRows + act_row
                                                         : batch - 1;
+  // The prepared values are kPreparedCols apart, not `cols`: one buffer serves
+  // every projection width.
   const std::uint8_t* const a_rows[2] = {
-      reinterpret_cast<const std::uint8_t*>(act) +
-          static_cast<std::size_t>(act_tok0) * cols,
-      reinterpret_cast<const std::uint8_t*>(act) +
-          static_cast<std::size_t>(act_tok1) * cols};
+      reinterpret_cast<const std::uint8_t*>(g_gemm_q) + act_tok0 * kPreparedCols,
+      reinterpret_cast<const std::uint8_t*>(g_gemm_q) + act_tok1 * kPreparedCols};
   int d_index[2][8];  // clamped activation row of (tile, dword)
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {
@@ -81,7 +85,7 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
       weights + static_cast<std::size_t>(stage_n) * row_bytes;
   const std::uint8_t* const read_row =
       weights + static_cast<std::size_t>(read_n) * row_bytes;
-  std::uint32_t* tile = lds[warp];
+  std::uint32_t* tile = lds;
 
   float accf[2][8];
 #pragma unroll
@@ -123,7 +127,7 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           act_scale[j] =
-              act_scales[static_cast<std::size_t>(d_index[mt][j]) * kblocks + b];
+              g_gemm_s[static_cast<std::size_t>(d_index[mt][j]) * scale_stride + b];
         }
       }
       v8i prev = zero;
@@ -147,8 +151,8 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
               act_scale[j] =
-                  act_scales32[static_cast<std::size_t>(d_index[mt][j]) * groups +
-                               8 * b + (t >> 1)];
+                  g_gemm_s32[static_cast<std::size_t>(d_index[mt][j]) * group_stride +
+                             8 * b + (t >> 1)];
             }
           }
           weight_scale =
@@ -181,10 +185,10 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
           float value = weight_scale * static_cast<float>(acc[j]);
           if constexpr (kMinTerm) {
             value -= weight_bias * static_cast<float>(
-                                        act_sums[static_cast<std::size_t>(
-                                                     d_index[mt][j]) *
-                                                     (kblocks * 8) +
-                                                 b * 8 + group]);
+                                        g_gemm_sum[static_cast<std::size_t>(
+                                                       d_index[mt][j]) *
+                                                       group_stride +
+                                                   b * 8 + group]);
           }
           accf[mt][j] = fmaf(value, act_scale[j], accf[mt][j]);
         }
@@ -192,7 +196,7 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
     }
   }
 
-  if (!warp_active || n0 + col >= rows) return;
+  if (!lane_active || n0 + col >= rows) return;
   // D: lane L, dword j -> row 8*(L/16) + j of the tile, column n0 + L%16.
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {

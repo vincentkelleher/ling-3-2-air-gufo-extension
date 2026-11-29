@@ -1084,6 +1084,24 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
 // src/hip/wmma_iu8.hip; the dense GEMM is in src/hip/gemm_wmma.hip and both are
 // compiled here and by tools/gemm_bench.hip and tools/expert_gemm_bench.hip.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Prepared-activation buffers for the batched chunk GEMMs: 32-token tiles, one
+// int8 value per activation plus the scales the storage's granularity needs, so
+// the weight loop never quantizes. The wide tile (`LaunchGemmWide`) and the tiled
+// one (`LaunchGemmVwmma`) share these and the same per-row values, which is why a
+// switch between them can only reorder the float fold, not the integer sums.
+//   g_gemm_q     per-256 values (Q4_K/Q5_K/Q6_K) and per-32 values (Q8_0)
+//   g_gemm_s     one scale per 256-value block (K-quants)
+//   g_gemm_s32   one scale per 32 values (Q8_0)
+//   g_gemm_sum   one integer sum per 32-value group (Q4_K/Q5_K's dmin*m term)
+// kPreparedCols is the widest `cols` either tile handles.
+constexpr int kGemmWideBatch = 32;
+constexpr int kPreparedCols = 8192;
+__device__ signed char g_gemm_q[kGemmWideBatch * kPreparedCols];
+__device__ float g_gemm_s[kGemmWideBatch * (kPreparedCols / 256)];
+__device__ float g_gemm_s32[kGemmWideBatch * (kPreparedCols / 32)];
+__device__ int g_gemm_sum[kGemmWideBatch * (kPreparedCols / 32)];
+
 #include "src/hip/wmma_iu8.hip"
 #include "src/hip/gemm_wmma.hip"
 
@@ -1305,23 +1323,6 @@ __global__ void GroupedExpertWmmaGemvKernel(const std::uint8_t* weights,
 /// and reused across the batch -- that is what makes prefill pay, because the
 /// weights stop being read once per token.
 constexpr int kMaxGemmBatch = 8;
-
-// Wide form of the same tile: 32 tokens per launch, so a weight block loaded once
-// serves the whole tile. The narrow tile keeps the same prepared-activation stride,
-// so both share the buffers below and a row's value does not depend on the width.
-constexpr int kGemmWideBatch = 32;
-constexpr int kPreparedCols = 8192;
-
-// Prepared activations for the batched K-quant GEMM: one int8 value and one
-// 256-block scale per token, plus one integer sum per 32-value group (the
-// Q4_K/Q5_K `dmin*m*sum(a)` term, which the tiled GEMM folds itself). Quantizing
-// inside the weight loop cost 5x. The Q8_0 tile adds one scale per 32 values;
-// kPreparedCols is the widest `cols` the wide tile handles, and `LaunchGemmWide`
-// falls back to the narrow tile above it.
-__device__ signed char g_gemm_q[kGemmWideBatch * kPreparedCols];
-__device__ float g_gemm_s[kGemmWideBatch * (kPreparedCols / 256)];
-__device__ float g_gemm_s32[kGemmWideBatch * (kPreparedCols / 32)];
-__device__ int g_gemm_sum[kGemmWideBatch * (kPreparedCols / 32)];
 
 __global__ void QuantizeGemmActivationsKernel(const float* x, int batch, int cols,
                                               int x_stride) {
@@ -2234,9 +2235,8 @@ template <int QT>
 void LaunchGemmWmmaTile(const std::uint8_t* data, float* y, int rows, int cols,
                         int row_bytes, int batch, int y_stride, dim3 grid,
                         hipStream_t stream) {
-  GemmVwmmaKernel<QT><<<grid, kWmmaThreads, 0, stream>>>(
-      data, y, rows, cols, row_bytes, batch, y_stride, g_gemm_q, g_gemm_s,
-      g_gemm_sum, g_gemm_s32);
+  GemmVwmmaKernel<QT><<<grid, 32, 0, stream>>>(data, y, rows, cols, row_bytes, batch,
+                                               y_stride);
 }
 
 /// Tiled int8 GEMM for the chunk projections (LING3_GEMM_WMMA): the same shapes the
@@ -2276,9 +2276,10 @@ bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
       QuantizeGemmActivationsKernel<<<grid, 32, 0, stream>>>(x, slice_int, cols_int,
                                                              x_int);
     }
-    const dim3 grid(
-        static_cast<unsigned>((rows_int + kWmmaColumns - 1) / kWmmaColumns),
-        static_cast<unsigned>((slice_int + kGemmWmmaRows - 1) / kGemmWmmaRows));
+    // One warp per 16-column tile: rows/16 blocks, which is what gives the dense
+    // widths enough blocks to hide the weight staging's latency.
+    const dim3 grid(static_cast<unsigned>((rows_int + kTileRows - 1) / kTileRows),
+                    static_cast<unsigned>((slice_int + kGemmWmmaRows - 1) / kGemmWmmaRows));
     switch (type) {
       case kQ4K:
         LaunchGemmWmmaTile<kQ4K>(data, y, rows_int, cols_int, row_bytes, slice_int,
