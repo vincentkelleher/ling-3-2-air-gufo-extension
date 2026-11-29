@@ -2060,9 +2060,9 @@ int main() {
 
   // F32 wide GEMM (the router and `ssm_beta` shapes): one 32-token launch must equal four
   // 8-token `LaunchGemm` slices bit for bit, because the wide tile keeps `DotRow<kF32>`'s
-  // lane-strided order and its shuffle tree and only widens the token tile. The odd width
-  // and row count at the end cover the guards (a block with inactive warps, a final
-  // partial LDS chunk).
+  // lane-strided order and its shuffle tree and only widens the token tile. The second
+  // shape covers the guards: a block whose last warps have no row, and a column count that
+  // is not a multiple of 32.
   for (const auto shape : {std::pair<int, int>{33, 2560}, std::pair<int, int>{5, 130}}) {
     const int frows = shape.first, fcols = shape.second, fbatch = 32;
     std::vector<float> fweights(static_cast<std::size_t>(frows) * fcols);
