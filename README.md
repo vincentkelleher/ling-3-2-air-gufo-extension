@@ -108,22 +108,20 @@ tiling, load width, occupancy, and fewer bytes per token).
 Machine ceilings measured in-repo (`tools/bandwidth_probe.hip`,
 `tools/roofline.py`): **237 GB/s** read bandwidth, one decode step reads
 **4,753 MB**, so the roofline is **49.9 tok/s** decode and ~**6,277 tok/s**
-prefill at 2,048 tokens. The engine is at **39.8-39.9 %** of the decode roofline
-(19.85-19.87 tok/s; `IMPROVEMENTS.md` records the same 39.8 %), ahead of llama.cpp's CPU
-path on the same machine (12.52 tok/s, 25 %). Reproduce decode with the committed
-harness (medians of 3 runs):
+prefill at 2,048 tokens. The engine is at **48.4-48.5 %** of the decode roofline
+(24.1-24.2 tok/s) and **13.1 %** of the prefill roofline (**824 tok/s** at pp2048,
+1024-row passes), ahead of llama.cpp's CPU path on the same machine (12.52 tok/s decode,
+24.20 tok/s prompt eval). Reproduce decode with the committed harness (medians of 3 runs):
 
     tools/bench_report.py --engine <forward_test> --model <first shard> \
                           --chunked-prefill 32 \
         --depths 0 512 --steps 8 --runs 3
 
-Depth rows in that 2026-11-27 session: 16.2-17.0 / 16.2-17.0 tok/s at depth 0 / 512; later
-runs read 19.6-19.9 at depth 0 (19.63 with the batched router, `IMPROVEMENTS.md`; 19.85-19.87
-at short context in the table above), and prefill reads 29.3-29.7 tok/s at HEAD (medians of 3;
-see the prefill bullet below). Medians of three runs move by up to ~5 % between
-invocations on this box (that session measured decode 16.18 and 17.02 tok/s, pp2048 21.36 and
-23.16 tok/s), so the numbers are quoted as ranges rather than single samples. `IMPROVEMENTS.md` records every change with before/after, including the ones that
-measured no gain.
+The 2026-11-27/28 sessions this README grew from measured decode 16.2-19.9 and prefill
+29.3-29.7 tok/s; those figures stay in `IMPROVEMENTS.md` as the history of each step. The
+campaign that closed the gap is `notes/optimization-plan.md`: 30+ measured changes, each with
+an A/B, including the ones that did not pay. Medians of three runs move by up to ~5 % between
+invocations on this box, so the numbers are quoted as ranges rather than single samples.
 
 ## What does not work yet
 
@@ -131,27 +129,14 @@ measured no gain.
   every engine operation takes one lock, so the runner does not batch decode steps
   across requests. Two sessions isolate state but not throughput — an isolation
   result, not a throughput claim (`docs/quality.md` §7).
-- **Prefill is measured-not-paying at ~29.5 tok/s.** Chunked prefill is the default
-  (`a8bf648`, +9 % at pp2048 and byte-identical to the per-token path on the block
-  math), batching the router took pp2420 from 27.9 to 29.8 tok/s (+6.7 %), and it is
-  bit-reproducible: three identical in-process passes give one logits hash
-  (`LING3_PREFILL_REPEAT=1` in `tests/mtp_test.cpp`), which is the probe that localised
-  two chunked-router bugs — every row weighted with the chunk's first row's experts,
-  and every row's weights written into the first row's slots — fixed in `063801c` and
-  `7215325`. Re-baselined at HEAD `882c363`, pp2420 is **29.3-29.7 tok/s (median 29.5)**
-  and is **flat in the pass width**: 32 / 64 / 128 / 256-token chunks measure
-  29.47 / 29.65 / 29.30 / 29.43 (medians of 3, <1.6 % spread), because the batched
-  projections are already amortised at 32 rows. The routed expert gather is still
-  called once per row and is **57 % of prefill time** (`IMPROVEMENTS.md` profile);
-  re-wiring the grouped MoE against the existing scaffolding measured **8.67 tok/s at
-  width 256 against 29.70 per-row** (0.29x, i.e. 3.4x slower) even at the 4 rows per
-  expert where grouping is supposed to pay — the host loop over 512 experts and the
-  K-quant GEMM cost far more than the 4x weight reuse saves. The remaining per-row
-  attention (MLA scores are `O(position)`) is only ~5 % of the pass: per-token cost
-  rises 32.7 -> 34.0 ms over 7.6x the sequence. So both batching levers have been
-  measured and neither pays; what would is the device-side grouped kernel that runs a
-  whole expert's tokens in one launch (never made to work, `d7bd82f` faulted), and it
-  would have to overturn that 3.4x deficit.
+- **Prefill pays now; the ~29.5 tok/s record is superseded.** The pre-campaign conclusion
+  was that the routed expert gather (57 % of the pass, one warp per 2,560-element row, ~1 %
+  ALU utilisation) could not be batched: the host-loop grouped MoE measured 3.4x slower, and
+  chunk widths 32-256 were flat. The campaign's device-side single-launch grouped GEMM on the
+  tiled IU8 matrix cores (then the Q6_K lane map, the pre-swizzled dense tile, the 1024-row
+  passes, the chunkwise KDA and the tiled MLA) took pp2048 from 668.9 at the start of the
+  campaign (29.5 historical) to **824 tok/s**, 13.1 % of the 6,277 tok/s roofline.
+  `notes/optimization-plan.md` records every step and every rejected variant with its number.
 - **Token-for-token over the measured window, not beyond it.** Measured with
   `tools/golden_set_ids.py` (24 greedy tokens per case, one id list fed to both
   sides): after the router fix of 2026-11-28 **4 of 4 cases are token-identical**,
@@ -174,10 +159,11 @@ measured no gain.
 Gufo's reference and llama.cpp, the per-stage numerical differences, the golden-set
 result (4 of 4 cases token-identical for 24 greedy tokens, with the first divergence
 47-62 tokens out and the remaining stage named), the verified vision tower with its parity numbers and the `gufo prompt
---image` run, the opt-in MTP speculation with its measured acceptance (8/182 overall,
-1.6-6.8 % per request) and ~2.7x cost, how token selection follows the host's sampler
-with greedy unchanged, and the known gaps. `ctest -R '^ling3_air'` covers it: 11
-tests, all passing (2026-11-28).
+--image` run, the opt-in MTP speculation (88.9 % acceptance on the engine probes and 64.7 %
+over HTTP, at 0.94-0.95x plain decode - its exact-single-token-verify ceiling), how token
+selection follows the host's sampler
+with greedy unchanged, and the known gaps. `ctest -R '^ling3_air'` covers it: 12
+tests, all passing (2026-11-30).
 
 ## Layout
 
@@ -202,7 +188,7 @@ notes/               engine-plan (status + verification log), benchmarks, prefil
 See [notes/build.md](notes/build.md) for the exact commands (Nix devshell in a container
 with the GPU, a Gufo 0.36.0 checkout, the module build, install and `diagnose`).
 
-`ctest -R '^ling3_air'` runs 11 tests and all pass: probe, config/weights mapping,
+`ctest -R '^ling3_air'` runs 12 tests and all pass: probe, config/weights mapping,
 tokenizer, chat template, dequantization/dot against Gufo's reference, image
 preprocessing, the vision encoder against a numpy reference, end-to-end image
 conditioning, the end-to-end forward, MTP (state restore plus the speculative step
@@ -224,10 +210,11 @@ llama.cpp with the commands behind every row.
 The extension loads Ling 3.2 Air and generates coherent text on the GPU, with
 every operator checked against a reference and every stage of the forward checked
 against numpy. It serves HTTP through Gufo's component cache, continuation and
-streaming path, and runs 1.6x llama.cpp's CPU path on the same machine at 39.9 %
-of the memory-bandwidth roofline. It is still not token-identical to llama.cpp,
-and MTP speculation is opt-in because it measured slower than plain decode
-(7.1-7.3 tok/s against 19.8-19.9).
+streaming path, and runs 1.93x llama.cpp's CPU path on the same machine at 48.5 % of the
+memory-bandwidth roofline (24.2 tok/s decode; 824 tok/s pp2048 prefill, 13.1 % of the prefill
+roofline). It is still not token-identical to llama.cpp beyond the golden window of 24 tokens,
+and MTP speculation stays opt-in because an exact single-token verify cannot beat plain decode
+(23.8 against 24.1 tok/s).
 
 ## Licenses
 
