@@ -306,6 +306,13 @@ void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream)
 void LaunchSiluMul(const float* x, const float* gate, float* y, std::size_t count,
                    hipStream_t stream);
 
+/// `act[i] = silu(act[i]) * up[i]` in one launch: the same value `LaunchSilu(act)` followed
+/// by `LaunchMulInto(act, up, act)` writes (the silu result is a float32 either way, so the
+/// store and reload of the two-launch form change nothing), and the shared expert's FFN runs
+/// it once per layer.
+void LaunchSiluMulInto(float* act, const float* up, std::size_t count,
+                       hipStream_t stream);
+
 /// The routed MoE's gate/up epilogue in one launch: `act = silu(gate) * up` (the same fp32
 /// value `LaunchSilu` + `LaunchMulInto` write), plus the per-slot quantisation of `act` at
 /// both granularities `LaunchQuantizeActivationBatch` (256-value blocks, with the integer

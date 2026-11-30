@@ -2136,6 +2136,18 @@ __global__ void SiluKernel(const float* x, float* y, std::size_t count) {
   }
 }
 
+/// `act = silu(act) * up`: `SiluKernel`'s expression on the same value, multiplied by `up`
+/// in the same launch. One launch instead of two, and no round trip of the gated activation
+/// between them.
+__global__ void SiluMulIntoKernel(float* act, const float* up, std::size_t count) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const float v = act[i];
+    const float silu = v / (1.0f + expf(-v));
+    act[i] = silu * up[i];
+  }
+}
+
 __global__ void SiluMulKernel(const float* x, const float* gate, float* y,
                               std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -3280,6 +3292,12 @@ void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream) {
   const int blocks = static_cast<int>((count + kThreads - 1) / kThreads);
   SiluKernel<<<blocks, kThreads, 0, stream>>>(x, y, count);
+}
+
+void LaunchSiluMulInto(float* act, const float* up, std::size_t count,
+                       hipStream_t stream) {
+  const int blocks = static_cast<int>((count + kThreads - 1) / kThreads);
+  SiluMulIntoKernel<<<blocks, kThreads, 0, stream>>>(act, up, count);
 }
 
 void LaunchSiluMul(const float* x, const float* gate, float* y, std::size_t count,

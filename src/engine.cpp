@@ -565,8 +565,11 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   const std::size_t kv_dim = latent + config.n_rot;
   const std::size_t context = options.max_context;
   // The widest activation the prepared/wide path quantises is the KDA inner width (the
-  // output projection reads it); the rest are n_embd.
-  const std::size_t act_cols = std::max<std::size_t>(config.n_embd, config.KdaInner());
+  // output projection reads it) or a feed-forward width (the shared expert and the two
+  // dense blocks read their gated activation through the prepared Q8_0 dot).
+  const std::size_t act_cols = std::max({static_cast<std::size_t>(config.n_embd),
+                                         static_cast<std::size_t>(config.KdaInner()),
+                                         static_cast<std::size_t>(config.n_ff)});
   // Grouped MoE keeps one slot per (chunk row, selected expert).
   const std::size_t grouped_pairs =
       static_cast<std::size_t>(Impl::kMaxChunk) * config.n_expert_used;
@@ -915,6 +918,20 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   // sees the same values, so every consumer's input is unchanged.
   const bool quantize_in_norm = m.fuse_norm_quant;
   const bool stats = std::getenv("LING3_STATS") != nullptr;
+  // The dense FFN and the shared expert through the prepared Q8_0 dot instead of
+  // `LaunchFfn`'s per-row `DotRow<kQ8_0>`. `LaunchFfn` re-quantises the same activation once
+  // per output row (an `ActivationScale` reduction and a divide per 32-value block, then the
+  // integer rounding) for 768 or 6 144 rows, where the norm above has already produced the
+  // exact Q8_0 values the prepared dot reads. Same values, same per-block expression, same
+  // lane order, so the result is bit-identical. LING3_FFN_PREP=0 keeps the old path.
+  bool ffn_prepared = true;
+  if (const char* knob = std::getenv("LING3_FFN_PREP")) {
+    ffn_prepared = std::atoi(knob) != 0;
+  }
+  // `x` is the residual the FFN adds into and `normed` the prepared activation of it.
+  const auto ffn_prepared_matches = [](StorageType gate, StorageType up, StorageType down) {
+    return gate == hip::kQ8_0 && up == hip::kQ8_0 && down == hip::kQ8_0;
+  };
   if (m.mtp_warm) {
     // Block 42's row for this position: the `hnorm` input is the *previous* position's final
     // hidden state (the carry `m.base_hidden`, part of the snapshot), which is the pairing
@@ -1357,11 +1374,26 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     dump_lp("/work/ffnh_%u_%u.bin", m.ffn_h, n_embd, il, position);
     mark(il, 1);
     if (layer.dense) {
-      hip::LaunchFfn(dev(layer.ffn_gate), Storage(layer.ffn_gate.type),
-                     dev(layer.ffn_up), Storage(layer.ffn_up.type),
-                     dev(layer.ffn_down), Storage(layer.ffn_down.type), n_embd,
-                     c.n_ff, m.ffn_h, 1.0f, m.x, m.expert_gate, m.expert_up,
-                     m.expert_down, stream);
+      if (ffn_prepared &&
+          ffn_prepared_matches(Storage(layer.ffn_gate.type), Storage(layer.ffn_up.type),
+                               Storage(layer.ffn_down.type))) {
+        m.DenseQ8Gemv(layer.ffn_gate, c.n_ff, n_embd, m.act_values, m.act_scales32,
+                      m.expert_gate, stream);
+        m.DenseQ8Gemv(layer.ffn_up, c.n_ff, n_embd, m.act_values, m.act_scales32,
+                      m.expert_up, stream);
+        hip::LaunchSiluMulInto(m.expert_gate, m.expert_up, c.n_ff, stream);
+        hip::LaunchQuantizeActivations32(m.expert_gate, c.n_ff, m.act_values,
+                                         m.act_scales32, stream);
+        m.DenseQ8Gemv(layer.ffn_down, n_embd, c.n_ff, m.act_values, m.act_scales32,
+                      m.expert_down, stream);
+        hip::LaunchAxpy(m.x, m.expert_down, 1.0f, n_embd, stream);
+      } else {
+        hip::LaunchFfn(dev(layer.ffn_gate), Storage(layer.ffn_gate.type),
+                       dev(layer.ffn_up), Storage(layer.ffn_up.type),
+                       dev(layer.ffn_down), Storage(layer.ffn_down.type), n_embd,
+                       c.n_ff, m.ffn_h, 1.0f, m.x, m.expert_gate, m.expert_up,
+                       m.expert_down, stream);
+      }
     } else {
       if (Storage(layer.gate_inp.type) == hip::kQ8_0) {
         if (!quantize_in_norm) {
@@ -1424,11 +1456,27 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       if (il == 2) {
         dump_raw("/work/d2_after_gather.bin", m.x, n_embd);
       }
-      hip::LaunchFfn(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
-                     dev(layer.up_shexp), Storage(layer.up_shexp.type),
-                     dev(layer.down_shexp), Storage(layer.down_shexp.type), n_embd,
-                     c.n_ff_shexp, m.ffn_h, 1.0f, m.x, m.expert_gate, m.expert_up,
-                     m.expert_down, stream);
+      if (ffn_prepared &&
+          ffn_prepared_matches(Storage(layer.gate_shexp.type),
+                               Storage(layer.up_shexp.type),
+                               Storage(layer.down_shexp.type))) {
+        m.DenseQ8Gemv(layer.gate_shexp, c.n_ff_shexp, n_embd, m.act_values,
+                      m.act_scales32, m.expert_gate, stream);
+        m.DenseQ8Gemv(layer.up_shexp, c.n_ff_shexp, n_embd, m.act_values,
+                      m.act_scales32, m.expert_up, stream);
+        hip::LaunchSiluMulInto(m.expert_gate, m.expert_up, c.n_ff_shexp, stream);
+        hip::LaunchQuantizeActivations32(m.expert_gate, c.n_ff_shexp, m.act_values,
+                                         m.act_scales32, stream);
+        m.DenseQ8Gemv(layer.down_shexp, n_embd, c.n_ff_shexp, m.act_values,
+                      m.act_scales32, m.expert_down, stream);
+        hip::LaunchAxpy(m.x, m.expert_down, 1.0f, n_embd, stream);
+      } else {
+        hip::LaunchFfn(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
+                       dev(layer.up_shexp), Storage(layer.up_shexp.type),
+                       dev(layer.down_shexp), Storage(layer.down_shexp.type), n_embd,
+                       c.n_ff_shexp, m.ffn_h, 1.0f, m.x, m.expert_gate, m.expert_up,
+                       m.expert_down, stream);
+      }
       if (il == 2) {
         dump_raw("/work/d2_after_shared.bin", m.x, n_embd);
       }
