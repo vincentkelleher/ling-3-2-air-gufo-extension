@@ -127,6 +127,11 @@ void LaunchFfn(const void* gate, StorageType gate_type, const void* up,
 /// Sums the selected experts: `out += sum_i weights[i] * ffn_i(x)`.
 /// Expert `i`'s matrices start at `i * n_ff` rows (gate/up) and `i * n_embd`
 /// rows (down), which is the GGUF layout `[in, out, n_expert]`.
+/// `act_x32`/`act_x32_scale` (`n_embd` values) and `act_pair32`/`act_pair32_scale`
+/// (`n_selected * n_ff` values) are the same activations quantised per 32 values, the
+/// granularity a Q8_0 matrix's own blocks use. They are only written and read when a routed
+/// matrix is Q8_0 (one layer of this file); the other storages keep the per-256
+/// preparation. Passing null keeps every matrix on the per-256/float paths.
 void LaunchMoeGather(const void* gate_exps, StorageType gate_type,
                      const void* up_exps, StorageType up_type,
                      const void* down_exps, StorageType down_type,
@@ -134,6 +139,9 @@ void LaunchMoeGather(const void* gate_exps, StorageType gate_type,
                      const std::int32_t* ids, const float* weights,
                      std::size_t n_selected, float* out, float* expert_gate,
                      float* expert_up, float* expert_down, std::int8_t* act_q8,
-                     float* act_scales, int* act_sums, hipStream_t stream);
+                     float* act_scales, int* act_sums, std::int8_t* act_x32,
+                     float* act_x32_scale, std::int8_t* act_pair32,
+                     float* act_pair32_scale, std::int8_t* act_pair_rint,
+                     float* act_pair_rint_scale, hipStream_t stream);
 
 }  // namespace gufo::ext::ling3_air::hip

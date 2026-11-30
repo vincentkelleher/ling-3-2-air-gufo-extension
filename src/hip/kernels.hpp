@@ -59,6 +59,14 @@ void LaunchQuantizeActivation32Batch(const float* x, std::size_t cols,
                                      std::size_t slots, std::int8_t* q,
                                      float* scales, hipStream_t stream);
 
+/// Per-slot 256-value quantisation with `quantised = rintf(x / scale)`, the form
+/// `QuantizedActivation` (`DotRow<kQ5K>`) uses; every other prepared quantiser uses
+/// `x * (1/scale)`. The two disagree by one code for values on a rounding boundary, so a Q5_K
+/// matrix needs its own preparation to stay bit-identical to its per-row dot.
+void LaunchQuantizeActivationBatchRint(const float* x, std::size_t cols,
+                                       std::size_t slots, std::int8_t* q, float* scales,
+                                       hipStream_t stream);
+
 /// Expert GEMV against one pre-quantised activation shared by every slot (gate and up
 /// projections). Non-Q4_K storages fall back to LaunchGemvExperts with the float input.
 void LaunchGemvExpertsPre(const void* weights, StorageType type,
@@ -69,11 +77,15 @@ void LaunchGemvExpertsPre(const void* weights, StorageType type,
 
 /// As LaunchGemvExpertsPre, with the dot's (block, group) items spread across the warp:
 /// a 2560-wide row is 10 Q4_K blocks, so the block-per-lane loop idles 22 of 32 lanes.
+/// `q32`/`scales32` are the same activation quantised once per 32 values, which is the
+/// granularity Q8_0's own blocks use; passing them puts a Q8_0 matrix on the prepared dot
+/// (bit-identical to `DotRow<kQ8_0>`) instead of the per-row re-quantising one.
 void LaunchGemvExpertsPreWide(const void* weights, StorageType type,
                               const std::int32_t* ids, std::size_t experts,
                               std::size_t rows_per_expert, std::size_t cols,
                               const float* x, const std::int8_t* q, const float* scales,
-                              const int* sums, float* y, std::size_t out_stride,
+                              const int* sums, const std::int8_t* q32,
+                              const float* scales32, float* y, std::size_t out_stride,
                               hipStream_t stream);
 
 /// As LaunchGemvExpertsPreSlots, with the dot's items spread across the warp.
@@ -81,7 +93,10 @@ void LaunchGemvExpertsPreSlotsWide(const void* weights, StorageType type,
                                    const std::int32_t* ids, std::size_t experts,
                                    std::size_t rows_per_expert, std::size_t cols,
                                    const float* x, const std::int8_t* q,
-                                   const float* scales, const int* sums, float* y,
+                                   const float* scales, const int* sums,
+                                   const std::int8_t* q32, const float* scales32,
+                                   const std::int8_t* q_rint,
+                                   const float* scales_rint, float* y,
                                    std::size_t out_stride, hipStream_t stream);
 
 /// Expert GEMV where each slot has its own quantised activation (the down matmul).

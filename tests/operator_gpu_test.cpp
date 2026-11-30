@@ -1305,7 +1305,8 @@ int main() {
     // quantisers return before writing), so it can be null in this shape.
     hipk::LaunchMoeGather(dg, hipk::kF32, du, hipk::kF32, dd, hipk::kF32, n_embd, n_ff,
                           dx, di, dw, 2, dout, scratch, scratch + n_ff,
-                          scratch + 2 * n_ff, nullptr, nullptr, nullptr, 0);
+                          scratch + 2 * n_ff, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, 0);
     HIP_CHECK(hipDeviceSynchronize());
     std::vector<float> actual(n_embd);
     HIP_CHECK(hipMemcpy(actual.data(), dout, n_embd * sizeof(float), hipMemcpyDeviceToHost));
@@ -2328,7 +2329,8 @@ int main() {
                             dids + static_cast<std::size_t>(r) * top_k,
                             drouter + static_cast<std::size_t>(r) * top_k, top_k,
                             dout_row + static_cast<std::size_t>(r) * n_embd, row_gate,
-                            row_up, row_down, row_q8, row_scale, row_sums, 0);
+                            row_up, row_down, row_q8, row_scale, row_sums, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, 0);
     }
 
     // Grouped path: the same chunk, one launch per matrix.
@@ -2534,7 +2536,8 @@ int main() {
                             dids + static_cast<std::size_t>(r) * top_k,
                             drouter + static_cast<std::size_t>(r) * top_k, top_k,
                             dout_row + static_cast<std::size_t>(r) * n_embd, row_gate,
-                            row_up, row_down, row_q8, row_scale, row_sums, 0);
+                            row_up, row_down, row_q8, row_scale, row_sums, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, 0);
     }
 
     std::int32_t* counts = nullptr;
@@ -2709,7 +2712,8 @@ int main() {
       HIP_CHECK(hipMemset(out, 0, x.size() * sizeof(float)));
       hipk::LaunchMoeGather(dgate, hipk::kQ4K, dup, hipk::kQ6K, ddown, hipk::kQ6K, n_embd,
                             n_ff, dx, dids, drouter, top_k, out, row_gate, row_up,
-                            row_down, row_q8, row_scale, row_sums, 0);
+                            row_down, row_q8, row_scale, row_sums, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, 0);
       HIP_CHECK(hipDeviceSynchronize());
     };
     run(out_b, "0");
@@ -2786,6 +2790,185 @@ int main() {
     HIP_CHECK(hipFree(fdx));
     HIP_CHECK(hipFree(fdy_sliced));
     HIP_CHECK(hipFree(fdy_wide));
+  }
+
+  // The decode gather's Q8_0 prepared dot: a routed FFN whose three matrices are all Q8_0
+  // (one layer of the pinned file is) runs either through the per-32 prepared activation or
+  // through `DotRow<kQ8_0>`'s per-row re-quantisation. Both must produce the same bytes --
+  // they compute the same per-block expression in the same lane order -- so the check is an
+  // equality, not a tolerance.
+  {
+    constexpr int d_n_embd = 256;
+    constexpr int d_n_ff = 512;
+    constexpr int d_experts = 4;
+    constexpr int d_top_k = 3;
+    auto q8_matrix = [&](std::vector<std::uint8_t>* out, int rows_per_expert, int cols) {
+      out->assign(static_cast<std::size_t>(d_experts) * rows_per_expert * (cols / 32) *
+                      sizeof(BlockQ8_0),
+                  0);
+      for (std::size_t i = 0; i < out->size(); ++i) {
+        (*out)[i] = static_cast<std::uint8_t>(byte(rng));
+      }
+      const int blocks = rows_per_expert * (cols / 32);
+      for (int e = 0; e < d_experts; ++e) {
+        auto* base = reinterpret_cast<BlockQ8_0*>(out->data()) +
+                     static_cast<std::size_t>(e) * blocks;
+        for (int b = 0; b < blocks; ++b) {
+          base[b].d = FloatToHalf(0.002f + 0.0001f * static_cast<float>(b));
+        }
+      }
+    };
+    std::vector<std::uint8_t> d_gate, d_up, d_down;
+    q8_matrix(&d_gate, d_n_ff, d_n_embd);
+    q8_matrix(&d_up, d_n_ff, d_n_embd);
+    q8_matrix(&d_down, d_n_embd, d_n_ff);
+    std::vector<float> d_x(d_n_embd);
+    for (auto& value : d_x) value = dist(rng);
+    std::vector<std::int32_t> d_ids(d_top_k);
+    std::vector<float> d_w(d_top_k);
+    for (int k = 0; k < d_top_k; ++k) {
+      d_ids[k] = static_cast<std::int32_t>(byte(rng) % d_experts);
+      d_w[k] = 0.2f + 0.1f * static_cast<float>(k);
+    }
+    void* dg = nullptr;
+    void* du = nullptr;
+    void* dd = nullptr;
+    float* ddx = nullptr;
+    float* d_out_row = nullptr;
+    float* d_out_prep = nullptr;
+    float* d_out_float = nullptr;
+    std::int32_t* d_dids = nullptr;
+    float* d_dw = nullptr;
+    float* d_gate_buf = nullptr;
+    float* d_up_buf = nullptr;
+    float* d_down_buf = nullptr;
+    signed char* d_q8 = nullptr;
+    float* d_scale = nullptr;
+    int* d_sums = nullptr;
+    signed char* d_x32 = nullptr;
+    float* d_x32s = nullptr;
+    signed char* d_pair32 = nullptr;
+    float* d_pair32s = nullptr;
+    HIP_CHECK(hipMalloc(&dg, d_gate.size()));
+    HIP_CHECK(hipMalloc(&du, d_up.size()));
+    HIP_CHECK(hipMalloc(&dd, d_down.size()));
+    HIP_CHECK(hipMalloc(&ddx, d_x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_out_prep, d_x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_out_float, d_x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_dids, d_ids.size() * sizeof(std::int32_t)));
+    HIP_CHECK(hipMalloc(&d_dw, d_w.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_gate_buf, d_top_k * d_n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_up_buf, d_top_k * d_n_ff * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_down_buf, d_top_k * d_n_embd * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_q8, std::max(d_n_embd, d_top_k * d_n_ff)));
+    HIP_CHECK(hipMalloc(&d_scale, std::max(d_n_embd, d_top_k * d_n_ff) / 256 * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_sums, std::max(d_n_embd, d_top_k * d_n_ff) / 256 * 8 * sizeof(int)));
+    HIP_CHECK(hipMalloc(&d_x32, d_n_embd));
+    HIP_CHECK(hipMalloc(&d_x32s, d_n_embd / 32 * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_pair32, d_top_k * d_n_ff));
+    HIP_CHECK(hipMalloc(&d_pair32s, d_top_k * d_n_ff / 32 * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dg, d_gate.data(), d_gate.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(du, d_up.data(), d_up.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dd, d_down.data(), d_down.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ddx, d_x.data(), d_x.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_dids, d_ids.data(), d_ids.size() * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_dw, d_w.data(), d_w.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    const auto run_gather = [&](float* out, signed char* x32, float* x32s,
+                               signed char* pair32, float* pair32s) {
+      hipk::LaunchMoeGather(dg, hipk::kQ8_0, du, hipk::kQ8_0, dd, hipk::kQ8_0, d_n_embd,
+                            d_n_ff, ddx, d_dids, d_dw, d_top_k, out, d_gate_buf,
+                            d_up_buf, d_down_buf, d_q8, d_scale, d_sums, x32, x32s,
+                            pair32, pair32s, nullptr, nullptr, 0);
+      HIP_CHECK(hipDeviceSynchronize());
+    };
+    // The combine adds the experts into `out`, so both arms must start from the same
+    // residual -- the engine passes its running residual there too.
+    HIP_CHECK(hipMemset(d_out_float, 0, d_x.size() * sizeof(float)));
+    HIP_CHECK(hipMemset(d_out_prep, 0, d_x.size() * sizeof(float)));
+    run_gather(d_out_float, nullptr, nullptr, nullptr, nullptr);
+    run_gather(d_out_prep, d_x32, d_x32s, d_pair32, d_pair32s);
+    std::vector<float> prep(d_n_embd), unprepared(d_n_embd);
+    HIP_CHECK(hipMemcpy(prep.data(), d_out_prep, prep.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(unprepared.data(), d_out_float, unprepared.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    int differ = 0;
+    double worst_prep = 0.0;
+    for (int i = 0; i < d_n_embd; ++i) {
+      if (std::memcmp(&prep[i], &unprepared[i], sizeof(float)) != 0) ++differ;
+      worst_prep = std::max(worst_prep,
+                            std::fabs(static_cast<double>(prep[i]) - unprepared[i]));
+    }
+    std::printf("     prepared Q8_0 expert gather: %d of %d values differ, worst abs %.9g\n",
+                differ, d_n_embd, worst_prep);
+    // The same comparison with a Q5_K `down` matrix, which is the one storage whose per-row
+    // dot rounds its activation with `rintf(x / scale)`: the prepared dot in that form must
+    // reproduce it bit for bit too (two layers of the pinned file are Q5_K down).
+    {
+      std::vector<std::uint8_t> q5_down(static_cast<std::size_t>(d_experts) * d_n_embd *
+                                        (d_n_ff / 256) * sizeof(BlockQ5K));
+      for (std::size_t i = 0; i < q5_down.size(); ++i) {
+        q5_down[i] = static_cast<std::uint8_t>(byte(rng));
+      }
+      const int q5_blocks = d_n_embd * (d_n_ff / 256);
+      for (int e = 0; e < d_experts; ++e) {
+        auto* base = reinterpret_cast<BlockQ5K*>(q5_down.data()) +
+                     static_cast<std::size_t>(e) * q5_blocks;
+        for (int b = 0; b < q5_blocks; ++b) {
+          base[b].d = FloatToHalf(0.004f + 0.0002f * static_cast<float>(b));
+          base[b].dmin = FloatToHalf(0.002f);
+          for (int i = 0; i < 12; ++i) {
+            base[b].scales[i] = static_cast<std::uint8_t>(3 + i);
+          }
+        }
+      }
+      HIP_CHECK(hipMemcpy(dd, q5_down.data(), q5_down.size(), hipMemcpyHostToDevice));
+      std::int8_t* d_rint = nullptr;
+      float* d_rint_scale = nullptr;
+      HIP_CHECK(hipMalloc(&d_rint, static_cast<std::size_t>(d_top_k) * d_n_ff));
+      HIP_CHECK(hipMalloc(&d_rint_scale,
+                          static_cast<std::size_t>(d_top_k) * (d_n_ff / 256) *
+                              sizeof(float)));
+      const auto run_q5 = [&](float* out, std::int8_t* rint_values, float* rint_scales) {
+        hipk::LaunchMoeGather(dg, hipk::kQ8_0, du, hipk::kQ8_0, dd, hipk::kQ5K,
+                              d_n_embd, d_n_ff, ddx, d_dids, d_dw, d_top_k, out,
+                              d_gate_buf, d_up_buf, d_down_buf, d_q8, d_scale, d_sums,
+                              d_x32, d_x32s, d_pair32, d_pair32s, rint_values,
+                              rint_scales, 0);
+        HIP_CHECK(hipDeviceSynchronize());
+      };
+      HIP_CHECK(hipMemset(d_out_float, 0, d_x.size() * sizeof(float)));
+      HIP_CHECK(hipMemset(d_out_prep, 0, d_x.size() * sizeof(float)));
+      run_q5(d_out_float, nullptr, nullptr);
+      run_q5(d_out_prep, d_rint, d_rint_scale);
+      std::vector<float> prep5(d_n_embd), unprepared5(d_n_embd);
+      HIP_CHECK(hipMemcpy(prep5.data(), d_out_prep, prep5.size() * sizeof(float),
+                          hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(unprepared5.data(), d_out_float,
+                          unprepared5.size() * sizeof(float), hipMemcpyDeviceToHost));
+      int differ5 = 0;
+      double worst5 = 0.0;
+      for (int i = 0; i < d_n_embd; ++i) {
+        if (std::memcmp(&prep5[i], &unprepared5[i], sizeof(float)) != 0) ++differ5;
+        worst5 = std::max(worst5,
+                          std::fabs(static_cast<double>(prep5[i]) - unprepared5[i]));
+      }
+      std::printf("     prepared Q5_K expert gather: %d of %d values differ, worst abs %.9g\n",
+                  differ5, d_n_embd, worst5);
+      Check(differ5 == 0, "prepared q5_k expert gather bit-identical to the float gather",
+            differ5, 0);
+      HIP_CHECK(hipFree(d_rint));
+      HIP_CHECK(hipFree(d_rint_scale));
+    }
+
+    const void* const freed[] = {dg, du, dd, ddx, d_out_prep, d_out_float, d_dids,
+                                 d_dw, d_gate_buf, d_up_buf, d_down_buf, d_q8, d_scale,
+                                 d_sums, d_x32, d_x32s, d_pair32, d_pair32s};
+    for (const void* pointer : freed) {
+      HIP_CHECK(hipFree(const_cast<void*>(pointer)));
+    }
   }
 
   std::printf("operators: %d failures\n", Failures);

@@ -403,7 +403,10 @@ void LaunchMoeGather(const void* gate_exps, StorageType gate_type,
                      const std::int32_t* ids, const float* weights,
                      std::size_t n_selected, float* out, float* expert_gate,
                      float* expert_up, float* expert_down, std::int8_t* act_q8,
-                     float* act_scales, int* act_sums, hipStream_t stream) {
+                     float* act_scales, int* act_sums, std::int8_t* act_x32,
+                     float* act_x32_scale, std::int8_t* act_pair32,
+                     float* act_pair32_scale, std::int8_t* act_pair_rint,
+                     float* act_pair_rint_scale, hipStream_t stream) {
   // Every selected expert is covered by one launch per matrix, with the ids left in
   // device memory. The previous version copied ids and weights to the host and
   // synchronized the stream on every token, then launched the expert FFNs from a host
@@ -413,11 +416,23 @@ void LaunchMoeGather(const void* gate_exps, StorageType gate_type,
   // once here instead of inside each row's dot (that repetition is what kept the MoE
   // at ~31 GB/s effective).
     LaunchQuantizeActivation(x, n_embd, act_q8, act_scales, act_sums, stream);
+  // A Q8_0 matrix rounds its activation per 32 values (what `DotRow<kQ8_0>` does), so the
+  // same vector is prepared at that granularity when either of the first two matrices is
+  // Q8_0 -- one layer here is -- and the prepared dot then replaces the per-row
+  // re-quantisation without changing a value.
+  const bool gate_up_q8 = (gate_type == kQ8_0 || up_type == kQ8_0) && act_x32 != nullptr &&
+                          act_x32_scale != nullptr;
+  if (gate_up_q8) {
+    LaunchQuantizeActivations32(x, n_embd, act_x32, act_x32_scale, stream);
+  }
   LaunchGemvExpertsPreWide(gate_exps, gate_type, ids, n_selected, n_ff, n_embd, x,
-                           act_q8, act_scales, act_sums, expert_gate,
+                           act_q8, act_scales, act_sums,
+                           gate_up_q8 ? act_x32 : nullptr,
+                           gate_up_q8 ? act_x32_scale : nullptr, expert_gate,
                            /*out_stride=*/n_ff, stream);
   LaunchGemvExpertsPreWide(up_exps, up_type, ids, n_selected, n_ff, n_embd, x, act_q8,
-                           act_scales, act_sums, expert_up,
+                           act_scales, act_sums, gate_up_q8 ? act_x32 : nullptr,
+                           gate_up_q8 ? act_x32_scale : nullptr, expert_up,
                            /*out_stride=*/n_ff, stream);
   LaunchSilu(expert_gate, expert_gate, n_selected * n_ff, stream);
   LaunchMulInto(expert_gate, expert_up, expert_gate, n_selected * n_ff, stream);
@@ -425,9 +440,28 @@ void LaunchMoeGather(const void* gate_exps, StorageType gate_type,
   // gated output), so it needs one quantised vector per slot rather than one per token.
     LaunchQuantizeActivationBatch(expert_gate, n_ff, n_selected, act_q8, act_scales,
                                 act_sums, stream);
+  const bool down_q8 = down_type == kQ8_0 && act_pair32 != nullptr &&
+                       act_pair32_scale != nullptr;
+  if (down_q8) {
+    LaunchQuantizeActivation32Batch(expert_gate, n_ff, n_selected, act_pair32,
+                                    act_pair32_scale, stream);
+  }
+  // Q5_K is the one storage whose per-row dot rounds its activation with `rintf(x / scale)`,
+  // so it needs a preparation in that form to stay bit-identical. Two layers of the pinned
+  // file have a Q5_K `down` matrix.
+  const bool down_q5 = down_type == kQ5K && act_pair_rint != nullptr &&
+                       act_pair_rint_scale != nullptr;
+  if (down_q5) {
+    LaunchQuantizeActivationBatchRint(expert_gate, n_ff, n_selected, act_pair_rint,
+                                      act_pair_rint_scale, stream);
+  }
   LaunchGemvExpertsPreSlotsWide(down_exps, down_type, ids, n_selected, n_embd, n_ff,
                                 expert_gate, act_q8, act_scales, act_sums,
-                                expert_down, /*out_stride=*/n_embd, stream);
+                                down_q8 ? act_pair32 : nullptr,
+                                down_q8 ? act_pair32_scale : nullptr,
+                                down_q5 ? act_pair_rint : nullptr,
+                                down_q5 ? act_pair_rint_scale : nullptr, expert_down,
+                                /*out_stride=*/n_embd, stream);
   const int blocks = static_cast<int>((n_embd + kThreads - 1) / kThreads);
   MoeCombineKernel<<<blocks, kThreads, 0, stream>>>(
       expert_down, weights, static_cast<int>(n_selected), static_cast<int>(n_embd), out);

@@ -238,6 +238,20 @@ struct Engine::Impl {
   float* bchunk_scale32{nullptr};
   std::int8_t* bpair_q8_32{nullptr};
   float* bpair_scale32{nullptr};
+  /// The decode gather's per-32 preparation, which a Q8_0 routed matrix takes. These are views
+  /// onto buffers that already exist rather than new allocations: the gate/up preparation is
+  /// the norm output's own quantisation (`act_values`/`act_scales32`, rewritten with the same
+  /// values) and the down matmul's per-slot one borrows the chunk path's per-32 buffers, which
+  /// only a pass with `rows > 1` writes. Adding 8 KB of new device buffers moved everything
+  /// allocated after them and cost prefill 0.75 % (measured, twice), so they are views.
+  std::int8_t* moe_x32{nullptr};
+  float* moe_x32_scale{nullptr};
+  std::int8_t* moe_pair32{nullptr};
+  float* moe_pair32_scale{nullptr};
+  /// The Q5_K down matrix's per-slot preparation in `rintf(x / scale)` form (views onto the
+  /// chunk's 256-value buffers, which only a pass with `rows > 1` writes).
+  std::int8_t* moe_pair_rint{nullptr};
+  float* moe_pair_rint_scale{nullptr};
   /// Measurement only: LING3_MOE_TIMING wraps the routed-MoE stage in events.
   hipEvent_t moe_start{nullptr};
   hipEvent_t moe_stop{nullptr};
@@ -309,6 +323,9 @@ struct Engine::Impl {
   /// (the same entries `dot4_dense` allocates), so the repack is built when either knob is
   /// on. Values are identical to the staged path.
   bool gemm_preswz{false};
+  /// `LING3_EXPERT_Q8_PREP=0` puts a Q8_0 routed matrix back on the per-row
+  /// `DotRow<kQ8_0>` dot, i.e. no prepared per-32 activation.
+  bool expert_q8_prep{true};
   /// `LING3_DOT4_DENSE`: use the repacked tensors and the `v_dot4` prepared dot. Off reads
   /// the GGUF mapping through `GemvPreparedKernel<kQ8_0>`, which produces the same numbers.
   bool dot4_dense{false};
@@ -675,6 +692,7 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (!alloc(&m.mtp_zip, 2 * n_embd * Impl::kMaxChunk)) {
     return fail("engine: MTP scratch allocation failed");
   }
+
   // Position 0 has no previous hidden state to pair its block-42 row with; zero the carry so
   // that row is defined rather than leftover memory (the reference's first MTP row is a
   // boundary artefact too).
@@ -718,6 +736,17 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
 
   if (m.serving_bytes != ServingBytes(config, options.max_context)) {
     return fail("engine: serving cache layout differs from allocated state");
+  }
+  if (const char* knob = std::getenv("LING3_EXPERT_Q8_PREP")) {
+    m.expert_q8_prep = std::atoi(knob) != 0;
+  }
+  if (m.expert_q8_prep) {
+    m.moe_x32 = m.act_values;
+    m.moe_x32_scale = m.act_scales32;
+    m.moe_pair32 = m.bchunk_q8_32;
+    m.moe_pair32_scale = m.bchunk_scale32;
+    m.moe_pair_rint = m.bchunk_q8;
+    m.moe_pair_rint_scale = m.bchunk_scale;
   }
 
   // attn_k_b and attn_v_b are quantized per-head matrices the absorb kernels
@@ -1452,7 +1481,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                            dev(layer.down_exps), Storage(layer.down_exps.type),
                            n_embd, c.n_ff_exp, m.ffn_h, m.moe_ids, m.moe_weights,
                            c.n_expert_used, m.x, m.expert_gate, m.expert_up,
-                           m.expert_down, m.moe_q8, m.moe_scale, m.moe_sums, stream);
+                           m.expert_down, m.moe_q8, m.moe_scale, m.moe_sums, m.moe_x32,
+                           m.moe_x32_scale, m.moe_pair32, m.moe_pair32_scale,
+                           m.moe_pair_rint, m.moe_pair_rint_scale, stream);
       if (il == 2) {
         dump_raw("/work/d2_after_gather.bin", m.x, n_embd);
       }
@@ -2439,7 +2470,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                                m.brouter_ids + slot, m.brouter_w + slot,
                                c.n_expert_used, m.bx + row, m.expert_gate,
                                m.expert_up, m.expert_down, m.moe_q8, m.moe_scale,
-                               m.moe_sums, stream);
+                               m.moe_sums, m.moe_x32, m.moe_x32_scale, m.moe_pair32,
+                               m.moe_pair32_scale, m.moe_pair_rint,
+                               m.moe_pair_rint_scale, stream);
         }
       }
       if (moe_timing) {
@@ -2742,7 +2775,9 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
                        dev(layer.down_exps), Storage(layer.down_exps.type), n_embd,
                        c.n_ff_exp, m.ffn_h, m.moe_ids, m.moe_weights,
                        c.n_expert_used, m.x, m.expert_gate, m.expert_up,
-                       m.expert_down, m.moe_q8, m.moe_scale, m.moe_sums, stream);
+                       m.expert_down, m.moe_q8, m.moe_scale, m.moe_sums, m.moe_x32,
+                       m.moe_x32_scale, m.moe_pair32, m.moe_pair32_scale,
+                       m.moe_pair_rint, m.moe_pair_rint_scale, stream);
   dump_stage("expert_gate", m.expert_gate,
              c.n_expert_used * c.n_ff_exp * sizeof(float));
   dump_stage("expert_up", m.expert_up, c.n_expert_used * c.n_ff_exp * sizeof(float));
