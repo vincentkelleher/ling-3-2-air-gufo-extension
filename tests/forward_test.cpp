@@ -109,6 +109,89 @@ int main(int argc, char** argv) {
       std::printf("\n");
     }
   }
+  // A restored frontier must continue a prompt exactly: the tokens of a 77-row pass split
+  // 64 + 13 have to produce the 77-row pass's logits bit for bit, whether the second half
+  // follows the first in the same process or starts from the checkpoint the serving cache
+  // would hand back. LING3_PREFILL_SPLIT=1 runs the three-way comparison and exits.
+  if (use_prompt && std::getenv("LING3_PREFILL_SPLIT") != nullptr) {
+    constexpr std::size_t kSplit = 64;
+    if (prompt_tokens.size() <= kSplit) {
+      std::printf("SKIP: prompt is %zu tokens, need more than %zu\n",
+                  prompt_tokens.size(), kSplit);
+      return 77;
+    }
+    const std::size_t rows = prompt_tokens.size();
+    const std::size_t tail = rows - kSplit;
+    std::vector<std::int32_t> split_tokens(prompt_tokens.begin(), prompt_tokens.end());
+    const auto ids = [&split_tokens](std::size_t at) { return split_tokens.data() + at; };
+    std::vector<float> logits(engine->VocabSize());
+    const auto hash = [](const std::vector<float>& row) {
+      std::uint64_t value = 1469598103934665603ull;
+      const auto* bytes = reinterpret_cast<const std::byte*>(row.data());
+      for (std::size_t i = 0; i < row.size() * sizeof(float); ++i) {
+        value = (value ^ static_cast<std::uint64_t>(bytes[i])) * 1099511628211ull;
+      }
+      return value;
+    };
+    std::vector<float> cold;
+    std::vector<float> split;
+    std::vector<float> restored;
+    std::vector<std::byte> checkpoint(ling::Engine::ServingBytes(config, options.max_context));
+    std::printf("prefill split: %zu prompt tokens, cold %zu vs %zu+%zu\n", rows, rows,
+                kSplit, tail);
+    if (!engine->ClearServingState() ||
+        !engine->PrefillChunk(ids(0), rows, 0, -1, &error)) {
+      std::fprintf(stderr, "cold prefill: %s\n", error.c_str());
+      return 1;
+    }
+    engine->ReadLogits(logits.data());
+    cold = logits;
+    if (!engine->ClearServingState() ||
+        !engine->PrefillChunk(ids(0), kSplit, 0, -1, &error) ||
+        !engine->PrefillChunk(ids(kSplit), tail, kSplit, -1, &error)) {
+      std::fprintf(stderr, "split prefill: %s\n", error.c_str());
+      return 1;
+    }
+    engine->ReadLogits(logits.data());
+    split = logits;
+    // The restore-style split: a checkpoint after the first pass, the state cleared and
+    // loaded back exactly as the serving cache restores it, then the tail.
+    if (!engine->ClearServingState() ||
+        !engine->PrefillChunk(ids(0), kSplit, 0, -1, &error) ||
+        !engine->SaveServingState(checkpoint) || !engine->ClearServingState() ||
+        !engine->LoadServingState(checkpoint) ||
+        !engine->PrefillChunk(ids(kSplit), tail, kSplit, -1, &error)) {
+      std::fprintf(stderr, "restored split: %s\n", error.c_str());
+      return 1;
+    }
+    engine->ReadLogits(logits.data());
+    restored = logits;
+    const auto compare = [&cold](const std::vector<float>& other, const char* what) {
+      std::size_t differing = 0;
+      float worst = 0.0f;
+      std::size_t worst_index = 0;
+      for (std::size_t i = 0; i < cold.size(); ++i) {
+        if (std::memcmp(&cold[i], &other[i], sizeof(float)) != 0) ++differing;
+        const float diff = std::fabs(cold[i] - other[i]);
+        if (diff > worst) {
+          worst = diff;
+          worst_index = i;
+        }
+      }
+      std::printf("prefill split: %s %zu of %zu logits differ, worst %.3g (at %zu)\n",
+                  what, differing, cold.size(), static_cast<double>(worst),
+                  worst_index);
+      return differing;
+    };
+    std::printf("prefill split: cold logits %016llx, split %016llx, restored %016llx\n",
+                static_cast<unsigned long long>(hash(cold)),
+                static_cast<unsigned long long>(hash(split)),
+                static_cast<unsigned long long>(hash(restored)));
+    const std::size_t split_differing = compare(split, "64+13");
+    const std::size_t restored_differing = compare(restored, "checkpoint 64+13");
+    return split_differing == 0 && restored_differing == 0 ? 0 : 1;
+  }
+
   // The embedding row is the engine's only custom dequantization path.
   {
     std::vector<float> device_row(weights.token_embd.Cols() == 0 ? config.n_embd

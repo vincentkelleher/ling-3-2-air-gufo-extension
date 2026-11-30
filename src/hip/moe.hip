@@ -60,6 +60,46 @@ __global__ void OffsetExpertsKernel(const std::int32_t* counts,
   }
 }
 
+/// Sorts each expert's slot range by pair index, so a bucket's order is a function of the
+/// chunk's routing rather than of the order the scatter's atomics happened to win. The
+/// buckets are tens of pairs wide, so one block per expert ranks every entry by counting
+/// the entries below it (the pair indices in a bucket are distinct, so the ranks are a
+/// permutation) -- O(count) reads per thread, no shared-memory sort to size. Ranges wider
+/// than the LDS staging buffer rank straight from the (L1-resident) device range.
+__global__ void CanonicalizeBucketsKernel(const std::int32_t* counts,
+                                          const std::int32_t* offsets,
+                                          std::int32_t* slots, int n_expert) {
+  constexpr int kStagedRows = 2048;
+  __shared__ std::int32_t staged[kStagedRows];
+  const int expert = blockIdx.x;
+  if (expert >= n_expert) {
+    return;
+  }
+  const int begin = offsets[expert];
+  const int count = counts[expert];
+  if (count <= 1) {
+    return;
+  }
+  // One barrier so the staged copy is complete before any thread ranks against it; the
+  // stores read `staged` (or the range itself) and only then touch `slots`.
+  const bool in_lds = count <= kStagedRows;
+  if (in_lds) {
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+      staged[i] = slots[begin + i];
+    }
+    __syncthreads();
+  }
+  const std::int32_t* source = in_lds ? staged : slots + begin;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) {
+    const std::int32_t value = source[i];
+    int rank = 0;
+    for (int j = 0; j < count; ++j) {
+      rank += source[j] < value ? 1 : 0;
+    }
+    slots[begin + rank] = value;
+  }
+}
+
 __global__ void GatherRowsKernel(const float* src, const std::int32_t* indices,
                                 int count, int width, float* dst, int divisor) {
   const int row = blockIdx.y;
@@ -410,6 +450,10 @@ void LaunchBuildExpertBuckets(const std::int32_t* ids, std::size_t tokens,
   BuildExpertListsKernel<<<blocks, kThreads, 0, stream>>>(
       ids, pairs, static_cast<int>(top_k), static_cast<int>(n_expert), counts, cursor,
       offsets, slots, /*scatter=*/1);
+  // The scatter's slot order is the atomics' order, which changes with the chunk's shape;
+  // sorting every bucket by pair index makes it a function of the routing alone.
+  CanonicalizeBucketsKernel<<<static_cast<int>(n_expert), kThreads, 0, stream>>>(
+      counts, offsets, slots, static_cast<int>(n_expert));
 }
 
 namespace {

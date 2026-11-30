@@ -1298,6 +1298,65 @@ to bisect from 7758f52**, not a prefill-throughput regression. Repro:
 `GUFO_EXTENSIONS_DIR=<store> /work/venv2/bin/python3 tools/check_http_restore.py --gufo
 /work/ext-hip/gufo --model <gguf> --port 8147 --dump /work/restore-dump`.
 
+#### P4 results, addendum — canonical bucket order, and where the restore gap actually is
+
+**The routed-MoE bucket order is now canonical and the prefill split is bit-exact; the
+restore check still fails, but on the decode side, not on the split.**
+
+*Change.* `CanonicalizeBucketsKernel` (`src/hip/moe.hip`) runs after
+`LaunchBuildExpertBuckets`' scatter and sorts each expert's slot range by pair index, so a
+bucket's slot order is a function of the chunk's routing instead of the order the scatter's
+`atomicAdd`s won. One block per expert, every entry ranked by counting the entries below it
+(pair indices in a bucket are distinct), ranks read from LDS up to 2 048 rows and from the
+L1-resident device range above that. `MoeCombineGroupedKernel` already sums
+`work.pair_down` in routing order (`y[pair * y_stride]`, pair = `token * top_k + k`), so the
+sort changes no sum order; what it removes is the last schedule whose contents depended on
+which atomic landed first.
+
+*Proof of the split (new `LING3_PREFILL_SPLIT=1` in `tests/forward_test.cpp`).* A 77-token
+prompt, cold 77 rows against 64 + 13, and against a `SaveServingState` /
+`ClearServingState` / `LoadServingState` round trip at 64 followed by the 13-row pass:
+
+| run | logits hash (FNV-1a over 157 184 floats) | floats differing from cold |
+| --- | --- | --- |
+| cold, 77 rows | `8670ad5795dbee8a` | 0 |
+| 64 + 13 | `8670ad5795dbee8a` | **0** |
+| checkpoint at 64, then 13 | `8670ad5795dbee8a` | **0** |
+
+Measured with the sort stashed as well: the same three hashes and 0 differing floats. The
+prefill split was therefore already exact at the engine level and the sort is not what makes
+it exact; what it buys is that the bucket order no longer depends on atomic wins at all.
+Cost: pp2048 (chunk 1 024, medians of 3, one window, sort stashed against sort in place)
+**823.6 (824.04 / 819.21 / 823.58) against 822.4 (823.11 / 822.08 / 822.35) tok/s**, inside
+the 821-825 level this box has held all session (the 844.6 window recorded above is a quieter
+one). Golden set 4/4 token-identical for 24 steps, ctest `-R '^ling3_air'` 12/12 passed,
+decode 26.26 / 26.25 / 26.21 tok/s over 32 steps.
+
+*The gate itself.* Module `sha256 8e0f28dbb889` installed into `/work/ext-store-p4b`;
+`GUFO_EXTENSIONS_DIR=/work/ext-store-p4b python3 tools/check_http_restore.py --gufo
+/work/ext-hip/gufo --model <gguf> --port 8147 --dump /work/restore-dump3` reports
+**`byte mismatch: original=False, repeated=True, edit=False`**. Request 2 restores 64 and
+prefills 13 (`cache=memory cached_tokens=64 prefill_tokens=13`), request 3 restores 77 with
+zero prefill, and those two agree byte for byte (`repeated=True`) — the same result as the
+engine-level table. What does not agree is the **cold** reference: the same prompt prefilled
+in one pass in a fresh server produces a different completion.
+
+*Where the gap is.* Greedy decode is not reproducible across fresh processes on this box.
+One prompt, `temperature 0`, spec off, five tokens, three fresh servers: `' Red\nThe red
+fox'`, `' Red\n\nThe repeated'`, `' Red\nA. It'`. Three requests in **one** server:
+`' RedRedRedRedRed'` three times (stable inside the process, degenerate repetition). The
+first token is `' Red'` everywhere; the divergence starts at token 2, the first token a
+`ForwardToken` step produces rather than the prefill pass. So D4's observation is **not
+gone**, and it is not the routed-MoE combine order either: the trunk prefill is bit-exact
+under a split while the decode step varies per process. The next thing to chase is a
+leftover-state read on the decode path (the D4 note in `kernels.hip` — a draft's routed FFN
+reading whatever the scratch held), not the bucket schedule: a per-process difference is not
+something an arithmetic summation order alone produces.
+
+Repro: `LING3_PROMPT_FILE=<77-token file> LING3_PREFILL_SPLIT=1 ling3_air_forward_test` for
+the split table; `/work/p4b-det.py` (this session's scratch harness) for the three
+fresh-process comparison.
+
 ---
 
 ## 7. Shared enabling work (do these once, early)
