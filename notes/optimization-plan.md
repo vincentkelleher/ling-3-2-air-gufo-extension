@@ -1357,6 +1357,89 @@ Repro: `LING3_PROMPT_FILE=<77-token file> LING3_PREFILL_SPLIT=1 ling3_air_forwar
 the split table; `/work/p4b-det.py` (this session's scratch harness) for the three
 fresh-process comparison.
 
+#### P4 results, addendum 2 — decode non-reproducibility: a NaN LDS residue in the chunkwise delta rule
+
+**Fixed. The gate is green: `check_http_restore.py` reports `OK: repeated completion 56 bytes;
+edited continuation 21 bytes matches cold reference` with no byte mismatch, and 16 greedy ids
+agree across fresh processes at every prefill pass width.**
+
+*Reproduction at the engine level.* The served path is not needed: `LING3_DECODE_IDS=1` in
+`tests/forward_test.cpp` runs the runner's exact shape (the whole prompt through the chunked
+pass, the pass's argmax as the first token, each step feeding the token it published) and
+prints one id per step. A 77-token prompt (`p77.txt`, the restore suite's own text) at the
+serving pass width diverged between fresh processes at the third id:
+`198 32 98067 …` twice and `198 32 13 468 …` once; three ids per process were already enough
+to see it. One pass of 76 rows (width 1 024) was stable 3/3, three passes (32+32+12) were
+not — the same split the suite's `32 + 32 + 13` prompt partition produces.
+
+*Bisect (4 fresh processes per row, ids compared byte for byte).*
+
+| knob | distinct id streams / 4 | reading |
+| --- | --- | --- |
+| shipped default, width 32 | **2** | reproduces |
+| `LING3_CHUNK_SIZE=1024` (one pass) | **1** | needs a multi-pass prefill |
+| `LING3_KDA_ROW=1` (per-row KDA in the pass) | **1** | the batched KDA path owns it |
+| `LING3_KDA_CHUNKWISE=0` (row-sequential delta rule) | **1** | the chunkwise delta rule owns it |
+| `LING3_MLA_BATCH=0` | **1** | MLA not involved |
+| `LING3_GEMM_TAILS=0` | **2** | GEMM tiling not involved |
+
+*Root cause.* `DeltaRuleChunkwiseKernel` (`src/hip/layers.hip`) walks a pass in sub-chunks of
+`kSub = 16` rows. For a sub-chunk shorter than `kSub` it zeroes the `kn_t`/`kc_t`/`qc_t` tail
+rows — but the state update also reads `delta[u]` for the same tail rows
+(`update += kn[u][i] * dcol[u]`, `dcol[u] = delta[u * dim + j]`) and `delta` was left alone.
+On the **first** sub-chunk of a launch those slots hold whatever shared memory the previous
+block scheduled on that CU left behind, and `0 * NaN = NaN`, so the update wrote NaN into
+whole columns of the KDA recurrent state. Whether a pass has such a sub-chunk is exactly
+"row count not a multiple of 16": a 76-row single pass ends on a 12-row sub-chunk that already
+has finite `delta` values from the four sub-chunks before it, whereas the serving `32 + 32 +
+13` partition ends on a 13-row pass whose sub-chunk is the launch's first. That is why the
+in-process split test was bit-exact (both sides of it ran the same process, so the LDS residue
+was the same residue), why the cold single-pass reference was fine, and why the difference
+only showed up **across** processes.
+
+*Evidence.* `LING3_STATE_DIGEST=1` prints `DebugStateDigest()` after every pass. With the pass
+width at 32, layer 1 was `sum nan` after the 12-row pass while `l5`/`l40` (MLA layers) matched
+the single-pass run exactly — a NaN confined to the KDA state, whose columns are then poisoned
+for every later pass and every decode step. The state dump's NaN pattern is per (head, column),
+7 936-8 192 of 524 288 values and **a different count in each process**, which is what a
+per-process LDS residue looks like.
+
+*Fix* (one line, `src/hip/layers.hip`): zero this column's `delta` tail in the same loop that
+zeroes the three scaled-row tails, so a partial sub-chunk never combines a zeroed row with a
+stale shared value. Composition then holds exactly: the state digest after `32 + 32 + 12` is
+bit-identical to the one after a single 76-row pass (layer 1 `21600.4014` both, sum
+`1859528.48`), and the 16-id decode stream is the same at widths 16, 32, 48 and 1 024 and in
+four fresh processes.
+
+| check | result |
+| --- | --- |
+| 16 greedy ids, 4 fresh processes, width 32 | **identical** (`5283 46998 273 3845 296 30992 71038 3250 30627 13 435 824 2598 8063 546 61970`) |
+| 16 greedy ids, widths 16 / 32 / 48 / 1 024 | **identical to each other** |
+| three fresh servers, 5 tokens greedy, spec off | `' Red foxes live in'` ×3 (was three different, degenerate completions) |
+| `tools/check_http_restore.py --port 8147 --dump /work/restore-dump4` | **passes**: repeated completion 56 bytes, edited continuation 21 bytes matches the cold reference, both concurrent slots match |
+| golden set, 24 steps | **4/4 token-identical** |
+| ctest `-R '^ling3_air'` | **12/12 passed** |
+| pp2048 (chunk 1 024, median of 3) | **823.3 tok/s** (822.53 / 823.56 / 823.26) |
+| decode, depth 0, 32 steps, 3 runs | **26.07 tok/s** (26.10 / 26.07 / 26.07) |
+
+Widths are unchanged by the fix because the zeroing is `(kSub - nrows) * dim` stores inside a
+kernel that already writes those rows' `kn_t`/`kc_t`/`qc_t`, and only the pass's last
+sub-chunk has a tail.
+
+*What this closes and what it does not.* The D4 observation is now explained: it was never
+the routed MoE, the bucket order, the MLA cache or the snapshot. It was one shared-memory
+tail in the KDA recurrence, and it made every prompt whose pass was not 16-row aligned (every
+serving prompt) start from a process-dependent state. The three earlier observations line up
+with it: stable inside a process (same residue), degenerate repetition (the sequence decays
+into a fixed point once the state is NaN), and a clean prefill split in-process (the residue
+agrees with itself). The remaining open item from the addendum above — the HTTP `spec-on`
+completion not being byte-identical for 2 of 3 prompts — was measured against the same broken
+baseline and should be re-run before it is treated as a runner-bookkeeping defect.
+
+Repro: `LING3_PROMPT_FILE=/work/p77.txt LING3_RAW_PROMPT=1 LING3_DECODE_IDS=1
+LING3_CHUNK_SIZE=32 ling3_air_forward_test <gguf> 16` in two fresh processes;
+`LING3_STATE_DIGEST=1` added to the same line prints the per-pass state sum.
+
 ---
 
 ## 7. Shared enabling work (do these once, early)
@@ -1510,6 +1593,9 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_SPEC_DRAFTS` | off | opt-in MTP speculation; also warms block 42's MLA cache |
 | `LING3_MTP_LEGACY` | off | `=1` leaves block 42's cache unwarmed (the pre-D4 draft) |
 | `LING3_FORCE_EXPERT` | unset | pins every token to one expert (locality probe) |
+| `LING3_DECODE_IDS` | off | `=1` runs the runner's shape for a prompt (whole prompt through the chunked pass, then one id per step) and prints the ids, for the cross-process reproducibility diff |
+| `LING3_STATE_DIGEST` | off | prints `DebugStateDigest()` before the prefill, after every pass and after every step (localises a state whose content depends on the process) |
+| `LING3_CLEAR_STATE` | off | `=1` calls `ClearServingState()` before the pass, to separate "state not initialised" from "state written wrong" |
 | `LING3_PROMPT_FILE` / `LING3_CONTEXT` / `LING3_GGUF` | — | harness inputs |
 
 ## Appendix C — file map
