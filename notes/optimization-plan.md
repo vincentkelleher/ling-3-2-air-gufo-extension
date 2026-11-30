@@ -50,6 +50,33 @@ hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
   src/hip/ops.hip src/hip/vision.hip -o /work/campaign/opgpu
 ```
 
+### D1 — decode: the unprepared dots and the dead copies (accepted)
+
+Four changes, each with its own A/B and its own exactness proof. All are bit-identical, so the
+golden set and the logits are the gate rather than a tolerance:
+
+| step | change | decode A/B (in-binary) | exactness |
+| --- | --- | --- | --- |
+| D1a | the FFN norm reads the residual in place (the `ffn_inp` copy was written and read once, 42 times a token) and `ForwardMtp` uses `RunOutputHead` | +0.26 / +0.27 / +0.28 % | tokens and logits identical |
+| D1b | the shared expert and the two dense FFN blocks on the prepared Q8_0 dot, with `LaunchSiluMulInto`; `LING3_FFN_PREP` | **+1.57 / +1.52 / +1.37 %** | 0 of 157 184 logits differ |
+| D1c | the one Q8_0 routed layer's gate/up/down on a prepared per-32 dot (`GemvExpertsQ8_0PreKernel`) | +0.09 / +0.28 / +0.26 % | operator check: 0 of 256 values differ |
+| D1d | the two Q5_K `down` layers on a prepared `rintf(x / scale)`-form dot | (with D1c) **+2.17 / +2.47 / +1.90 %** | operator check: 0 of 256 values differ |
+| **D1 total** | | **+4.04 / +4.14 / +3.99 %** (26.23 -> 27.29, 25.87 -> 26.94, 24.31 -> 25.28) | golden 4/4, ctest 12/12 |
+
+What the two prepared-dot steps actually cost today: `DotRow` re-derives the activation's scale
+(an amax reduction and a divide per block) and re-rounds every value once per *output row* — 768
+rows for the shared expert of all 40 MoE blocks, 2 560 for the LM head, 768 for every selected
+expert. The norm above each of those already produced exactly those values.
+
+**A measurement finding worth keeping.** Small effects have to be measured *in one binary* with a
+knob, not across two binaries. The cross-binary prefill numbers for the same code moved by ±1 %
+(838 against 828 tok/s for arms whose prefill kernels, launches and knobs are identical), and the
+effect followed the *binary*, not the code path: arm B with `LING3_EXPERT_Q8_PREP=0` — i.e.
+executing D1b's prefill code exactly — still measured 1.0 % behind. In-binary A/B of the same
+change measured -0.07 % and +0.11 %, i.e. neutral, which is what the stage accounting says it must
+be (prefill's MoE and MLA stage times are equal to the millisecond). Every number below is
+therefore an in-binary knob A/B unless it is stated otherwise.
+
 ---
 
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**

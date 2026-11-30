@@ -428,6 +428,36 @@ __global__ void QuantizeActivationBatchKernel(const float* x, int cols, std::int
   }
 }
 
+/// `QuantizeActivationBatchKernel` with `rintf(x / scale)` -- the division form
+/// `QuantizedActivation` uses -- because a Q5_K matrix is the one storage whose per-row dot
+/// rounds that way.
+__global__ void QuantizeActivationBatchRintKernel(const float* x, int cols,
+                                                  std::int8_t* q, float* scales) {
+  const int blocks = cols / 256;
+  const int b = blockIdx.x;
+  const int slot = blockIdx.y;
+  if (b >= blocks) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+  const float* source = x + static_cast<std::size_t>(slot) * cols + b * 256;
+  std::int8_t* target = q + static_cast<std::size_t>(slot) * cols + b * 256;
+  float amax = 0.0f;
+  for (int i = lane; i < 256; i += 32) {
+    amax = fmaxf(amax, fabsf(source[i]));
+  }
+  amax = WarpMax(amax);
+  const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+  for (int i = lane; i < 256; i += 32) {
+    float a = rintf(source[i] / scale);
+    a = a > 127.0f ? 127.0f : (a < -127.0f ? -127.0f : a);
+    target[i] = static_cast<std::int8_t>(a);
+  }
+  if (lane == 0) {
+    scales[static_cast<std::size_t>(slot) * blocks + b] = scale;
+  }
+}
+
 /// Per-slot quantisation at Q8_0's granularity: one scale per 32 values, the
 /// rounding `DotRow<kQ8_0>` uses, so the tiled Q8_0 expert GEMM reproduces the
 /// per-row dot's activation quantisation instead of the 256-wide one.
@@ -580,6 +610,57 @@ __device__ __forceinline__ float DotRowQ6KPreWide(const std::uint8_t* row,
   return WarpSum(local);
 }
 
+/// Q5_K row dot against an activation quantised once with the `rintf(x / scale)` form: the
+/// same block-per-lane loop, the same 256-term serial sum and the same `WarpSum` as
+/// `DotRow<kQ5K>`, with `code * scale` standing in for `QuantizedActivation`, which is the
+/// value that function returns. Only the per-element division leaves the per-row loop.
+__device__ __forceinline__ float DotRowQ5KPreRint(const std::uint8_t* row,
+                                                 const std::int8_t* q,
+                                                 const float* scales, int cols) {
+  const auto* blocks = reinterpret_cast<const BlockQ5K*>(row);
+  const int count = cols / 256;
+  float sum = 0.0f;
+  for (int b = threadIdx.x & 31; b < count; b += 32) {
+    const float scale = scales[b];
+    float inner = 0.0f;
+    for (int j = 0; j < 256; ++j) {
+      inner += Q5Value(blocks[b], j) *
+               (static_cast<float>(q[static_cast<std::size_t>(b) * 256 + j]) * scale);
+    }
+    sum += inner;
+  }
+  return WarpSum(sum);
+}
+
+/// One warp per (expert, row) with the prepared Q5_K dot. Every selected expert's `down`
+/// matrix is 768 wide -- three 256-value blocks -- so a block-per-lane loop leaves 29 of 32
+/// lanes idle; hoisting the activation's quantisation out of the loop is what is left that is
+/// bit-identical (spreading the items across lanes would reorder the 256-term sum).
+__global__ void __launch_bounds__(kThreads, kExpertDotMinBlocks)
+GemvExpertsQ5KPreRintKernel(const std::uint8_t* weights, const std::int32_t* ids,
+                            const std::int8_t* q, const float* scales, float* y,
+                            int rows_per_expert, int cols, int row_bytes, int experts,
+                            int out_stride) {
+  const int lane = threadIdx.x & 31;
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (warp >= experts * rows_per_expert) {
+    return;
+  }
+  const int expert_slot = warp / rows_per_expert;
+  const int row_in_expert = warp - expert_slot * rows_per_expert;
+  const int expert = ids[expert_slot];
+  const std::uint8_t* row =
+      weights + (static_cast<std::size_t>(expert) * rows_per_expert + row_in_expert) *
+                    row_bytes;
+  const std::size_t blocks_per_slot = static_cast<std::size_t>(cols) / 256;
+  const float sum = DotRowQ5KPreRint(
+      row, q + static_cast<std::size_t>(expert_slot) * cols,
+      scales + static_cast<std::size_t>(expert_slot) * blocks_per_slot, cols);
+  if (lane == 0) {
+    y[static_cast<std::size_t>(expert_slot) * out_stride + row_in_expert] = sum;
+  }
+}
+
 /// One warp per (expert, row); `PerSlot` selects each slot's own activation.
 template <bool PerSlot>
 __global__ void __launch_bounds__(kThreads, kExpertDotMinBlocks)
@@ -654,6 +735,51 @@ __global__ void GemvExpertsQ4KPreWideKernel(const std::uint8_t* weights,
                                       row_in_expert) * row_bytes;
   const float sum = DotRowQ4KPreWide(row, q, scales, sums, cols);
   if ((threadIdx.x & 31) == 0) {
+    y[static_cast<std::size_t>(expert_slot) * out_stride + row_in_expert] = sum;
+  }
+}
+
+/// One warp per (expert, row) against an activation quantised once per 32 values (Q8_0's
+/// granularity). Identical arithmetic to `DotRow<kQ8_0>` -- the same lane-strided block
+/// loop over `cols / 32` blocks, the same `d * scale * total` -- so every row matches the
+/// unprepared dot exactly. What it drops is the per-row re-quantisation `DotRow` repeats for
+/// each of the expert's output rows: an amax reduction, a divide and 32 integer roundings
+/// per 32-value block. `slot_stride` is 0 when every slot shares one activation (gate and
+/// up) and non-zero when each slot has its own (down), in which case the slot indexes the
+/// activation rows rather than a shared vector.
+__global__ void GemvExpertsQ8_0PreKernel(const std::uint8_t* weights,
+                                        const std::int32_t* ids, const std::int8_t* q,
+                                        const float* scales, float* y,
+                                        int rows_per_expert, int cols, int row_bytes,
+                                        int experts, int out_stride, int slot_stride) {
+  const int lane = threadIdx.x & 31;
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (warp >= experts * rows_per_expert) {
+    return;
+  }
+  const int expert_slot = warp / rows_per_expert;
+  const int row_in_expert = warp - expert_slot * rows_per_expert;
+  const int expert = ids[expert_slot];
+  const std::uint8_t* row =
+      weights + (static_cast<std::size_t>(expert) * rows_per_expert + row_in_expert) *
+                    row_bytes;
+  const auto* blocks = reinterpret_cast<const BlockQ8_0*>(row);
+  const int slot = slot_stride ? expert_slot : 0;
+  const std::int8_t* values = q + static_cast<std::size_t>(slot) * cols;
+  const float* slot_scales = scales + static_cast<std::size_t>(slot) * (cols / 32);
+  float sum = 0.0f;
+  for (int b = lane; b < cols / 32; b += 32) {
+    int total = 0;
+    for (int j = 0; j < 32; ++j) {
+      total += static_cast<int>(blocks[b].qs[j]) *
+               static_cast<int>(values[static_cast<std::size_t>(b) * 32 + j]);
+    }
+    sum += HalfToFloat(blocks[b].d) * slot_scales[b] * static_cast<float>(total);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down(sum, offset);
+  }
+  if (lane == 0) {
     y[static_cast<std::size_t>(expert_slot) * out_stride + row_in_expert] = sum;
   }
 }
@@ -2136,6 +2262,18 @@ __global__ void SiluKernel(const float* x, float* y, std::size_t count) {
   }
 }
 
+/// `act = silu(act) * up`: `SiluKernel`'s expression on the same value, multiplied by `up`
+/// in the same launch. One launch instead of two, and no round trip of the gated activation
+/// between them.
+__global__ void SiluMulIntoKernel(float* act, const float* up, std::size_t count) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const float v = act[i];
+    const float silu = v / (1.0f + expf(-v));
+    act[i] = silu * up[i];
+  }
+}
+
 __global__ void SiluMulKernel(const float* x, const float* gate, float* y,
                               std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2416,10 +2554,33 @@ void LaunchGemvExpertsPreSlotsWide(const void* weights, StorageType type,
                                    const std::int32_t* ids, std::size_t experts,
                                    std::size_t rows_per_expert, std::size_t cols,
                                    const float* x, const std::int8_t* q,
-                                   const float* scales, const int* sums, float* y,
+                                   const float* scales, const int* sums,
+                                   const std::int8_t* q32, const float* scales32,
+                                   const std::int8_t* q_rint,
+                                   const float* scales_rint, float* y,
                                    std::size_t out_stride, hipStream_t stream) {
   if (WidePrepared(weights, type, ids, experts, rows_per_expert, cols, q, scales, y,
                    out_stride, /*per_slot=*/true, stream)) {
+    return;
+  }
+  if (type == kQ8_0 && q32 != nullptr && scales32 != nullptr && cols % 32 == 0) {
+    const int row_bytes = static_cast<int>(RowBytes(type, cols));
+    const int total_rows = static_cast<int>(experts * rows_per_expert);
+    const int blocks = (total_rows + kThreads / 32 - 1) / (kThreads / 32);
+    GemvExpertsQ8_0PreKernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weights), ids, q32, scales32, y,
+        static_cast<int>(rows_per_expert), static_cast<int>(cols), row_bytes,
+        static_cast<int>(experts), static_cast<int>(out_stride), /*slot_stride=*/1);
+    return;
+  }
+  if (type == kQ5K && q_rint != nullptr && scales_rint != nullptr && cols % 256 == 0) {
+    const int row_bytes = static_cast<int>(RowBytes(type, cols));
+    const int total_rows = static_cast<int>(experts * rows_per_expert);
+    const int blocks = (total_rows + kThreads / 32 - 1) / (kThreads / 32);
+    GemvExpertsQ5KPreRintKernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weights), ids, q_rint, scales_rint, y,
+        static_cast<int>(rows_per_expert), static_cast<int>(cols), row_bytes,
+        static_cast<int>(experts), static_cast<int>(out_stride));
     return;
   }
   if (type != kQ4K) {
@@ -2446,6 +2607,18 @@ void LaunchQuantizeActivationBatch(const float* x, std::size_t cols, std::size_t
   const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(slots));
   QuantizeActivationBatchKernel<<<grid, 32, 0, stream>>>(x, static_cast<int>(cols), q,
                                                          scales, sums);
+}
+
+void LaunchQuantizeActivationBatchRint(const float* x, std::size_t cols,
+                                       std::size_t slots, std::int8_t* q,
+                                       float* scales, hipStream_t stream) {
+  const int blocks = static_cast<int>(cols / 256);
+  if (blocks == 0 || slots == 0) {
+    return;
+  }
+  const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(slots));
+  QuantizeActivationBatchRintKernel<<<grid, 32, 0, stream>>>(
+      x, static_cast<int>(cols), q, scales);
 }
 
 void LaunchQuantizeActivation32Batch(const float* x, std::size_t cols,
@@ -2484,10 +2657,21 @@ void LaunchGemvExpertsPreWide(const void* weights, StorageType type,
                               const std::int32_t* ids, std::size_t experts,
                               std::size_t rows_per_expert, std::size_t cols,
                               const float* x, const std::int8_t* q, const float* scales,
-                              const int* sums, float* y, std::size_t out_stride,
+                              const int* sums, const std::int8_t* q32,
+                              const float* scales32, float* y, std::size_t out_stride,
                               hipStream_t stream) {
   if (WidePrepared(weights, type, ids, experts, rows_per_expert, cols, q, scales, y,
                    out_stride, /*per_slot=*/false, stream)) {
+    return;
+  }
+  if (type == kQ8_0 && q32 != nullptr && scales32 != nullptr && cols % 32 == 0) {
+    const int row_bytes = static_cast<int>(RowBytes(type, cols));
+    const int total_rows = static_cast<int>(experts * rows_per_expert);
+    const int blocks = (total_rows + kThreads / 32 - 1) / (kThreads / 32);
+    GemvExpertsQ8_0PreKernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weights), ids, q32, scales32, y,
+        static_cast<int>(rows_per_expert), static_cast<int>(cols), row_bytes,
+        static_cast<int>(experts), static_cast<int>(out_stride), /*slot_stride=*/0);
     return;
   }
   if (type != kQ4K) {
@@ -3280,6 +3464,12 @@ void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream) {
   const int blocks = static_cast<int>((count + kThreads - 1) / kThreads);
   SiluKernel<<<blocks, kThreads, 0, stream>>>(x, y, count);
+}
+
+void LaunchSiluMulInto(float* act, const float* up, std::size_t count,
+                       hipStream_t stream) {
+  const int blocks = static_cast<int>((count + kThreads - 1) / kThreads);
+  SiluMulIntoKernel<<<blocks, kThreads, 0, stream>>>(act, up, count);
 }
 
 void LaunchSiluMul(const float* x, const float* gate, float* y, std::size_t count,
