@@ -1342,14 +1342,15 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     // The attention contribution alone, comparable with the reference's `kda_out`/`mla_out`.
     dump_lp("/work/attn_%u_%u.bin", m.attn_out, n_embd, il, position);
     hip::LaunchAxpy(m.x, m.attn_out, 1.0f, n_embd, stream);
-    hipMemcpyAsync(m.ffn_inp, m.x, n_embd * sizeof(float),
-                   hipMemcpyDeviceToDevice, stream);
+    // The norm reads the residual in place. It used to read a device-to-device copy of
+    // `m.x` in `m.ffn_inp`, which nothing else ever touched: 42 copies of 10 KB per token
+    // for a buffer that was written and read exactly once.
     if (quantize_in_norm) {
-      hip::LaunchRmsNormQuant32(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
+      hip::LaunchRmsNormQuant32(m.x, static_cast<const float*>(dev(layer.ffn_norm)),
                                 m.ffn_h, m.act_values, m.act_scales32, 1, n_embd, eps,
                                 stream);
     } else {
-      hip::LaunchRmsNorm(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
+      hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.ffn_norm)),
                          m.ffn_h, 1, n_embd, eps, stream);
     }
 
@@ -2673,9 +2674,8 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
   dump_stage("attn_out", m.attn_out, n_embd * sizeof(float));
 
   hip::LaunchAxpy(m.x, m.attn_out, 1.0f, n_embd, stream);
-  hipMemcpyAsync(m.ffn_inp, m.x, n_embd * sizeof(float), hipMemcpyDeviceToDevice,
-                 stream);
-  hip::LaunchRmsNorm(m.ffn_inp, static_cast<const float*>(dev(layer.ffn_norm)),
+  // The norm reads the residual in place (see the same change in ForwardFromEmbedded).
+  hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.ffn_norm)),
                      m.ffn_h, 1, n_embd, eps, stream);
   dump_stage("x_resid", m.x, n_embd * sizeof(float));
   dump_stage("ffn_norm", m.ffn_h, n_embd * sizeof(float));
@@ -2710,9 +2710,10 @@ bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
   hip::LaunchRmsNorm(m.x, static_cast<const float*>(dev(layer.nextn_shared_head_norm)),
                      m.h, 1, n_embd, eps, stream);
   dump_stage("head_norm", m.h, n_embd * sizeof(float));
-  hip::LaunchGemv(dev(weights.output), Storage(weights.output.type), c.n_vocab,
-                  n_embd, m.h, m.logits, stream);
-  hip::LaunchArgmax(m.logits, c.n_vocab, m.argmax, stream);
+  // The same head the token path runs: the prepared GEMV quantises `m.h` once instead of
+  // re-quantising it per output row, and it is the path the verification and chunked
+  // passes use, so a draft's logits are computed by the same kernels as the trunk's.
+  RunOutputHead();
   dump_stage("logits", m.logits, c.n_vocab * sizeof(float));
   dump_stage("kv_row", m.mla_cache[c.n_layer],
              static_cast<std::size_t>(position + 1) * (c.n_lora_kv + c.n_rot) *
