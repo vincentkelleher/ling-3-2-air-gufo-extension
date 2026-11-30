@@ -1440,6 +1440,17 @@ Repro: `LING3_PROMPT_FILE=/work/p77.txt LING3_RAW_PROMPT=1 LING3_DECODE_IDS=1
 LING3_CHUNK_SIZE=32 ling3_air_forward_test <gguf> 16` in two fresh processes;
 `LING3_STATE_DIGEST=1` added to the same line prints the per-pass state sum.
 
+*Left open (separate, pre-existing).* `LING3_PREFILL_SPLIT=1` is bit-exact at the prompt it was
+written for (77 = 64+13: 0 of 157 184) but **not** at the 97-token framed prompt
+(97 vs 64+33: every logit differs, worst 1.98). Measured with this fix reverted as well (worst
+2.79), so it is not this change: what the fix does remove there is the run-to-run disagreement —
+the split and the checkpoint-restored legs produced two different logits before and are now
+identical (`6e8bf6c079b888cc` both), leaving cold-vs-split as the residual. 33 rows is a pass
+whose sub-chunk tail is 1 row and whose dense GEMM takes the `LING3_GEMM_TAILS` path at a
+different batch shape; the next owner should bisect those two, not the KDA state. It does not
+reach the restore suite: the served partitions are 32-row passes over a 77-token prompt, and
+`check_http_restore.py` passes 3 of 3 runs.
+
 ---
 
 ## 7. Shared enabling work (do these once, early)
