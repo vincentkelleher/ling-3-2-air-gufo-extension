@@ -1024,17 +1024,18 @@ rounds the per-expert loop into one launch per matrix — never made to work (`d
 would have to beat a 3.4x deficit, not a 1.3x one. Until then the honest number is ~29.5 tok/s at pp2420,
 independent of chunk width.
 
-## Performance campaign: prefill 29.5 -> 824 tok/s, decode 19.6 -> 24.2 (2026-11-30)
+## Performance campaign: prefill 29.5 -> 862 tok/s, decode 19.6 -> 24.2 (2026-11-30)
 
 Executed the plan in `notes/optimization-plan.md`. Prefill pp2048 (2 420 rows, chunk 1024) went from
-29.5 tok/s (the historical baseline) / 668.9 (the start of this campaign) to **823.5-824.6**, live
-**788.6** on a 2 414-token prompt; decode went from 18.2/17.95/17.25 to **24.1/23.4/22.3** at depth
+29.5 tok/s (the historical baseline) / 668.9 (the start of this campaign) to **861.2-862.1**, live
+**823.3** on a 2 414-token prompt; decode went from 18.2/17.95/17.25 to **24.1/23.4/22.3** at depth
 0/512/2048 (live 26.1). Golden 4/4, ctest 12/12 and `tools/check_http_restore.py` all pass.
 
 The levers that paid: routed experts on the tiled IU8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0 (single
 launch per matrix, Q6_K sub-block lane map, launch bound), the dense GEMM (128-row tile, four-slice
 restructure, pre-swizzled Q8_0 tile, fp16 router/beta, predicated tails), chunkwise KDA with
-chunk-batched epilogues, the tiled/fp16 MLA, and 512 -> 1024-row passes. Correctness fixes the
+chunk-batched epilogues, the tiled/fp16 MLA, 512 -> 1024-row passes, and one prepared activation per
+norm (the last step: 824.3 -> 863.7, bit-identical and +4.8 %). Correctness fixes the
 campaign surfaced: block 42's Q4_0 absorb dequantisation, its unwarmed MLA cache, the missing
 `kQ4_0` expert dispatch, the canonical MoE bucket order, and a NaN LDS residue in a partial KDA
 sub-chunk that made greedy decode depend on the previous block's LDS (it now reproduces across

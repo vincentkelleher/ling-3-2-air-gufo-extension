@@ -1318,8 +1318,8 @@ Interleaved A/B, three pairs: **fused 822.5 / 821.0 / 821.0 (median 821.0) again
 (the shape the quantiser's layout forces) loses more occupancy than the launch count and
 the skipped round trips return. Knob default off.
 
-**Stage 2 (one prepared activation per norm) — measured, not implemented; the profile
-sizes it.** The tile path already quantises a whole 128/256-row tile in one launch, so the
+**Stage 2 (one prepared activation per norm) — sized here, implemented after the audit reconciliation
+(see the P2 stage 3 Results, 824.3 -> 863.7).** The tile path already quantises a whole 128/256-row tile in one launch, so the
 3 570 quantise launches are one per *dense tile launch*: ~12 Q8_0/K-quant matrices per
 layer each re-prepare the same norm output in 256-row slices (4 per chunk). They cost
 128 ms and their traffic is 5x what a shared window would be (float read + int8 write per
@@ -1721,13 +1721,13 @@ identity (loop diverges at token 25, max logit delta 30.5) and reverted.
 
 | path | before this campaign | after |
 | --- | --- | --- |
-| prefill pp2048 (harness, chunk 1024) | 668.9 tok/s | **823.5-824.6** (median 824) |
-| prefill live, 2 414-token prompt | 673.4 | **788.6** |
+| prefill pp2048 (harness, chunk 1024) | 668.9 tok/s | **861.2-862.1** (median 861.5) |
+| prefill live, 2 414-token prompt | 673.4 | **823.3** |
 | decode depth 0/512/2048 (harness) | 18.2 / 17.95 / 17.25 | **24.1 / 23.4 / 22.3** |
 | decode live | 19.5 | **26.1** |
 | golden / ctest / restore gate | 4/4 / 12/12 / failing | 4/4 / 12/12 / **passing** |
 
-What moved the number, in order: the routed experts on the tiled IU8 matrix cores with every quant type
+What moved the number, in order: one prepared activation per norm (+4.8 % on its own), the routed experts on the tiled IU8 matrix cores with every quant type
 (Q4_K/Q6_K/Q5_K/Q8_0, single launch per matrix, then the Q8_0/Q5_K stages, then the launch bound), the
 dense chunk GEMM (128-row tile, four-slice restructure, wide F32 tile, pre-swizzled Q8_0 tile, fp16
 router/beta, predicated tails), chunkwise KDA (UT transform) with chunk-batched conv/gate/norm
@@ -1765,15 +1765,16 @@ written with an escape branch ("or the measured result and cause recorded"); tho
 | D4 | acceptance >60 % or documented ceiling, exact, rate, counters | 88.9 % engine / 64.7 % HTTP, exact by construction, 23.8 vs 24.1 (0.94-0.95x ceiling), 117/73 counters | met on the documented-ceiling branch; rate is the proven ceiling, MTP stays opt-in |
 | D3 | graph exactness + decode up, or record the measurement | decode graph <=0.2 % (device-side dispatch), prefill graph 0.00 % host gap | not implemented, closed by measurement (the card's stop branch) |
 | P1 | bench diffs, golden, ppl, 8K probe, pp2048 up | 1.33-1.39x bench, golden 4/4, paired NLL -0.0128 +/- 0.026 over 192 positions, 8K diff 3.65e-4, pp2048 696.2 then 824 with later phases | met; KDA not fp16-representable (e^+-80), kept fp32 and recorded |
-| P2 | golden, top-5, ctest, pp2048 >1 050 or shortfall+cause | 739.6 -> 763.9 (preswz) -> 824 with tails+256; **1 050 not reached** | met on the shortfall branch: every shipped stage won its own A/B, the 1 050 target is recorded as not reached with its cause |
+| P2 | golden, top-5, ctest, pp2048 >1 050 or shortfall+cause | 739.6 -> 763.9 (preswz) -> 824 (tails+256) -> **862** (one prepared activation per norm); **1 050 not reached** | met on the shortfall branch: every shipped stage won its own A/B, the 1 050 target is recorded as not reached with its cause |
 | P3 | no spills, golden, pp2048 at 1024 **and 2048**, decode | 0 B scratch; golden 4/4; **1024 = 824.0/823.8, 2048 = 816.0/815.3/816.1 (median 816.0), golden 4/4 at 2048**; 32-row tile -4.9 % (off) | met: both widths measured in one session, the better one (1024) shipped |
-| P4 | golden, ctest, best pp2048, live soak, push | golden 4/4, ctest 12/12, 824, `check_http_restore.py` passes, live Paris + 786.6 | met; stage 1 fusion off (-0.4 %), graphs closed by measurement |
+| P4 | golden, ctest, best pp2048, live soak, push | golden 4/4, ctest 12/12, 862, `check_http_restore.py` passes, live Paris + 823.3 | met; stage 1 fusion off (-0.4 %), graphs closed by measurement |
 
 Deliberately not implemented, with the reason on the record:
 
-- **P2 stage 3 / P4 stage 2 (one prepared activation per norm)** - sized at 128 ms (4.4 %) with a
-  60-85 ms estimate; not taken in either lane's timebox. It is the last named lever in this plan and
-  the only one left that is not bounded by a measured ceiling.
+- **P2 stage 3 / P4 stage 2 (one prepared activation per norm)** - left out of both lanes' timeboxes,
+  then implemented during the post-audit reconciliation (`LING3_FUSED_QUANT`, default on): prepared
+  values bit-identical, golden 4/4, ctest 12/12, pp2048 **824.3 -> 863.7 (+4.8 %)** with the knob worth
+  +1.3 % of it and the tile's row-offset register allocation the rest. It is no longer an open item.
 - **D4 exact rejection sampling for temperature > 0** - the card conditioned it on stages 1-3 landing
   and MTP paying; the exact single-token verify measures 0.94-0.95x plain decode, so sampled
   speculation cannot pay and the greedy-only gate stays.

@@ -98,7 +98,7 @@ at the bottom.
 | decode, short context | **24.2 tok/s** (median from `tools/bench_report.py`; 1.93x the reference, 48.5 % of the 49.9 tok/s roofline; live serving reports 26.1) | llama.cpp CPU: 12.52 tok/s |
 | decode, tg128 | **24.1 tok/s** (48.4 % of roofline, same bench run) | llama.cpp CPU: 12.52 tok/s |
 | prefill, 104-token prompt | 12.52 tok/s sequential, **16.13 tok/s chunked (1.29x)** | llama.cpp CPU prompt eval: 24.20 tok/s |
-| prefill, pp2048 | **824 tok/s** (median of 3, 2 420 prefill rows, 1024-row passes; routed experts on the tiled 16x16x16 int8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0 with a canonical bucket order, chunkwise (UT-transform) KDA with chunk-batched conv/gate/norm epilogues, 64-query fp16 MLA with 128-bit key staging, pre-swizzled dense int8 tile and fp16 router/beta on by default, **13.1 %** of the 6,277 tok/s roofline; live serving reports 788.6 on a 2 414-token prompt; the step-by-step campaign is in `notes/optimization-plan.md` and `IMPROVEMENTS.md`) | llama.cpp prompt eval: 24.20 tok/s |
+| prefill, pp2048 | **862 tok/s** (median of 3, 2 420 prefill rows, 1024-row passes; routed experts on the tiled 16x16x16 int8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0 with a canonical bucket order, chunkwise (UT-transform) KDA with chunk-batched conv/gate/norm epilogues, 64-query fp16 MLA with 128-bit key staging, pre-swizzled dense int8 tile and fp16 router/beta on by default, **13.7 %** of the 6,277 tok/s roofline; live serving reports 823.3 on a 2 414-token prompt; the step-by-step campaign is in `notes/optimization-plan.md` and `IMPROVEMENTS.md`) | llama.cpp prompt eval: 24.20 tok/s |
 
 `docs/performance.md` is the readable account behind these rows: how the two rooflines are derived,
 where the time goes by kernel, and the hypotheses that were closed by measurement (locality, dot4,
@@ -109,7 +109,7 @@ Machine ceilings measured in-repo (`tools/bandwidth_probe.hip`,
 `tools/roofline.py`): **237 GB/s** read bandwidth, one decode step reads
 **4,753 MB**, so the roofline is **49.9 tok/s** decode and ~**6,277 tok/s**
 prefill at 2,048 tokens. The engine is at **48.4-48.5 %** of the decode roofline
-(24.1-24.2 tok/s) and **13.1 %** of the prefill roofline (**824 tok/s** at pp2048,
+(24.1-24.2 tok/s) and **13.7 %** of the prefill roofline (**862 tok/s** at pp2048,
 1024-row passes), ahead of llama.cpp's CPU path on the same machine (12.52 tok/s decode,
 24.20 tok/s prompt eval). Reproduce decode with the committed harness (medians of 3 runs):
 
@@ -135,7 +135,7 @@ invocations on this box, so the numbers are quoted as ranges rather than single 
   chunk widths 32-256 were flat. The campaign's device-side single-launch grouped GEMM on the
   tiled IU8 matrix cores (then the Q6_K lane map, the pre-swizzled dense tile, the 1024-row
   passes, the chunkwise KDA and the tiled MLA) took pp2048 from 668.9 at the start of the
-  campaign (29.5 historical) to **824 tok/s**, 13.1 % of the 6,277 tok/s roofline.
+  campaign (29.5 historical) to **862 tok/s**, 13.7 % of the 6,277 tok/s roofline.
   `notes/optimization-plan.md` records every step and every rejected variant with its number.
 - **Token-for-token over the measured window, not beyond it.** Measured with
   `tools/golden_set_ids.py` (24 greedy tokens per case, one id list fed to both
@@ -211,7 +211,7 @@ The extension loads Ling 3.2 Air and generates coherent text on the GPU, with
 every operator checked against a reference and every stage of the forward checked
 against numpy. It serves HTTP through Gufo's component cache, continuation and
 streaming path, and runs 1.93x llama.cpp's CPU path on the same machine at 48.5 % of the
-memory-bandwidth roofline (24.2 tok/s decode; 824 tok/s pp2048 prefill, 13.1 % of the prefill
+memory-bandwidth roofline (24.2 tok/s decode; 862 tok/s pp2048 prefill, 13.7 % of the prefill
 roofline). It is still not token-identical to llama.cpp beyond the golden window of 24 tokens,
 and MTP speculation stays opt-in because an exact single-token verify cannot beat plain decode
 (23.8 against 24.1 tok/s).

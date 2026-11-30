@@ -11,7 +11,7 @@ needs to judge the numbers.
 | --- | --- | --- |
 | decode, short context | **24.2 tok/s** (48.5 % of the memory roofline; live 26.1) | llama.cpp CPU: 12.52 tok/s (1.93x) |
 | decode, tg128 | **24.1 tok/s** (48.4 %) | 12.52 tok/s |
-| prefill, pp2048, chunked, 1024-row passes | **824 tok/s** (13.1 % of the one-pass roofline; live 788.6) | llama.cpp prompt eval: 24.20 tok/s |
+| prefill, pp2048, chunked, 1024-row passes | **862 tok/s** (13.7 % of the one-pass roofline; live 823.3) | llama.cpp prompt eval: 24.20 tok/s |
 | load | ~1.2 s for 74.87 GiB (zero-copy mapping) | — |
 
 The two references measure different ceilings, so both are quoted: decode is bounded by **memory
@@ -25,7 +25,7 @@ bandwidth**, and prefill's quoted ceiling applies the same byte model to one pas
 - Prefill reads each weight once per pass, so the byte model gives **6,277 tok/s** at 2 048 rows
   (0.159 ms/token). That is a memory ceiling: at the device's recorded ALU peak the arithmetic binds
   instead and costs 3.4x the memory, and the per-stage budget for a 1 ms/token pass is in
-  `notes/prefill-baseline.md`. The engine is at 13.1 %.
+  `notes/prefill-baseline.md`. The engine is at 13.7 %.
 
 ## Where the time goes
 
@@ -89,8 +89,8 @@ The 2026-11-29/30 campaign then added: routed experts on the tiled IU8 matrix co
 type (Q4_K/Q6_K/Q5_K/Q8_0, one launch per matrix, Q6_K sub-block lane map, `__launch_bounds__`),
 the wide/128-row/256-row dense tiles with a pre-swizzled Q8_0 layout, fp16 router/beta tiles,
 chunkwise KDA with chunk-batched epilogues, the 64-query fp16 MLA, 512 -> 1024-row passes, and the
-canonical MoE bucket order. Net: **prefill 668.9 -> 824 tok/s** (pp2048, chunk 1024) and **decode
-18.2/17.95/17.25 -> 24.1/23.4/22.3 tok/s** at depth 0/512/2048, 48.5 % and 13.1 % of their rooflines.
+canonical MoE bucket order. Net: **prefill 668.9 -> 862 tok/s** (pp2048, chunk 1024) and **decode
+18.2/17.95/17.25 -> 24.1/23.4/22.3 tok/s** at depth 0/512/2048, 48.5 % and 13.7 % of their rooflines.
 The campaign also fixed three block-42 MTP defects, a missing `kQ4_0` expert dispatch and a NaN LDS
 residue in a partial KDA sub-chunk; the last one is what made served greedy decode reproducible and
 `tools/check_http_restore.py` pass again.
@@ -103,7 +103,7 @@ after the launch bound (and the 32-row bucket tile loses on occupancy), MLA is L
 key loads bought 6 %), and the KDA chunkwise form is bound by its O(kSub^2) UT substitution. Those four
 account for ~70 % of the pass; the rest is the dense quantiser, norms, the router and launch overhead.
 
-So the honest statement is: **824 tok/s pp2048 and 24.2 tok/s decode are what this implementation
+So the honest statement is: **862 tok/s pp2048 and 24.2 tok/s decode are what this implementation
 reaches on this box**, and the remaining gap to 1 000 tok/s prefill is ~1.2x spread over stages that
 are each within ~1.5-2x of their measured bound. `notes/optimization-plan.md` names the next
 structural levers (a weight-stationary dense tile, a per-head-shared MLA cache tile, a wider chunk
