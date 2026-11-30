@@ -377,12 +377,19 @@ __global__ void DeltaRuleChunkwiseKernel(const float* q, const float* k, const f
       qc_t[j * kSub + r] = q[qkv + j] * up;
     }
     scale[j] = expf(cum);
-    // A tail shorter than kSub contributes nothing; zero it so the state update below never
-    // multiplies a stale shared value by an unused delta.
+    // A tail shorter than kSub contributes nothing; zero it -- both the scaled rows the two
+    // matmul passes read and this column's delta slots the state update multiplies -- so a
+    // partial sub-chunk never combines a zeroed row with a stale shared value. `delta` is
+    // the one that has to be cleared explicitly: on the first sub-chunk of a launch it holds
+    // whatever the previous block left in LDS, and `0 * NaN` in the update would write NaN
+    // into this column of the recurrent state. That is why a pass whose row count is not a
+    // multiple of `kSub` (the last pass of every serving prompt) produced a per-process
+    // decode: the NaN pattern came from the LDS residue, not from the arithmetic.
     for (int r = nrows; r < kSub; ++r) {
       kn_t[j * kSub + r] = 0.0f;
       kc_t[j * kSub + r] = 0.0f;
       qc_t[j * kSub + r] = 0.0f;
+      delta[r * dim + j] = 0.0f;
     }
     __syncthreads();
 

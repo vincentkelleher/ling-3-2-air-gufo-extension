@@ -314,6 +314,64 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // The serving runner's exact shape for a prompt: every prompt token goes through the
+  // chunked pass, the pass's own argmax is the first published token, and each decode step
+  // feeds the token it published. `LING3_DECODE_IDS=1` prints one id per step so two fresh
+  // processes can be diffed; the decode step is the only part of this path that is not
+  // covered by the prefill-split check.
+  if (use_prompt && std::getenv("LING3_DECODE_IDS") != nullptr) {
+    std::size_t width = 32;
+    if (const char* env = std::getenv("LING3_CHUNK_SIZE")) {
+      const long value = std::atol(env);
+      if (value > 0) width = static_cast<std::size_t>(value);
+    }
+    const auto digest = [&engine](const char* when) {
+      if (std::getenv("LING3_STATE_DIGEST") == nullptr) return;
+      const std::vector<double> values = engine->DebugStateDigest();
+      double total = 0.0;
+      for (const double value : values) total += value;
+      std::printf("state digest %s: sum %.9g", when, total);
+      for (std::size_t il : {1, 5, 40}) {
+        if (il < values.size()) std::printf(" l%zu %.9g", il, values[il]);
+      }
+      std::printf("\n");
+    };
+    digest("before prefill");
+    if (std::getenv("LING3_CLEAR_STATE") != nullptr && !engine->ClearServingState()) {
+      std::fprintf(stderr, "cannot clear the serving state\n");
+      return 1;
+    }
+    digest("after clear");
+    std::vector<std::int32_t> ids(prompt_tokens.begin(), prompt_tokens.end());
+    for (std::size_t offset = 0; offset < ids.size(); offset += width) {
+      const std::size_t count = std::min(ids.size() - offset, width);
+      if (!engine->PrefillChunk(ids.data() + offset, count,
+                                static_cast<std::uint32_t>(offset), -1, &error)) {
+        std::fprintf(stderr, "decode ids prefill: %s\n", error.c_str());
+        return 1;
+      }
+      char when[32];
+      std::snprintf(when, sizeof(when), "after pass at %zu", offset);
+      digest(when);
+    }
+    std::size_t position = ids.size();
+    std::int32_t token = engine->Argmax();
+    std::printf("decode ids:");
+    for (int step = 0; step < steps; ++step) {
+      std::printf(" %d", static_cast<int>(token));
+      if (!engine->ForwardToken(token, static_cast<std::uint32_t>(position++), &error)) {
+        std::fprintf(stderr, "decode ids step %d: %s\n", step, error.c_str());
+        return 1;
+      }
+      token = engine->Argmax();
+      char when[32];
+      std::snprintf(when, sizeof(when), "after step %d", step);
+      digest(when);
+    }
+    std::printf("\n");
+    return 0;
+  }
+
   // An explicit id list, so the same contexts as the llama.cpp reference can be fed.
   // Greedy decode from an explicit id list, so the reference comparison starts from the
   // same context instead of two framings of the same prompt.
