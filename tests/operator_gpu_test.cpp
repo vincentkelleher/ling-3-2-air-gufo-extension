@@ -1995,6 +1995,54 @@ int main() {
                   differing, count, worst, magnitude);
       return worst;
     };
+    // One quantisation per norm (`LING3_FUSED_QUANT`): prepare the whole batch once and run
+    // the same 128-row tile off its row windows, against the tile quantising each 128-row
+    // slice itself. The quantiser is per (row, 32) -- no cross-row state, the same
+    // expression for every row -- so the prepared window must be bit-identical, which is
+    // what makes one launch serve Q/K/V and gate/up.
+    {
+      float* dy_prepared = nullptr;
+      float* dy_window = nullptr;
+      HIP_CHECK(hipMalloc(&dy_prepared, count * sizeof(float)));
+      HIP_CHECK(hipMalloc(&dy_window, count * sizeof(float)));
+      hipk::LaunchQuantizeGemmActivations32(dx, fbatch, fcols, fcols, 0);
+      hipk::PreparedActivations prepared;
+      prepared.prepared = true;
+      prepared.row = 0;
+      const bool ran_prepared =
+          hipk::LaunchGemmVwmma128(dw, hipk::kQ8_0, frows, fcols, dx, fbatch, fcols,
+                                   dy_prepared, frows, 0, {}, false, prepared);
+      // The second 128-row slice on its own, read at prepared row 128.
+      hipk::PreparedActivations window = prepared;
+      window.row = fbatch / 2;
+      const bool ran_window = hipk::LaunchGemmVwmma128(
+          dw, hipk::kQ8_0, frows, fcols, dx + static_cast<std::size_t>(fbatch / 2) * fcols,
+          fbatch / 2, fcols, dy_window, frows, 0, {}, false, window);
+      HIP_CHECK(hipDeviceSynchronize());
+      std::vector<float> prepared_out(count), window_out(fbatch / 2 * frows);
+      HIP_CHECK(hipMemcpy(prepared_out.data(), dy_prepared, count * sizeof(float),
+                          hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(window_out.data(), dy_window,
+                          window_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+      const std::size_t differing = CountDiffering(prepared_out, t128);
+      std::size_t window_differing = 0;
+      for (std::size_t i = 0; i < window_out.size(); ++i) {
+        const float want = t128[static_cast<std::size_t>(fbatch / 2) * frows + i];
+        if (std::memcmp(&window_out[i], &want, sizeof(float)) != 0) ++window_differing;
+      }
+      std::printf("     prepared window: %zu of %zu bit-differ from the per-slice tile, "
+                  "second-slice window %zu of %zu; ran=%d/%d\n",
+                  differing, count, window_differing, window_out.size(),
+                  static_cast<int>(ran_prepared), static_cast<int>(ran_window));
+      Check(ran_prepared && ran_window, "prepared tile ran",
+            ran_prepared && ran_window ? 1.0 : 0.0, 1.0);
+      Check(differing == 0, "prepared tile bit-identical to the per-slice tile",
+            static_cast<double>(differing), 0.0);
+      Check(window_differing == 0, "prepared row window bit-identical",
+            static_cast<double>(window_differing), 0.0);
+      HIP_CHECK(hipFree(dy_prepared));
+      HIP_CHECK(hipFree(dy_window));
+    }
     const double worst_128 = describe("tile128 vs wide", t128, wide);
     const double worst_256 = describe("tile256 vs wide", t256, wide);
     describe("8-row vs wide", narrow, wide);

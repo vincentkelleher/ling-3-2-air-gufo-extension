@@ -1217,17 +1217,17 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
 //   g_gemm_s32   one scale per 32 values (Q8_0)
 //   g_gemm_sum   one integer sum per 32-value group (Q4_K/Q5_K's dmin*m term)
 // kPreparedCols is the widest `cols` either tile handles. The buffers hold
-// kGemmTileBatch rows because the multi-slice tiles (`LaunchGemmVwmma128`,
-// `LaunchGemmVwmma256`) prepare one tile of that width; every launcher indexes a row
-// by its prepared stride, so the 32-row paths never touch rows 32..255 and the
-// 128-row tile never touches rows 128..255.
+// kGemmPreparedRows rows -- a whole prefill chunk -- because a launcher may be handed a
+// norm's quantisation written once for the chunk (`LaunchQuantizeGemmActivations32`,
+// `PreparedActivations`): every launcher indexes a row by its prepared stride plus the
+// window it was given, so a per-tile quantiser still writes rows 0..tile-1 and the
+// 32-row paths never touch rows beyond their own tile.
 constexpr int kGemmWideBatch = 32;
-constexpr int kGemmTileBatch = 256;  // activation rows a prepared tile can hold
 constexpr int kPreparedCols = 8192;
-__device__ signed char g_gemm_q[kGemmTileBatch * kPreparedCols];
-__device__ float g_gemm_s[kGemmTileBatch * (kPreparedCols / 256)];
-__device__ float g_gemm_s32[kGemmTileBatch * (kPreparedCols / 32)];
-__device__ int g_gemm_sum[kGemmTileBatch * (kPreparedCols / 32)];
+__device__ signed char g_gemm_q[kGemmPreparedRows * kPreparedCols];
+__device__ float g_gemm_s[kGemmPreparedRows * (kPreparedCols / 256)];
+__device__ float g_gemm_s32[kGemmPreparedRows * (kPreparedCols / 32)];
+__device__ int g_gemm_sum[kGemmPreparedRows * (kPreparedCols / 32)];
 
 #include "src/hip/wmma_iu8.hip"
 #include "src/hip/gemm_wmma.hip"
@@ -1817,12 +1817,15 @@ __global__ void GemmKernel(const std::uint8_t* weights, const float* x, float* y
 /// tokens. Every token
 /// keeps `DotRow<kQ8_0>`'s chain exactly -- lane-strided blocks, the prepared
 /// per-32-value activation, `d * scale * total`, then the same shuffle tree -- so a
-/// row's value does not depend on how many tokens share the launch.
+/// row's value does not depend on how many tokens share the launch. `act_row` is the
+/// prepared-buffer row of its token 0 (`PreparedActivations`: a whole norm quantised once,
+/// so several launches read windows of it), 0 when this launch quantised its own tile.
 constexpr int kGemmWideRowsPerBlock = 2;      // 8 warps / 4 warps per row
 constexpr int kGemmWideTokensPerWarp = 8;     // 4 warps x 8 = 32 tokens per row
 
 __global__ void GemmWideQ8_0Kernel(const std::uint8_t* weights, float* y, int rows,
-                                   int cols, int row_bytes, int batch, int y_stride) {
+                                   int cols, int row_bytes, int batch, int y_stride,
+                                   int act_row) {
   const int row = blockIdx.x * kGemmWideRowsPerBlock + (threadIdx.x >> 7);
   if (row >= rows) {
     return;
@@ -1842,7 +1845,7 @@ __global__ void GemmWideQ8_0Kernel(const std::uint8_t* weights, float* y, int ro
     const std::int8_t* q = blocks[b].qs;
 #pragma unroll
     for (int g = 0; g < kGemmWideTokensPerWarp; ++g) {
-      const int m = group * kGemmWideTokensPerWarp + g;
+      const int m = act_row + group * kGemmWideTokensPerWarp + g;
       const signed char* a =
           g_gemm_q + static_cast<std::size_t>(m) * kPreparedCols + b * 32;
       int total = 0;
@@ -2827,7 +2830,7 @@ void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
 void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                     std::size_t cols, const float* x_block, std::size_t batch,
                     std::size_t x_stride, float* y_block, std::size_t y_stride,
-                    hipStream_t stream) {
+                    hipStream_t stream, PreparedActivations prepared) {
   // F32 reads its activations straight from the token tile (nothing to prepare), so the
   // wide tile covers any width for it; the quantized types need whole 256-code groups.
   const bool wide_type = type == kQ4K || type == kQ6K || type == kQ8_0 || type == kF32;
@@ -2854,15 +2857,21 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
           reinterpret_cast<const float*>(data), x, y, rows_int, cols_int, x_int, y_int);
     } else if (type == kQ8_0) {
       // Quantize the tile immediately before its GEMM: same-stream ordering makes the
-      // dependency hold without a synchronisation.
-      const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
-                      static_cast<unsigned>(kGemmWideBatch));
-      QuantizeGemmActivations32Kernel<<<grid, 32, 0, stream>>>(
-          x, kGemmWideBatch, cols_int, x_int);
+      // dependency hold without a synchronisation. A prepared tile is one the caller
+      // already quantised for the whole norm, so the slice reads its own window of it.
+      int act_row = 0;
+      if (prepared.prepared) {
+        act_row = prepared.row + static_cast<int>(offset);
+      } else {
+        const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
+                        static_cast<unsigned>(kGemmWideBatch));
+        QuantizeGemmActivations32Kernel<<<grid, 32, 0, stream>>>(
+            x, kGemmWideBatch, cols_int, x_int);
+      }
       const int blocks =
           (rows_int + kGemmWideRowsPerBlock - 1) / kGemmWideRowsPerBlock;
       GemmWideQ8_0Kernel<<<blocks, kThreads, 0, stream>>>(
-          data, y, rows_int, cols_int, row_bytes, kGemmWideBatch, y_int);
+          data, y, rows_int, cols_int, row_bytes, kGemmWideBatch, y_int, act_row);
     } else {
       const dim3 grid(static_cast<unsigned>((cols / 256 + 31) / 32),
                       static_cast<unsigned>(kGemmWideBatch));
@@ -2879,6 +2888,8 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
   }
   if (offset < batch) {
     // The wide tile's rows are independent of its width, so the tail can stay narrow.
+    // `LaunchGemm` reads the activations itself (its Q8_0 path is the inline dot), so the
+    // prepared window is not forwarded: nothing below reads the prepared buffers.
     LaunchGemm(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
                x_stride, y_block + offset * y_stride, y_stride, stream);
   }
@@ -2920,9 +2931,9 @@ bool LaunchGemmF16Tile(const std::uint16_t* weights, const float* x, float* y,
 template <int QT>
 void LaunchGemmWmmaTile(const std::uint8_t* data, float* y, int rows, int cols,
                         int row_bytes, int batch, int y_stride, dim3 grid,
-                        hipStream_t stream) {
+                        int act_row, hipStream_t stream) {
   GemmVwmmaKernel<QT><<<grid, 32, 0, stream>>>(data, y, rows, cols, row_bytes, batch,
-                                               y_stride);
+                                               y_stride, act_row);
 }
 
 /// Tiled int8 GEMM for the chunk projections (LING3_GEMM_WMMA): the same shapes the
@@ -2931,7 +2942,7 @@ void LaunchGemmWmmaTile(const std::uint8_t* data, float* y, int rows, int cols,
 bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
                      std::size_t cols, const float* x_block, std::size_t batch,
                      std::size_t x_stride, float* y_block, std::size_t y_stride,
-                     hipStream_t stream) {
+                     hipStream_t stream, PreparedActivations prepared) {
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
   if (!tiled || rows == 0 || batch == 0 || cols == 0 || cols % 256 != 0 ||
       cols > static_cast<std::size_t>(kPreparedCols)) {
@@ -2950,8 +2961,13 @@ bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
     const float* x = x_block + offset * x_stride;
     float* y = y_block + offset * y_stride;
     // Quantize the tile immediately before its GEMM: same-stream ordering makes the
-    // dependency hold without a synchronisation.
-    if (type == kQ8_0) {
+    // dependency hold without a synchronisation. A prepared Q8_0 slice is one the caller
+    // quantised for the whole norm; it reads its own window of the buffer instead.
+    const bool use_prepared = prepared.prepared && type == kQ8_0;
+    int act_row = 0;
+    if (use_prepared) {
+      act_row = prepared.row + static_cast<int>(offset);
+    } else if (type == kQ8_0) {
       const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
                       static_cast<unsigned>(slice_int));
       QuantizeGemmActivations32Kernel<<<grid, 32, 0, stream>>>(x, slice_int, cols_int,
@@ -2969,19 +2985,19 @@ bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
     switch (type) {
       case kQ4K:
         LaunchGemmWmmaTile<kQ4K>(data, y, rows_int, cols_int, row_bytes, slice_int,
-                                 y_int, grid, stream);
+                                 y_int, grid, act_row, stream);
         break;
       case kQ5K:
         LaunchGemmWmmaTile<kQ5K>(data, y, rows_int, cols_int, row_bytes, slice_int,
-                                 y_int, grid, stream);
+                                 y_int, grid, act_row, stream);
         break;
       case kQ6K:
         LaunchGemmWmmaTile<kQ6K>(data, y, rows_int, cols_int, row_bytes, slice_int,
-                                 y_int, grid, stream);
+                                 y_int, grid, act_row, stream);
         break;
       default:
         LaunchGemmWmmaTile<kQ8_0>(data, y, rows_int, cols_int, row_bytes, slice_int,
-                                  y_int, grid, stream);
+                                  y_int, grid, act_row, stream);
         break;
     }
   }
@@ -2992,7 +3008,7 @@ template <int QT, bool kPreswz, int kGroups, int kWarpsPerGroup, int kPasses,
           int kRowTiles, int kMinBlocks>
 void LaunchGemmVwmmaTileRows(const std::uint8_t* data, const std::int8_t* codes,
                              const std::uint16_t* scales, float* y, int rows, int cols,
-                             int row_bytes, int batch, int y_stride,
+                             int row_bytes, int batch, int y_stride, int act_row,
                              hipStream_t stream) {
   constexpr int kCols = kGroups * kTileRows;
   constexpr int kThreads = kGroups * kWarpsPerGroup * 32;
@@ -3002,7 +3018,7 @@ void LaunchGemmVwmmaTileRows(const std::uint8_t* data, const std::int8_t* codes,
   GemmVwmmaTileKernel<QT, kPreswz, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
                       kMinBlocks>
       <<<grid, kThreads, 0, stream>>>(data, codes, scales, y, rows, cols, row_bytes,
-                                      batch, y_stride);
+                                      batch, y_stride, act_row);
 }
 
 /// Multi-slice tile: the same prepared activations and the same fold as
@@ -3016,7 +3032,8 @@ template <int kGroups, int kWarpsPerGroup, int kPasses, int kRowTiles, int kMinB
 bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows,
                          std::size_t cols, const float* x_block, std::size_t batch,
                          std::size_t x_stride, float* y_block, std::size_t y_stride,
-                         hipStream_t stream, PreswzQ8_0 preswz, bool tails) {
+                         hipStream_t stream, PreswzQ8_0 preswz, bool tails,
+                         PreparedActivations prepared) {
   constexpr std::size_t kTileBatch = static_cast<std::size_t>(kRowTiles * kTileRows);
   const bool tiled = type == kQ4K || type == kQ5K || type == kQ6K || type == kQ8_0;
   // The multi-slice tiles win on every dense projection of this model (bench: 1.24-3.3x
@@ -3046,9 +3063,15 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
     const float* x = x_block + offset * x_stride;
     float* y = y_block + offset * y_stride;
     // Quantize the tile immediately before its GEMM: same-stream ordering makes the
-    // dependency hold without a synchronisation, and the quantiser is per row.
+    // dependency hold without a synchronisation, and the quantiser is per row. A prepared
+    // Q8_0 slice is one the caller quantised for the whole norm, so the tile reads its own
+    // window of the buffer and quantises nothing.
     const int tile_rows = static_cast<int>(slice);
-    if (type == kQ8_0) {
+    const bool use_prepared = prepared.prepared && type == kQ8_0;
+    int act_row = 0;
+    if (use_prepared) {
+      act_row = prepared.row + static_cast<int>(offset);
+    } else if (type == kQ8_0) {
       const dim3 quant_grid(static_cast<unsigned>((cols / 32 + 31) / 32),
                             static_cast<unsigned>(tile_rows));
       QuantizeGemmActivations32Kernel<<<quant_grid, 32, 0, stream>>>(x, tile_rows,
@@ -3064,19 +3087,19 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
         LaunchGemmVwmmaTileRows<kQ4K, false, kGroups, kWarpsPerGroup, kPasses,
                                 kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
                                                        rows_int, cols_int, row_bytes,
-                                                       tile_rows, y_int, stream);
+                                                       tile_rows, y_int, act_row, stream);
         break;
       case kQ5K:
         LaunchGemmVwmmaTileRows<kQ5K, false, kGroups, kWarpsPerGroup, kPasses,
                                 kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
                                                        rows_int, cols_int, row_bytes,
-                                                       tile_rows, y_int, stream);
+                                                       tile_rows, y_int, act_row, stream);
         break;
       case kQ6K:
         LaunchGemmVwmmaTileRows<kQ6K, false, kGroups, kWarpsPerGroup, kPasses,
                                 kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
                                                        rows_int, cols_int, row_bytes,
-                                                       tile_rows, y_int, stream);
+                                                       tile_rows, y_int, act_row, stream);
         break;
       default:
         if (preswz.codes != nullptr) {
@@ -3084,21 +3107,24 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
                                   kRowTiles, kMinBlocks>(data, preswz.codes,
                                                          preswz.scales, y, rows_int,
                                                          cols_int, row_bytes, tile_rows,
-                                                         y_int, stream);
+                                                         y_int, act_row, stream);
         } else {
           LaunchGemmVwmmaTileRows<kQ8_0, false, kGroups, kWarpsPerGroup, kPasses,
                                   kRowTiles, kMinBlocks>(data, nullptr, nullptr, y,
                                                          rows_int, cols_int, row_bytes,
-                                                         tile_rows, y_int, stream);
+                                                         tile_rows, y_int, act_row,
+                                                         stream);
         }
         break;
     }
   }
   if (!tails && offset < batch) {
     // Under one tile the 32-row wide tile is the better path, so the tail is the wide
-    // GEMM's (`LING3_GEMM_TAILS=0`).
+    // GEMM's (`LING3_GEMM_TAILS=0`), on the prepared window that starts at this offset.
+    PreparedActivations tail = prepared;
+    tail.row = prepared.row + static_cast<int>(offset);
     LaunchGemmWide(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
-                   x_stride, y_block + offset * y_stride, y_stride, stream);
+                   x_stride, y_block + offset * y_stride, y_stride, stream, tail);
   }
   return true;
 }
@@ -3107,11 +3133,12 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
 bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const float* x_block, std::size_t batch,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
-                        hipStream_t stream, PreswzQ8_0 preswz, bool tails) {
+                        hipStream_t stream, PreswzQ8_0 preswz, bool tails,
+                        PreparedActivations prepared) {
   return LaunchGemmVwmmaRows<kGemm128Groups, kGemm128WarpsPerGroup, kGemm128Passes,
                              kGemm128RowTiles, kGemm128MinBlocks>(
       weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream,
-      preswz, tails);
+      preswz, tails, prepared);
 }
 
 /// 256-row tile (LING3_GEMM_256): eight warps, sixteen 16-row slices, the same 32
@@ -3119,11 +3146,12 @@ bool LaunchGemmVwmma128(const void* weights, StorageType type, std::size_t rows,
 bool LaunchGemmVwmma256(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const float* x_block, std::size_t batch,
                         std::size_t x_stride, float* y_block, std::size_t y_stride,
-                        hipStream_t stream, PreswzQ8_0 preswz, bool tails) {
+                        hipStream_t stream, PreswzQ8_0 preswz, bool tails,
+                        PreparedActivations prepared) {
   return LaunchGemmVwmmaRows<kGemm256Groups, kGemm256WarpsPerGroup, kGemm256Passes,
                              kGemm256RowTiles, kGemm256MinBlocks>(
       weights, type, rows, cols, x_block, batch, x_stride, y_block, y_stride, stream,
-      preswz, tails);
+      preswz, tails, prepared);
 }
 
 /// One scale per 32 values (the Q8_0 layout). The 256-value quantiser above is what the
@@ -3148,6 +3176,22 @@ __global__ void QuantizeActivations32Kernel(const float* x, int blocks, signed c
     values[b * 32 + j] = static_cast<signed char>(a);
   }
   scales[b] = scale;
+}
+
+/// `QuantizeGemmActivations32Kernel` over a whole norm output (`LING3_FUSED_QUANT`): the
+/// per-tile quantisation the launchers run writes rows 0..tile-1, this one writes rows
+/// 0..rows-1, so every projection of the norm can read its own window of the prepared
+/// Q8_0 values and scales. The per-(row, 32) work is the same expression either way, so a
+/// row's prepared values and scale do not depend on how many rows share the launch.
+void LaunchQuantizeGemmActivations32(const float* x, std::size_t rows, std::size_t cols,
+                                     std::size_t x_stride, hipStream_t stream) {
+  if (rows == 0 || cols == 0 || cols % 32 != 0) {
+    return;
+  }
+  const dim3 grid(static_cast<unsigned>((cols / 32 + 31) / 32),
+                  static_cast<unsigned>(rows));
+  QuantizeGemmActivations32Kernel<<<grid, 32, 0, stream>>>(
+      x, static_cast<int>(rows), static_cast<int>(cols), static_cast<int>(x_stride));
 }
 
 void LaunchQuantizeActivations32(const float* x, std::size_t cols, signed char* values,

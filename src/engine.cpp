@@ -205,6 +205,11 @@ struct Engine::Impl {
   float* bffb{nullptr};
   float* bffout{nullptr};
   static constexpr int kMaxChunk = static_cast<int>(Engine::kPrefillChunkRows);
+  // One norm's quantisation serves every projection of it (`LING3_FUSED_QUANT`), so the
+  // prepared-activation buffers have to hold a whole chunk.
+  static_assert(Engine::kPrefillChunkRows <=
+                    static_cast<std::size_t>(hip::kGemmPreparedRows),
+                "the prepared-activation buffers must hold one chunk");
   float* brooter{nullptr};
   std::int32_t* brouter_ids{nullptr};
   float* brouter_w{nullptr};
@@ -1917,10 +1922,34 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   // bits.
   const char* gemm_tails_env = std::getenv("LING3_GEMM_TAILS");
   const bool gemm_tails = !(gemm_tails_env != nullptr && gemm_tails_env[0] == '0');
+  // One quantisation per norm (`LING3_FUSED_QUANT`, on): a norm output is quantised once
+  // into the prepared per-32 buffer and every projection of that norm reads its own row
+  // window of it, instead of each tile of each matrix re-quantising the same rows (the
+  // profile's 3 570 `QuantizeGemmActivations32Kernel` launches per pass, 128 ms). `types`
+  // is the whole group's storages: a K-quant in it would take the per-256 quantiser, which
+  // writes the same buffer rows, so that group keeps its per-tile quantisation. F32 reads
+  // the activations directly and needs no preparation.
+  const char* fused_quant_env = std::getenv("LING3_FUSED_QUANT");
+  const bool fused_quant = !(fused_quant_env != nullptr && fused_quant_env[0] == '0');
+  auto PrepareNorm = [&](const float* x, std::size_t batch,
+                         std::initializer_list<StorageType> types) {
+    if (!fused_quant || batch == 0 ||
+        batch > static_cast<std::size_t>(hip::kGemmPreparedRows)) {
+      return hip::PreparedActivations{};
+    }
+    for (StorageType type : types) {
+      if (type != hip::kQ8_0 && type != hip::kF32) {
+        return hip::PreparedActivations{};
+      }
+    }
+    hip::LaunchQuantizeGemmActivations32(x, batch, n_embd, n_embd, stream);
+    return hip::PreparedActivations{true, 0};
+  };
   auto Gemm = [&](const void* matrix, StorageType type, std::size_t rows,
                   std::size_t cols, const float* x, std::size_t batch,
                   std::size_t x_stride, float* y, std::size_t y_stride,
-                  hipStream_t chunk_stream) {
+                  hipStream_t chunk_stream,
+                  hip::PreparedActivations prepared = {}) {
     if (m.gemm_f16) {
       const Impl::HalfF32* cast = m.FindHalf(matrix, rows, cols);
       if (cast != nullptr &&
@@ -1941,21 +1970,21 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     }
     if (gemm_256 && hip::LaunchGemmVwmma256(matrix, type, rows, cols, x, batch, x_stride,
                                            y, y_stride, chunk_stream, preswz,
-                                           gemm_tails)) {
+                                           gemm_tails, prepared)) {
       return;
     }
     if (gemm_128 && hip::LaunchGemmVwmma128(matrix, type, rows, cols, x, batch, x_stride,
                                            y, y_stride, chunk_stream, preswz,
-                                           gemm_tails)) {
+                                           gemm_tails, prepared)) {
       return;
     }
     if (gemm_wmma && hip::LaunchGemmVwmma(matrix, type, rows, cols, x, batch, x_stride, y,
-                                         y_stride, chunk_stream)) {
+                                         y_stride, chunk_stream, prepared)) {
       return;
     }
     if (gemm_wide) {
       hip::LaunchGemmWide(matrix, type, rows, cols, x, batch, x_stride, y, y_stride,
-                          chunk_stream);
+                          chunk_stream, prepared);
     } else {
       hip::LaunchGemm(matrix, type, rows, cols, x, batch, x_stride, y, y_stride,
                       chunk_stream);
@@ -1974,18 +2003,28 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     const bool kda = c.IsKda(il);
     hip::LaunchRmsNorm(m.bx, static_cast<const float*>(dev(layer.attn_norm)), m.bh, M,
                        n_embd, eps, stream);
+    // One quantisation for every projection of this norm (Q/K/V here, the KDA f_a/beta/g_a
+    // or the MLA gate below); `m.bh` is not written again until the next layer's norm.
+    const hip::PreparedActivations attn_prep =
+        kda ? PrepareNorm(m.bh, M, {Storage(layer.kda_q.type), Storage(layer.kda_k.type),
+                                    Storage(layer.kda_v.type), Storage(layer.kda_f_a.type),
+                                    Storage(layer.kda_beta.type),
+                                    Storage(layer.kda_g_a.type)})
+            : PrepareNorm(m.bh, M, {Storage(layer.mla_q.type),
+                                    Storage(layer.mla_kv_a.type),
+                                    Storage(layer.mla_gate.type)});
     if (kda) {
       Gemm(dev(layer.kda_q), Storage(layer.kda_q.type), kda_inner, n_embd,
-           m.bh, M, n_embd, m.bq, kda_inner, stream);
+           m.bh, M, n_embd, m.bq, kda_inner, stream, attn_prep);
       Gemm(dev(layer.kda_k), Storage(layer.kda_k.type), kda_inner, n_embd,
-           m.bh, M, n_embd, m.bk, kda_inner, stream);
+           m.bh, M, n_embd, m.bk, kda_inner, stream, attn_prep);
       Gemm(dev(layer.kda_v), Storage(layer.kda_v.type), kda_inner, n_embd,
-           m.bh, M, n_embd, m.bv, kda_inner, stream);
+           m.bh, M, n_embd, m.bv, kda_inner, stream, attn_prep);
     } else {
       Gemm(dev(layer.mla_q), Storage(layer.mla_q.type), q_dim, n_embd, m.bh,
-           M, n_embd, m.bq, q_dim, stream);
+           M, n_embd, m.bq, q_dim, stream, attn_prep);
       Gemm(dev(layer.mla_kv_a), Storage(layer.mla_kv_a.type), kv_row, n_embd,
-           m.bh, M, n_embd, m.bk, kv_row, stream);
+           m.bh, M, n_embd, m.bk, kv_row, stream, attn_prep);
     }
 
     // Batched KDA: one delta-rule launch per chunk so the recurrent state stays resident across
@@ -1998,11 +2037,11 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // they re-read ~41 MB of weights for every row (about 92 GB per 32-token chunk), which is
       // what actually limited prefill. One GEMM each reads them once.
       Gemm(dev(layer.kda_f_a), Storage(layer.kda_f_a.type), kda_inner, n_embd,
-           m.bh, M, n_embd, m.kchg_gate, kda_inner, stream);
+           m.bh, M, n_embd, m.kchg_gate, kda_inner, stream, attn_prep);
       Gemm(dev(layer.kda_beta), Storage(layer.kda_beta.type), heads, n_embd,
-           m.bh, M, n_embd, m.kchg_beta, heads, stream);
+           m.bh, M, n_embd, m.kchg_beta, heads, stream, attn_prep);
       Gemm(dev(layer.kda_g_a), Storage(layer.kda_g_a.type), kda_inner, n_embd,
-           m.bh, M, n_embd, m.kchg_ga, kda_inner, stream);
+           m.bh, M, n_embd, m.kchg_ga, kda_inner, stream, attn_prep);
       // The conv, SiLU, L2 norm, gate and beta sigmoid are the same per-row maths over
       // contiguous row-major buffers, so each one is one launch for the chunk: the
       // per-row loop was 10 launches of a few thousand elements per row (0.85 s of the
@@ -2088,7 +2127,7 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // The gate is a projection like the others, so it is a chunk GEMM: for F32 and Q8_0
       // storage `LaunchGemm` runs the GEMV's own dot, so its values match the per-row path.
       Gemm(dev(layer.mla_gate), Storage(layer.mla_gate.type), heads, n_embd,
-           m.bh, M, n_embd, m.bmla_gate, heads, stream);
+           m.bh, M, n_embd, m.bmla_gate, heads, stream, attn_prep);
       // Tiled attention by default: one block per (head, 16 query rows) walks key tiles
       // over the cache with an online softmax, absorbing the query first, so
       // `LaunchMlaAbsorbQRows` disappears and the cache is read 16x less often.
@@ -2269,11 +2308,19 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     }
     hip::LaunchRmsNorm(m.bx, static_cast<const float*>(dev(layer.ffn_norm)), m.bffnh, M,
                        n_embd, eps, stream);
+    // Same for the feed-forward norm: gate and up (or the router and the shared expert's
+    // gate/up) read one quantisation of it.
+    const hip::PreparedActivations ffn_prep =
+        layer.dense ? PrepareNorm(m.bffnh, M, {Storage(layer.ffn_gate.type),
+                                               Storage(layer.ffn_up.type)})
+                    : PrepareNorm(m.bffnh, M, {Storage(layer.gate_inp.type),
+                                               Storage(layer.gate_shexp.type),
+                                               Storage(layer.up_shexp.type)});
     if (layer.dense) {
       Gemm(dev(layer.ffn_gate), Storage(layer.ffn_gate.type), c.n_ff, n_embd,
-           m.bffnh, M, n_embd, m.bffa, c.n_ff, stream);
+           m.bffnh, M, n_embd, m.bffa, c.n_ff, stream, ffn_prep);
       Gemm(dev(layer.ffn_up), Storage(layer.ffn_up.type), c.n_ff, n_embd,
-           m.bffnh, M, n_embd, m.bffb, c.n_ff, stream);
+           m.bffnh, M, n_embd, m.bffb, c.n_ff, stream, ffn_prep);
       hip::LaunchSilu(m.bffa, m.bffa, M * c.n_ff, stream);
       hip::LaunchMulInto(m.bffa, m.bffb, m.bffa, M * c.n_ff, stream);
       Gemm(dev(layer.ffn_down), Storage(layer.ffn_down.type), n_embd, c.n_ff,
@@ -2285,7 +2332,7 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // step here.
       Gemm(dev(layer.gate_inp), Storage(layer.gate_inp.type), c.n_expert, n_embd,
            m.bffnh, M, n_embd, m.moe_logits_batch,
-           static_cast<std::size_t>(c.n_expert), stream);
+           static_cast<std::size_t>(c.n_expert), stream, ffn_prep);
       // One routing launch for the whole chunk (one block per row); the gather stays per row.
       hip::LaunchRouterSelect(m.moe_logits_batch,
                               static_cast<const float*>(dev(layer.exp_probs_b)),
@@ -2355,9 +2402,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       }
       Gemm(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
            c.n_ff_shexp, n_embd, m.bffnh, M, n_embd, m.bffa, c.n_ff_shexp,
-           stream);
+           stream, ffn_prep);
       Gemm(dev(layer.up_shexp), Storage(layer.up_shexp.type), c.n_ff_shexp,
-           n_embd, m.bffnh, M, n_embd, m.bffb, c.n_ff_shexp, stream);
+           n_embd, m.bffnh, M, n_embd, m.bffb, c.n_ff_shexp, stream, ffn_prep);
       hip::LaunchSilu(m.bffa, m.bffa, M * c.n_ff_shexp, stream);
       hip::LaunchMulInto(m.bffa, m.bffb, m.bffa, M * c.n_ff_shexp, stream);
       Gemm(dev(layer.down_shexp), Storage(layer.down_shexp.type), n_embd,

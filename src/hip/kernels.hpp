@@ -11,6 +11,11 @@
 
 namespace gufo::ext::ling3_air::hip {
 
+/// Activation rows the prepared-activation buffers (`g_gemm_q` and its scales) hold: a
+/// whole prefill chunk (`Engine::kPrefillChunkRows`), so one quantisation of a norm output
+/// can serve every projection of that norm (`LING3_FUSED_QUANT`).
+inline constexpr int kGemmPreparedRows = 1024;
+
 /// Storage layouts the GEMV kernel implements. These match the GGUF types the
 /// pinned quantization uses; `weights.cpp` refuses anything else.
 enum StorageType : int {
@@ -148,6 +153,25 @@ void ReportGroupedExpertBuckets(const std::int32_t* counts, std::size_t experts,
     const float* scales32, float* y, std::size_t out_stride,
     std::size_t min_rows, hipStream_t stream);
 
+/// A whole norm output already quantised into the prepared Q8_0 buffers: `row` is the
+/// buffer row that holds the launcher's first activation row, written by
+/// `LaunchQuantizeGemmActivations32`. A launcher handed one skips its own per-tile
+/// quantiser and reads that window instead, which is what lets a norm that feeds several
+/// projections be quantised once (`LING3_FUSED_QUANT`, driven from src/engine.cpp). Only
+/// Q8_0 GEMMs read these buffers -- the other storages prepare their own per-launch tile --
+/// so a prepared launcher must not be given to one.
+struct PreparedActivations {
+  bool prepared{false};
+  int row{0};
+};
+
+/// Quantises `rows` rows of `cols` activations into the prepared Q8_0 buffers, one scale
+/// per 32 values: the same per-row arithmetic `QuantizeGemmActivations32Kernel` runs for a
+/// single tile, so a row's prepared values do not depend on how many rows were prepared
+/// with it.
+void LaunchQuantizeGemmActivations32(const float* x, std::size_t rows, std::size_t cols,
+                                     std::size_t x_stride, hipStream_t stream);
+
 void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
                 std::size_t cols, const float* x, std::size_t batch,
                 std::size_t x_stride, float* y, std::size_t y_stride,
@@ -161,7 +185,7 @@ void LaunchGemm(const void* weights, StorageType type, std::size_t rows,
 void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
                     std::size_t cols, const float* x, std::size_t batch,
                     std::size_t x_stride, float* y, std::size_t y_stride,
-                    hipStream_t stream);
+                    hipStream_t stream, PreparedActivations prepared = {});
 
 /// Tiled int8 GEMM (LING3_GEMM_WMMA) for the chunk projections: the same shapes and the
 /// same prepared activations as `LaunchGemmWide`, on the wave32 IU8 matrix cores. A block
@@ -172,7 +196,8 @@ void LaunchGemmWide(const void* weights, StorageType type, std::size_t rows,
 [[nodiscard]] bool LaunchGemmVwmma(const void* weights, StorageType type,
                                    std::size_t rows, std::size_t cols, const float* x,
                                    std::size_t batch, std::size_t x_stride, float* y,
-                                   std::size_t y_stride, hipStream_t stream);
+                                   std::size_t y_stride, hipStream_t stream,
+                                   PreparedActivations prepared = {});
 
 /// A dense Q8_0 tensor in D1's structure-of-arrays repack (`LaunchRepackQ8_0Soa`): one fp16
 /// scale per 32 codes in `scales` (row-major, 32-code blocks) and the codes themselves at a
@@ -197,7 +222,8 @@ struct PreswzQ8_0 {
                                       const float* x, std::size_t batch,
                                       std::size_t x_stride, float* y,
                                       std::size_t y_stride, hipStream_t stream,
-                                      PreswzQ8_0 preswz = {}, bool tails = false);
+                                      PreswzQ8_0 preswz = {}, bool tails = false,
+                                      PreparedActivations prepared = {});
 
 /// The same tile at 256 activation rows (LING3_GEMM_256): the same 32 output columns, the
 /// same weight block staged once, but sixteen 16-row MMA slices over it -- eight warps,
@@ -208,7 +234,8 @@ struct PreswzQ8_0 {
                                       const float* x, std::size_t batch,
                                       std::size_t x_stride, float* y,
                                       std::size_t y_stride, hipStream_t stream,
-                                      PreswzQ8_0 preswz = {}, bool tails = false);
+                                      PreswzQ8_0 preswz = {}, bool tails = false,
+                                      PreparedActivations prepared = {});
 
 /// Quantizes `cols` activations in 256-wide blocks into `values` (cols int8s)
 /// and `scales` (cols/256 floats). Powers the prepared-activation GEMV path.

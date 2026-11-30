@@ -119,11 +119,11 @@ __device__ __forceinline__ void Q4ScaleMin(int index, const std::uint8_t* packed
 // variable, so the kernels name them directly.
 constexpr int kPreparedCols = 8192;
 constexpr int kGemmWideBatch = 32;
-constexpr int kGemmTileBatch = 256;  // the multi-slice tiles' prepared-activation width
-__device__ signed char g_gemm_q[kGemmTileBatch * kPreparedCols];
-__device__ float g_gemm_s[kGemmTileBatch * (kPreparedCols / 256)];
-__device__ float g_gemm_s32[kGemmTileBatch * (kPreparedCols / 32)];
-__device__ int g_gemm_sum[kGemmTileBatch * (kPreparedCols / 32)];
+constexpr int kGemmPreparedRows = 256;  // the multi-slice tiles' prepared-activation width
+__device__ signed char g_gemm_q[kGemmPreparedRows * kPreparedCols];
+__device__ float g_gemm_s[kGemmPreparedRows * (kPreparedCols / 256)];
+__device__ float g_gemm_s32[kGemmPreparedRows * (kPreparedCols / 32)];
+__device__ int g_gemm_sum[kGemmPreparedRows * (kPreparedCols / 32)];
 
 // The engine's tiled GEMM, compiled from its own sources.
 #include "src/hip/wmma_iu8.hip"

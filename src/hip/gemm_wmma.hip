@@ -27,7 +27,8 @@ constexpr int kGemmWmmaRows = 2 * kTileRows;  // activation rows per block
 
 template <int QT>
 __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
-                                int cols, int row_bytes, int batch, int y_stride) {
+                                int cols, int row_bytes, int batch, int y_stride,
+                                int prepared_row) {
   constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
                          : QT == kQ5K ? sizeof(BlockQ5K)
                          : QT == kQ8_0 ? 8 * sizeof(BlockQ8_0)  // one 256-code group
@@ -62,17 +63,21 @@ __global__ void GemmVwmmaKernel(const std::uint8_t* weights, float* y, int rows,
   const int act_tok1 = m0 + kTileRows + act_row < batch ? m0 + kTileRows + act_row
                                                         : batch - 1;
   // The prepared values are kPreparedCols apart, not `cols`: one buffer serves
-  // every projection width.
+  // every projection width. `prepared_row` is the buffer row of this launch's first
+  // activation row -- a whole norm's quantisation is shared, so the tile reads its own
+  // window of it -- and is 0 when this launch quantised its own tile.
   const std::uint8_t* const a_rows[2] = {
-      reinterpret_cast<const std::uint8_t*>(g_gemm_q) + act_tok0 * kPreparedCols,
-      reinterpret_cast<const std::uint8_t*>(g_gemm_q) + act_tok1 * kPreparedCols};
-  int d_index[2][8];  // clamped activation row of (tile, dword)
+      reinterpret_cast<const std::uint8_t*>(g_gemm_q) +
+          (prepared_row + act_tok0) * kPreparedCols,
+      reinterpret_cast<const std::uint8_t*>(g_gemm_q) +
+          (prepared_row + act_tok1) * kPreparedCols};
+  int d_index[2][8];  // clamped prepared row of (tile, dword)
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const int token = m0 + kTileRows * mt + 8 * half_row + j;
-      d_index[mt][j] = token < batch ? token : batch - 1;
+      d_index[mt][j] = prepared_row + (token < batch ? token : batch - 1);
     }
   }
 
@@ -486,7 +491,8 @@ template <int QT, bool kPreswz, int kGroups = kGemm128Groups,
 __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
     GemmVwmmaTileKernel(const std::uint8_t* weights, const std::int8_t* codes,
                                    const std::uint16_t* scales, float* y, int rows,
-                                   int cols, int row_bytes, int batch, int y_stride) {
+                                   int cols, int row_bytes, int batch, int y_stride,
+                                   int prepared_row) {
   static_assert(!kPreswz || QT == kQ8_0, "only the Q8_0 tensors are repacked");
   constexpr int kBytes = QT == kQ4K   ? sizeof(BlockQ4K)
                          : QT == kQ5K ? sizeof(BlockQ5K)
@@ -503,7 +509,7 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
   // rows is kTileCols*4 units: exactly one per thread for the 128-row tile's four
   // warps, and a two-step loop for the 256-row tile's eight.
   constexpr int kStageUnits = kTileCols * 4;
-  static_assert(kRows <= kGemmTileBatch, "one tile per prepared-row batch");
+  static_assert(kRows <= kGemmPreparedRows, "one tile per prepared-row batch");
   __shared__ std::uint32_t lds[kPreswz ? 1 : kTileCols * kTileDwords];
 
   const int tid = threadIdx.x;
@@ -547,7 +553,8 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
     for (int mt = 0; mt < kSlicesPerWarp; ++mt) {
       const int token = m0 + kTileRows * (slice0 + mt) + act_row;
       a_rows[mt] = reinterpret_cast<const std::uint8_t*>(g_gemm_q) +
-                   static_cast<std::size_t>(token < batch ? token : batch - 1) *
+                   static_cast<std::size_t>(prepared_row +
+                                            (token < batch ? token : batch - 1)) *
                        kPreparedCols;
     }
 
@@ -596,7 +603,8 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
             const int token = m0 + kTileRows * slice + 8 * half_row + j;
-            const int index = token < batch ? token : batch - 1;
+            const int index =
+                prepared_row + (token < batch ? token : batch - 1);
             act_scale[j] = g_gemm_s[static_cast<std::size_t>(index) * scale_stride + b];
           }
         }
@@ -622,7 +630,8 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
 #pragma unroll
               for (int j = 0; j < 8; ++j) {
                 const int token = m0 + kTileRows * slice + 8 * half_row + j;
-                const int index = token < batch ? token : batch - 1;
+                const int index =
+                    prepared_row + (token < batch ? token : batch - 1);
                 act_scale[j] =
                     g_gemm_s32[static_cast<std::size_t>(index) * group_stride +
                                8 * b + (t >> 1)];
@@ -660,7 +669,7 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
             const int token = m0 + kTileRows * slice + 8 * half_row + j;
-            const int index = token < batch ? token : batch - 1;
+            const int index = prepared_row + (token < batch ? token : batch - 1);
             if constexpr (QT == kQ8_0) {
               // Same association as `DotRow<kQ8_0>`, `GemmWideQ8_0Kernel` and
               // `GemvPreparedKernel<kQ8_0>`: the two scales pair before the integer sum

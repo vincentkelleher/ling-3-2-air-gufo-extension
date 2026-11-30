@@ -1087,6 +1087,62 @@ remainder is the last per-chunk cost left (~0.02 s); and the amplification above
 last-bit change in the dense GEMM will move this prompt's top-5 by O(0.1), so gates should stay
 `golden`, not logits.
 
+#### P2 stage 3 — one quantisation per norm (`LING3_FUSED_QUANT`, on): pp2048 824.3 → 863.7 tok/s
+
+The stage the two earlier boxes scoped and did not take. The prepared-activation buffers now hold
+`hip::kGemmPreparedRows` = `Engine::kPrefillChunkRows` rows (8 MB of `g_gemm_q` plus 1 MB each of
+`g_gemm_s32`/`g_gemm_s`/`g_gemm_sum`), every dense GEMM kernel that reads them takes a `prepared_row`
+(`GemmVwmmaTileKernel`, `GemmVwmmaKernel`, `GemmWideQ8_0Kernel`), and
+`LaunchQuantizeGemmActivations32` fills the window once per norm. `src/engine.cpp`'s `PrepareNorm`
+decides which groups can share it: a norm is prepared when every quantised projection fed by it is
+Q8_0 (F32 reads the activations directly). That is **two prepares per layer per chunk** — the
+attention norm (`m.bh`) and the FFN norm (`m.bffnh`) — in place of one quantiser launch per prepared
+tile per matrix: a KDA layer's chunk goes from 36 quantiser launches to 10 (Q/K/V, f_a/g_a and the
+shared expert's gate/up read the prepared window; `out`, `down_shexp` and the F32 router/beta read
+their own or the raw activations), an MLA layer's from 24 to 10. A K-quant in a group would take the
+per-256 quantiser, which writes the same buffer rows, so such a group keeps the per-tile path; no
+group in this GGUF has one.
+
+| measurement (pp2048, chunk 1024, interleaved, same session, same binary) | master 8818ef3 | this tree, `FUSED_QUANT=0` | **default (on)** |
+| --- | --- | --- | --- |
+| runs | 823.90 / 824.25 / 824.81 | 852.55 / 852.80 / 851.99 | **861.86 / 863.66 / 863.96** |
+| median | 824.25 tok/s | 852.55 tok/s (+3.4 %) | **863.66 tok/s (+4.8 %)** |
+| per pass | 2.936 s | 2.839 s (−0.097 s) | 2.802 s (−0.134 s) |
+
+The knob itself is +1.3 % (852.6 → 863.7); the rest of the +3.4 % is the row-offset kernel
+parameters, not the buffer: growing the buffers alone to 1 024 rows on the master tree measured
+825.32 / 824.03 / 824.91 (median 824.91, neutral), so the gain is the register allocation of the tile
+kernel with the extra `prepared_row` argument. It is a measured property of this change, not a
+tuning knob, and it ships with it.
+
+**Bit-identity (the stage's numeric claim), proven two ways.** The quantiser is per (row, 32) with no
+cross-row state, so preparing 1 024 rows and reading row `r` is the same expression as preparing a
+slice of 128/256 rows and reading row `r` of it. The operator suite now runs that as a check
+(`tests/operator_gpu_test.cpp`, the Q8_0 fold ladder): a 256-row batch prepared once and run through
+the 128-row tile off prepared row 0, and the second 128-row slice run on its own off prepared row
+128, both against the tile quantising each slice itself:
+
+| operator check (`576x2560` Q8_0, batch 256) | result |
+| --- | --- |
+| prepared batch vs per-slice tile | **0 of 147 456 bit-differ** |
+| second-slice lift via prepared row 128 | **0 of 73 728 bit-differ** |
+
+and end to end the knob's two settings produce the same perplexity (below), which is only possible if
+the prepared values are identical: the tile's fold is unchanged.
+
+| gate | result |
+| --- | --- |
+| golden set, 24 tokens x 4 cases | **4/4 token-identical** |
+| perplexity, 24 positions on `p1_real_1.txt` | `FUSED_QUANT=0` and `=1` **delta +0.00000** |
+| `ctest -R '^ling3_air'` | **12/12 passed** (vision + image_forward skipped) |
+| decode, steps 16, depth 0 | **26.26 tok/s**, unchanged (the recorded 26.05-26.07; the chunk path is `M > 1` only) |
+| operator suite | the new prepared-window checks pass; the suite's pre-existing failures (delta rule, router, moe gather, `gemm Q8_0` vs an unquantised double reference, norm+quant vs two-launch) are unchanged by this work |
+
+Remaining quantiser launches per chunk are the two projections whose activation is not a norm output
+(`out_weight` on the attention result, `ffn_down`/`down_shexp` on the SiLU-mul result) plus a
+prepared window's own neighbours; they are per tile per matrix as before, and folding the SiLU-mul
+into its quantiser is the next step of the same kind (P2 item 3's "fuse norm+quant" remainder).
+
 ### P3 — 32-row expert bucket tile + 2 048-row chunk
 
 **Expected: 1 150 → 1 300–1 450 tok/s (saves ~0.30–0.40 s).**
@@ -1593,6 +1649,7 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_GEMM_TAILS` | on | `=0` sends a chunk's under-one-tile remainder back to the 32-row wide GEMM (+6.3 % when on) |
 | `LING3_GEMM_256` | on | `=0` keeps the 128-row dense tile (neutral with the tails on, +1.2 % without) |
 | `LING3_GEMM_PRESWZ` | on | `=0` stages the Q8_0 blocks in LDS instead of reading the SoA repack (bit-identical, +3.3 %) |
+| `LING3_FUSED_QUANT` | on | `=0` quantises per prepared tile per matrix instead of once per norm (bit-identical, +1.3 % plus the kernel's row-offset parameters, pp2048 824.3 → 863.7) |
 | `LING3_GEMM_WMMA` | **off** | opt-in warp-per-16-col dense tile |
 | `LING3_KDA_CHUNKWISE` | on | `=0` row-sequential delta rule |
 | `LING3_KDA_ROW` | off | `=1` forces per-row KDA |
