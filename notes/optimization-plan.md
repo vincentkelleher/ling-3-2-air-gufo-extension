@@ -1,5 +1,57 @@
 # Optimization plan: decode and prefill to the hardware limit
 
+## Campaign 2 — baseline and rules (2026-11-30, GPU exclusive)
+
+Second pass over this plan, run with llama-swap stopped so the GPU is the only tenant. The rules were
+fixed before any code changed:
+
+| rule | value |
+| --- | --- |
+| push policy | one branch per phase; merged to `main` only when the phase gate passes; both branches pushed |
+| "real improvement" | interleaved A/B, median of 3, ahead of the baseline outside run-to-run noise, with golden 4/4 and `ctest -R '^ling3_air'` 12/12 at that commit |
+| else | the phase body is reverted and its number recorded here as a rejected lever; the knob and the note stay |
+| verification | full gate per phase (A/B, golden, ctest, `tools/ppl_check.py` where the arithmetic changes); spot A/B per sub-step |
+
+**Single build tree for harness and module.** Everything below is built and measured from
+`/work/ext-hip-0381` (Gufo **0.38.1**, extension API 0.3.58), i.e. the same source revision and the
+same compiler as the binary in `runtime/gufo`. Earlier campaigns measured the harness out of the
+0.36.0 tree; that A/B was flat (830.7 vs 830.5 prefill) but one tree removes the question.
+
+**Baseline measured 2026-11-30 20:23 UTC, GPU exclusive, medians of 3**
+(`tools/bench_report.py`, `--no-roofline`, `RelWithDebInfo`):
+
+| measurement | value | runs |
+| --- | --- | --- |
+| decode, depth 0, 16 steps | **26.71 tok/s** | 26.68 / 26.71 / 26.73 |
+| decode, depth 512 | **26.30 tok/s** | 26.29 / 26.30 / 26.31 |
+| decode, depth 2048 | **24.77 tok/s** | 24.76 / 24.77 / 24.79 |
+| decode, tg128 | **26.63 tok/s** | single median of 3 |
+| prefill, chunk 1024 | **842.93 tok/s** (3 381 rows, 4.011 s) | 844.83 / 842.72 / 842.93 |
+
+The prefill fixture `~/ling32-work/pp2048.txt` is the **3 381-row** one (the 830.7/830.5 A/B fixture),
+not the 2 420-row one the 862 tok/s figure was taken on; `--expect-prefill-rows 3381` pins it. For
+reference, the same tree measured 26.14 encode / 830.5 prefill on the 3 381-row fixture on 2026-11-30
+with llama-swap running, so this session's box reads ~1.5 % faster with the GPU to itself.
+
+**Correctness baseline at this commit** (the set every later phase diffs against):
+
+| check | result |
+| --- | --- |
+| `ctest -R '^ling3_air'` | **12/12 passed** (`ling3_air.vision` and `ling3_air.image_forward` skipped) |
+| golden set, 24 steps | **4/4 token-identical** (plain / arithmetic / tool-call / thinking-on) |
+| operator suite | **8 failures, all recorded**: `delta rule out` 5.9e-2, `delta rule state` 0.81, `router expert ids` 1, `router weight` 1.6e-2, `moe gather` 7.2e-2, `gemm Q8_0` 2.5e-2, `norm+quant values`/`scales bit-identical` (the intermittent pair) |
+
+The operator line has to be compiled with the translation units only — `src/hip/gemm_wmma.hip`,
+`wmma_iu8.hip` and `wmma_f16.hip` are include-only headers now, so `src/hip/*.hip` no longer builds:
+
+```sh
+hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
+  src/hip/kernels.hip src/hip/layers.hip src/hip/attention.hip src/hip/moe.hip \
+  src/hip/ops.hip src/hip/vision.hip -o /work/campaign/opgpu
+```
+
+---
+
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
 (harness median of 3) and **673.4 tok/s** live, with decode at **19.4–19.7 tok/s**. Every number in
 "measured" below was produced on this box with the commands in Appendix A; every "expected" is an
