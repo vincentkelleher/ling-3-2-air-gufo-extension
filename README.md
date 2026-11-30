@@ -62,16 +62,17 @@ at the bottom.
   restore, a two-turn continuation and two concurrent banks
   (`tools/check_http_restore.py --dump`), and a 32-step speculative loop reproduces
   plain greedy token for token with logits delta 0 (`tests/mtp_test.cpp`). It is
-  **off unless the server starts with `LING3_SPEC_DRAFTS=1`** because it measured
-  slower: acceptance is 8/182 drafts (4.4 %) over three 64-token greedy requests
-  (3/61, 1/62, 4/59) and decode is **7.1-7.3 tok/s against 19.8-19.9** without it.
-  Two defects behind that number are fixed — block 42's absorb matrices were
-  dequantised as Q8_0 although the file's only Q4_0 block is block 42, and the
-  block's own MLA cache was never warmed so a draft attended over zero rows — which
-  took the draft's mean KL to the trunk from 9.43 to 5.58 bits and the mean top-5
-  overlap from 0.75 to 1.25 of 5 (`LING3_MTP_PROBE=1` in `tests/mtp_test.cpp`), but
-  agreement is still 1/16 on the probe and 3/13 in the speculative loop, so the head
-  stays below the 60 % gate and speculation stays opt-in
+  **off unless the server starts with `LING3_SPEC_DRAFTS=1`** because exactness forces
+  one trunk pass per confirmed token: acceptance is 168/189 drafts (88.9 %) on the three
+  engine probes and 75/116 (64.7 %) over HTTP, and spec-on measures **23.8 tok/s against
+  24.1** without it - the 2/(2+draft) ceiling of a single-token verify, not a defect.
+  Three defects behind the old 4.4 % are fixed: block 42's absorb matrices were
+  dequantised as Q8_0 although the file's only Q4_0 block is block 42, the block's own MLA
+  cache was never warmed so a draft attended over zero rows, and the expert GEMV switch
+  had no `kQ4_0` case so block 42's routed FFN launched nothing and read stale scratch. A
+  float64 reference of one block-42 forward matches every stage
+  (`tools/mtp_reference.py`, `LING3_MTP_DUMP`), and the speculative step verifies through
+  the token path so every served token is plain decode's argmax by construction
   (`notes/optimization-plan.md` D4). Greedy only (temperature 0, no penalty,
   constraint or reasoning budget), K=1. `usage.draft_tokens` / `usage.draft_tokens_accepted` report the work
   and the server log carries `acceptance_pct`. See [docs/quality.md](docs/quality.md).
@@ -94,10 +95,10 @@ at the bottom.
 
 | case | engine | reference |
 | --- | --- | --- |
-| decode, short context | **19.87 tok/s** (median of 3 from `tools/bench_report.py`; 1.59x the reference, 39.9% of the 49.9 tok/s roofline) | llama.cpp CPU: 12.52 tok/s |
-| decode, tg128 | **19.85 tok/s** (39.8% of roofline, same bench run) | llama.cpp CPU: 12.52 tok/s |
+| decode, short context | **24.2 tok/s** (median from `tools/bench_report.py`; 1.93x the reference, 48.5 % of the 49.9 tok/s roofline; live serving reports 26.1) | llama.cpp CPU: 12.52 tok/s |
+| decode, tg128 | **24.1 tok/s** (48.4 % of roofline, same bench run) | llama.cpp CPU: 12.52 tok/s |
 | prefill, 104-token prompt | 12.52 tok/s sequential, **16.13 tok/s chunked (1.29x)** | llama.cpp CPU prompt eval: 24.20 tok/s |
-| prefill, pp2048 | **668.9 tok/s** (median of 3, 2 420 prefill rows, 1024-row passes; routed experts on the tiled 16x16x16 int8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0, chunkwise (UT-transform) KDA with chunk-batched conv/gate/norm epilogues, 64-query tiled MLA with 128-bit key staging, F32 and four-slice 128-row int8 GEMMs on by default, 10.66 % of the 6,277 tok/s roofline; live serving reports 673.4 on a 2 414-token prompt; the earlier per-row 29.5 tok/s and each step are in `IMPROVEMENTS.md`) | llama.cpp prompt eval: 24.20 tok/s |
+| prefill, pp2048 | **824 tok/s** (median of 3, 2 420 prefill rows, 1024-row passes; routed experts on the tiled 16x16x16 int8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0 with a canonical bucket order, chunkwise (UT-transform) KDA with chunk-batched conv/gate/norm epilogues, 64-query fp16 MLA with 128-bit key staging, pre-swizzled dense int8 tile and fp16 router/beta on by default, **13.1 %** of the 6,277 tok/s roofline; live serving reports 788.6 on a 2 414-token prompt; the step-by-step campaign is in `notes/optimization-plan.md` and `IMPROVEMENTS.md`) | llama.cpp prompt eval: 24.20 tok/s |
 
 `docs/performance.md` is the readable account behind these rows: how the two rooflines are derived,
 where the time goes by kernel, and the hypotheses that were closed by measurement (locality, dot4,

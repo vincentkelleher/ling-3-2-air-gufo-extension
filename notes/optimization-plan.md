@@ -1659,3 +1659,38 @@ loop is exact), so the runner's speculative bookkeeping is not yet proven throug
 and the verify path still pays the 155 MB snapshot pair plus two trunk re-feeds, which is why 89 %
 acceptance does not beat plain decode. Stage 3's cheap form was implemented, measured to break byte
 identity (loop diverges at token 25, max logit delta 30.5) and reverted.
+
+## Delivered: campaign summary (2026-11-30)
+
+| path | before this campaign | after |
+| --- | --- | --- |
+| prefill pp2048 (harness, chunk 1024) | 668.9 tok/s | **823.5-824.6** (median 824) |
+| prefill live, 2 414-token prompt | 673.4 | **788.6** |
+| decode depth 0/512/2048 (harness) | 18.2 / 17.95 / 17.25 | **24.1 / 23.4 / 22.3** |
+| decode live | 19.5 | **26.1** |
+| golden / ctest / restore gate | 4/4 / 12/12 / failing | 4/4 / 12/12 / **passing** |
+
+What moved the number, in order: the routed experts on the tiled IU8 matrix cores with every quant type
+(Q4_K/Q6_K/Q5_K/Q8_0, single launch per matrix, then the Q8_0/Q5_K stages, then the launch bound), the
+dense chunk GEMM (128-row tile, four-slice restructure, wide F32 tile, pre-swizzled Q8_0 tile, fp16
+router/beta, predicated tails), chunkwise KDA (UT transform) with chunk-batched conv/gate/norm
+epilogues, the tiled MLA (64-query block, 128-bit staging, fp16 operands), and the 512 -> 1024-row pass
+width. Each step is recorded above with its own A/B.
+
+What was measured and rejected (kept off, with numbers): host-loop grouped MoE (3.4x slower), chunk
+widths 32-256 (flat pre-tile; 2048 regressed), the 2D dense tile (0.45-1.21x per shape), the 256-row
+dense tile (neutral with tails on), the 32-row expert tile (spill-free, -4.9%: occupancy), the MoE
+epilogue fusion (-0.4%), HIP graphs on decode (<=0.2%) and prefill (0.00% host gap), 32-row KDA
+sub-chunks (overflow, 1.05x slower), and a Q6_K re-quantisation for decode (4x slower).
+
+Correctness work that the campaign surfaced: block 42's Q4_0 absorb dequantisation, its unwarmed MLA
+cache, the missing `kQ4_0` expert dispatch, the canonical MoE bucket order, and the NaN LDS residue in
+a partial KDA sub-chunk that made greedy decode depend on LDS leftovers from the previous block - the
+last one is what makes `check_http_restore.py` pass again.
+
+Open, recorded and not hidden: the 97 vs 64+33 prefill split is still not bit-equal (notes above); the
+component cache refuses some frontier captures (`byte_capacity`) on large prompts; MTP sits at its
+exact single-token-verify ceiling (0.94-0.95x) and stays opt-in; KDA is not fp16-representable as
+written (the e^+-80 range) and stays fp32 at 0.34 s. The plan's 1 000 tok/s target was not reached:
+the measured pass is 2.87 s at chunk 1024 and the remaining stages are each within ~1.5-2x of their
+own bounds, as recorded throughout this document.

@@ -1024,6 +1024,27 @@ rounds the per-expert loop into one launch per matrix — never made to work (`d
 would have to beat a 3.4x deficit, not a 1.3x one. Until then the honest number is ~29.5 tok/s at pp2420,
 independent of chunk width.
 
+## Performance campaign: prefill 29.5 -> 824 tok/s, decode 19.6 -> 24.2 (2026-11-30)
+
+Executed the plan in `notes/optimization-plan.md`. Prefill pp2048 (2 420 rows, chunk 1024) went from
+29.5 tok/s (the historical baseline) / 668.9 (the start of this campaign) to **823.5-824.6**, live
+**788.6** on a 2 414-token prompt; decode went from 18.2/17.95/17.25 to **24.1/23.4/22.3** at depth
+0/512/2048 (live 26.1). Golden 4/4, ctest 12/12 and `tools/check_http_restore.py` all pass.
+
+The levers that paid: routed experts on the tiled IU8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0 (single
+launch per matrix, Q6_K sub-block lane map, launch bound), the dense GEMM (128-row tile, four-slice
+restructure, pre-swizzled Q8_0 tile, fp16 router/beta, predicated tails), chunkwise KDA with
+chunk-batched epilogues, the tiled/fp16 MLA, and 512 -> 1024-row passes. Correctness fixes the
+campaign surfaced: block 42's Q4_0 absorb dequantisation, its unwarmed MLA cache, the missing
+`kQ4_0` expert dispatch, the canonical MoE bucket order, and a NaN LDS residue in a partial KDA
+sub-chunk that made greedy decode depend on the previous block's LDS (it now reproduces across
+processes and the cache-restore gate passes).
+
+Rejected on measurement, with numbers, in the plan: 2D/256-row dense tiles, the 32-row expert tile
+(-4.9%), MoE epilogue fusion (-0.4%), HIP graphs (<=0.2% decode, 0.00% prefill), 32-row KDA
+sub-chunks, and a Q6_K decode re-quantisation (4x slower). Open: the 97 vs 64+33 split, cache
+`byte_capacity` capture refusals on large prompts, MTP at its 0.94-0.95x ceiling, KDA staying fp32.
+
 ## Serving correctness: reasoning split, EOS stop, live "Paris" (2026-11-28)
 
 Three defects made the endpoint return reasoning-laden or unterminated answers.
