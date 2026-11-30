@@ -8,7 +8,7 @@ where an item does not pass, it says so.
 
 | item | value |
 | --- | --- |
-| Gufo | 0.36.0, extension API `0.3.42`, no changes to the installed tree |
+| Gufo | 0.38.1 (`512920a`), extension API `0.3.58`, no changes to the installed tree; the campaign measurements above were taken on 0.36.0, and the paired A/B on 0.38.1 shows no change (`notes/build.md`) |
 | extension | `ling3_air` 0.1.0, this repository |
 | model | `bartowski/Ling-3.2-air-GGUF` @ `2073edb5da4296cb37b334584b858aa6141e352f`, pinned with sizes and SHA-256 in `models.lock.json`; `gufo model verify` reports ok |
 | reference | llama.cpp @ `e95426f`, CPU build under `/work/llama-cpu` (prompt eval 24.20 tok/s, decode 12.52 tok/s on this box) |

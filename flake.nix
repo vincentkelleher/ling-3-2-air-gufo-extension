@@ -1,8 +1,9 @@
 {
   description = "Ling 3.2 Air text model for Gufo";
 
-  # Gufo v0.36.0, the release this extension targets (extension API 0.3.x).
-  inputs.gufo.url = "github:gufo-org/gufo/4a7d8c6d178fc6979e5ae38c07b40e1fe89dd1ce";
+  # Gufo v0.38.1, the current release (extension API 0.3.x). The extension also
+  # builds against 0.36.0; 0.38.1 is what the deployed runtime runs.
+  inputs.gufo.url = "github:gufo-org/gufo/512920a9d4ea7146b1ef498c976cca7a38a57836";
 
   outputs = { self, gufo }: {
     # A Gufo with this extension compiled in. Development builds use the pinned

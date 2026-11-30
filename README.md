@@ -10,7 +10,7 @@ at the bottom.
 
 ## What works
 
-- **Module build for Gufo 0.36.0** (extension API 0.3.x): `gufo extension
+- **Module build for Gufo 0.38.1** (extension API 0.3.x): `gufo extension
   install ./ling32-air-gufo --yes`, then `gufo diagnose --section extensions`
   lists the provider `ling3-air`.
 - **Pinned weights**: `models.lock.json` pins the revision, sizes and SHA-256 of
@@ -126,6 +126,12 @@ campaign that closed the gap is `notes/optimization-plan.md`: 30+ measured chang
 an A/B, including the ones that did not pay. Medians of three runs move by up to ~5 % between
 invocations on this box, so the numbers are quoted as ranges rather than single samples.
 
+The deployed runtime moved from Gufo 0.36.0 to **0.38.1** (extension API 0.3.58) on 2026-11-30.
+The extension compiles unchanged against it and a paired A/B on the same fixture measures the
+same speed - prefill 830.7 against 830.5 tok/s, decode 26.14 against 26.15 at depth 0 and
+25.74 against 25.77 at depth 512 (3 381 prefill rows, chunk 1024, medians of 3-6, GPU
+exclusive, interleaved); `ctest -R '^ling3_air'` is 12/12 on both. Details in `notes/build.md`.
+
 ## What does not work yet
 
 - **Decode is single-request**: `DecodeBatch` is the host's per-request loop and
@@ -189,7 +195,7 @@ notes/               engine-plan (status + verification log), benchmarks, prefil
 ## Building and testing
 
 See [notes/build.md](notes/build.md) for the exact commands (Nix devshell in a container
-with the GPU, a Gufo 0.36.0 checkout, the module build, install and `diagnose`).
+with the GPU, a Gufo 0.38.1 checkout, the module build, install and `diagnose`).
 
 `ctest -R '^ling3_air'` runs 12 tests and all pass: probe, config/weights mapping,
 tokenizer, chat template, dequantization/dot against Gufo's reference, image
