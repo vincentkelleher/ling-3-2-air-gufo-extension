@@ -56,8 +56,11 @@ at the bottom.
   not collected, and speculation stays greedy-only, so a sampled request never
   speculates.
 - **MTP speculative decoding in the serving path, opt-in**: block 42 drafts one
-  token from the base model's final hidden state, one chunked pass verifies
-  `{current, draft}`, and the runner re-feeds exactly the accepted prefix. Output is
+  token from the base model's final hidden state, the step then feeds `current`
+  through the ordinary token path and accepts the draft iff that pass's argmax
+  equals it. No checkpoint, restore or re-feed happens in the step: the 2-row
+  chunked verify was removed because it is not state-equivalent to two token
+  passes, so every served token is plain decode's argmax by construction. Output is
   unchanged: spec-off and spec-on completions are byte-identical through cache
   restore, a two-turn continuation and two concurrent banks
   (`tools/check_http_restore.py --dump`), and a 32-step speculative loop reproduces
@@ -91,7 +94,7 @@ at the bottom.
   install exposed a stride bug (projected rows are 2560 wide; the driver walked them by
   the 576-row count), fixed and guarded in `GenerateWithImages`.
 
-## Measured performance (2026-11-27)
+## Measured performance (campaign of 2026-11-29/30; the 2026-11-27 baseline is in `IMPROVEMENTS.md`)
 
 | case | engine | reference |
 | --- | --- | --- |
@@ -99,11 +102,11 @@ at the bottom.
 | decode, tg128 | **24.1 tok/s** (48.4 % of roofline, same bench run) | llama.cpp CPU: 12.52 tok/s |
 | prefill, 104-token prompt | 12.52 tok/s sequential, **16.13 tok/s chunked (1.29x)** | llama.cpp CPU prompt eval: 24.20 tok/s |
 | prefill, pp2048 | **862 tok/s** (median of 3, 2 420 prefill rows, 1024-row passes; routed experts on the tiled 16x16x16 int8 matrix cores for Q4_K/Q6_K/Q5_K/Q8_0 with a canonical bucket order, chunkwise (UT-transform) KDA with chunk-batched conv/gate/norm epilogues, 64-query fp16 MLA with 128-bit key staging, pre-swizzled dense int8 tile and fp16 router/beta on by default, **13.7 %** of the 6,277 tok/s roofline; live serving reports 823.3 on a 2 414-token prompt; the step-by-step campaign is in `notes/optimization-plan.md` and `IMPROVEMENTS.md`) | llama.cpp prompt eval: 24.20 tok/s |
+| weight load | 2.1 s warm, 35.9 s cold | llama.cpp mmap: 1.58 s |
 
 `docs/performance.md` is the readable account behind these rows: how the two rooflines are derived,
 where the time goes by kernel, and the hypotheses that were closed by measurement (locality, dot4,
 tiling, load width, occupancy, and fewer bytes per token).
-| weight load | 2.1 s warm, 35.9 s cold | llama.cpp mmap: 1.58 s |
 
 Machine ceilings measured in-repo (`tools/bandwidth_probe.hip`,
 `tools/roofline.py`): **237 GB/s** read bandwidth, one decode step reads

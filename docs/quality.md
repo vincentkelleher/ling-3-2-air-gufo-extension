@@ -244,9 +244,11 @@ computed in double precision.
 `DecodeStep` returns two selections when all of these hold: the server was started with
 `LING3_SPEC_DRAFTS=1`, the request is an unmodified argmax (temperature 0, no penalty,
 constraint or reasoning budget), the token budget is at least two, and the trunk's final
-hidden is valid. It drafts one token with block 42, verifies `{current, draft}` in one
-chunked trunk pass, restores, and re-feeds exactly the accepted prefix with
-`ForwardToken`, so the retained state comes only from the token path.
+hidden is valid. It drafts one token with block 42, then feeds `current` through
+`ForwardToken` and accepts the draft iff that pass's argmax equals it. There is no
+checkpoint, restore or re-feed in the step: the 2-row chunked verify was removed
+because it is not state-equivalent to two token passes, so every retained token and
+every bit of state comes only from the token path.
 `draft_tokens`, `draft_tokens_accepted`, `draft_rounds` and `acceptance_pct` come from the
 host's normal generation metrics; the runner adds `[runner] spec step ...` under
 `LING3_RUNNER_TRACE`. Speculation is off by default because it measured slower.

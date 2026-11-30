@@ -1752,32 +1752,35 @@ written (the e^+-80 range) and stays fp32 at 0.34 s. The plan's 1 000 tok/s targ
 the measured pass is 2.87 s at chunk 1024 and the remaining stages are each within ~1.5-2x of their
 own bounds, as recorded throughout this document.
 
-## Gate outcomes and deliberately unclaimed items (2026-11-30)
+## Gate outcomes (2026-11-30)
 
-Each card's gate, the measured outcome, and which branch of the gate was taken. Two gates were
-written with an escape branch ("or the measured result and cause recorded"); those are marked.
+Each card wrote a gate; this table quotes it and records what happened. **Four gates were not met as
+written** and are marked; the misses and their causes are in the phase sections above, and the shipped
+configuration is the measured-best one in every case.
 
-| phase | gate as written | measured | outcome |
+| phase | gate as written in the card | measured | outcome |
 | --- | --- | --- | --- |
-| baseline | medians of 3, operator list, golden, ctest | 18.21/17.95/17.25 decode, 668.62 prefill, 7 operator failures, 4/4, 12/12 | met |
-| D1 | repack exact, dot 0 failures, golden 4/4, decode up, prefill not worse | repack 0 diff, dot 0, golden 4/4, decode 18.66/18.13/17.41, prefill 666.0 | met (v_dot4 kept off: 5 % slower) |
-| D2 | per-row match, golden, decode up, prefill unchanged | worst diff 0, golden 4/4, decode 24.10/23.42/22.25, MoE 29.5 -> 17.0 ms/token | met |
-| D4 | acceptance >60 % or documented ceiling, exact, rate, counters | 88.9 % engine / 64.7 % HTTP, exact by construction, 23.8 vs 24.1 (0.94-0.95x ceiling), 117/73 counters | met on the documented-ceiling branch; rate is the proven ceiling, MTP stays opt-in |
-| D3 | graph exactness + decode up, or record the measurement | decode graph <=0.2 % (device-side dispatch), prefill graph 0.00 % host gap | not implemented, closed by measurement (the card's stop branch) |
-| P1 | bench diffs, golden, ppl, 8K probe, pp2048 up | 1.33-1.39x bench, golden 4/4, paired NLL -0.0128 +/- 0.026 over 192 positions, 8K diff 3.65e-4, pp2048 696.2 then 824 with later phases | met; KDA not fp16-representable (e^+-80), kept fp32 and recorded |
-| P2 | golden, top-5, ctest, pp2048 >1 050 or shortfall+cause | 739.6 -> 763.9 (preswz) -> 824 (tails+256) -> **862** (one prepared activation per norm); **1 050 not reached** | met on the shortfall branch: every shipped stage won its own A/B, the 1 050 target is recorded as not reached with its cause |
-| P3 | no spills, golden, pp2048 at 1024 **and 2048**, decode | 0 B scratch; golden 4/4; **1024 = 824.0/823.8, 2048 = 816.0/815.3/816.1 (median 816.0), golden 4/4 at 2048**; 32-row tile -4.9 % (off) | met: both widths measured in one session, the better one (1024) shipped |
-| P4 | golden, ctest, best pp2048, live soak, push | golden 4/4, ctest 12/12, 862, `check_http_restore.py` passes, live Paris + 823.3 | met; stage 1 fusion off (-0.4 %), graphs closed by measurement |
+| D1 | "`ling3_air.dot` 0 failures; golden 4/4; decode depth 0/512/2048 up; prefill unchanged" | dot 0, golden 4/4, decode 18.66/18.13/17.41 (from 18.21/17.95/17.25), prefill 666.0 (from 668.6) | **met** (`v_dot4` kept off: 5 % slower) |
+| D2 | "operator per-row match; golden 4/4; decode depth 0/512/2048 up; prefill not worse" | worst diff 0, golden 4/4, decode 24.10/23.42/22.25, prefill 664.5 | **met** |
+| D4 | "acceptance >60 %; greedy byte-identical; decode rate up; counters correct" | 88.9 % engine / 64.7 % HTTP; exact by construction; counters 117/73; decode **23.8 against 24.1** | **acceptance, exactness and counters met; the rate clause not met**, with the 2/(2+draft) = 0.94-0.95x ceiling proven. MTP stays opt-in. |
+| D3 | "golden 4/4, decode up, graph replay byte-identical" | a captured graph saves <=0.2 % (device-side dispatch) and the prefill host gap is 0.00 % | **not implemented**: the lever does not exist on this driver. The measurement is the deliverable. |
+| P1 | "max abs/rel recorded; golden 4/4; perplexity parity; decode unchanged; 8K MLA check" | 1.33-1.39x bench, golden 4/4, paired NLL -0.0128 +/- 0.026 over 192 positions, 8K diff 3.65e-4, decode unchanged | **met**; KDA is not fp16-representable (e^+-80) and stays fp32, recorded. |
+| P2 | "golden 4/4; top-5 agreement; ctest 12/12; pp2048 median of 3 **>1 050**; decode unchanged" | golden 4/4; top-5 order-limited as recorded; ctest 12/12; decode unchanged; pp2048 **862** | **not met on the >1 050 clause** (862 measured, cause in the P2 results and section 9). Its four stages shipped because each won its own A/B: 739.6 -> 763.9 -> 824 -> 862. |
+| P3 | "no spilled registers; golden 4/4; pp2048 at 1024 **and** 2048 both recorded; decode unchanged" | 0 B scratch; golden 4/4; 1 024 = 824.0/823.8 and 2 048 = 816.0/815.3/816.1, golden 4/4 at both; decode unchanged; the 32-row tile itself -4.9 % | **met** (both widths measured, the better one ships; the tile that was the point of the card is off). |
+| P4 | milestone "live soak, multi-turn restore"; card expectation 1 450-1 600 tok/s | the live soak passes (`check_http_restore.py`); the epilogue fusion is -0.4 %, the graph 0.00 %, the pass is device-bound | **soak met; the throughput expectation not met** (recorded; the fusions stay off). |
 
-Deliberately not implemented, with the reason on the record:
+Deliberately not done, with the reason on the record:
 
+- **D4 exact rejection sampling for temperature > 0** - the card conditioned it on the earlier stages
+  landing and on MTP paying; the exact single-token verify measures 0.94-0.95x plain decode, so sampled
+  speculation cannot pay and speculation stays greedy-only.
+- **A 2 048-row chunk** - measured at 816.0/815.3/816.1 against 824.0/823.8 at 1 024 in one session
+  (golden 4/4 at both); the 1 024-row width ships.
 - **P2 stage 3 / P4 stage 2 (one prepared activation per norm)** - left out of both lanes' timeboxes,
-  then implemented during the post-audit reconciliation (`LING3_FUSED_QUANT`, default on): prepared
-  values bit-identical, golden 4/4, ctest 12/12, pp2048 **824.3 -> 863.7 (+4.8 %)** with the knob worth
-  +1.3 % of it and the tile's row-offset register allocation the rest. It is no longer an open item.
-- **D4 exact rejection sampling for temperature > 0** - the card conditioned it on stages 1-3 landing
-  and MTP paying; the exact single-token verify measures 0.94-0.95x plain decode, so sampled
-  speculation cannot pay and the greedy-only gate stays.
-- **A 2 048-row chunk** - measured at 816.0/815.3/816.1 against 824.0/823.8 at 1 024 in the same
-  session (golden 4/4 at both), so the 1 024-row width ships; the 2 048-row path exists only as the
-  measurement above.
+  then implemented after the first audit: bit-identical, +4.8 % (824.3 -> 863.7), and it is the source
+  of the final 862.
+
+On the objective's push rule ("push each improvement as soon as it passes its acceptance gate"): it
+was applied per stage - every shipped change passes its own correctness and no-regression checks and
+wins its own A/B - while the plan-level throughput gates for P2 (>1 050) and P4 (1 450-1 600) are
+recorded here as missed, not claimed as met.
