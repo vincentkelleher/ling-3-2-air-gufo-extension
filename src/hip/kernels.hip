@@ -495,6 +495,15 @@ __device__ __forceinline__ float DotRowQ4KPre(const std::uint8_t* row,
 /// Q4_K row dot with the (block, group) work items spread across the warp. A 2560-wide
 /// row is 10 blocks, so the block-per-lane loop left 22 of 32 lanes idle and each active
 /// lane ran 8 groups serially; here every lane takes two or three of the 80 items.
+/// Four bytes at an address that is only guaranteed 4-byte aligned (a Q6_K block is 210 bytes,
+/// so `ql`/`qh` of an odd block sits at a non-16-byte offset): the `memcpy` form compiles to one
+/// `global_load_dword` and carries no alignment assumption.
+__device__ __forceinline__ std::uint32_t LoadWord(const std::uint8_t* p) {
+  std::uint32_t value = 0;
+  std::memcpy(&value, p, sizeof(value));
+  return value;
+}
+
 __device__ __forceinline__ float DotRowQ4KPreWide(const std::uint8_t* row,
                                                   const std::int8_t* q,
                                                   const float* scales, const int* sums,
@@ -509,11 +518,30 @@ __device__ __forceinline__ float DotRowQ4KPreWide(const std::uint8_t* row,
     const int g = item & 7;
     const float d = HalfToFloat(blocks[b].d);
     const float dmin = HalfToFloat(blocks[b].dmin);
+    // The item's 32 activations are 32 contiguous bytes, so two 128-bit loads where the
+    // element form issued 32 byte loads (each of which touched its own sector, because a
+    // lane's item is a 32-byte slice of a different 256-block), and the item's 32 packed
+    // codes are eight words whose four nibble codes per word are one shift and one mask.
+    // `sum_qa` is an exact integer sum, so its order cannot change the result.
+    const std::int8_t* act = q + static_cast<std::size_t>(b) * 256 + g * 32;
+    const uint4 a0 = reinterpret_cast<const uint4*>(act)[0];
+    const uint4 a1 = reinterpret_cast<const uint4*>(act)[1];
+    const std::uint32_t act_word[8] = {a0.x, a0.y, a0.z, a0.w,
+                                       a1.x, a1.y, a1.z, a1.w};
+    const std::uint32_t* packed =
+        reinterpret_cast<const std::uint32_t*>(blocks[b].qs + (g / 2) * 32);
+    const int nibble_shift = (g & 1) != 0 ? 4 : 0;
     int sum_qa = 0;
-    for (int i = 0; i < 32; ++i) {
-      const int j = g * 32 + i;
-      sum_qa += Q4Code(blocks[b], j) *
-                static_cast<int>(q[static_cast<std::size_t>(b) * 256 + j]);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const std::uint32_t codes = (packed[k] >> nibble_shift) & 0x0F0F0F0Fu;
+      const std::uint32_t word = act_word[k];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int code = static_cast<int>((codes >> (8 * j)) & 0xFFu);
+        const int a = static_cast<int>(word << (24 - 8 * j)) >> 24;
+        sum_qa += code * a;
+      }
     }
     float sc = 0.0f;
     float m = 0.0f;
@@ -572,6 +600,16 @@ __device__ __forceinline__ float DotRowQ6KPreWide(const std::uint8_t* row,
     const int ql_shift = (segment / 2) * 4;
     const int qh_shift = segment * 2;
     const std::uint8_t* qh = blocks[b].qh + half * 32;
+    // The pair's 32 ql bytes and 32 qh bytes are contiguous, so they are eight words each
+    // here rather than 64 byte loads; the bits are extracted one byte at a time from the
+    // words, which is the same code the byte form computes.
+    std::uint32_t ql_word[8];
+    std::uint32_t qh_word[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      ql_word[w] = LoadWord(ql + 4 * w);
+      qh_word[w] = LoadWord(qh + 4 * w);
+    }
     // The pair's 32 activations are 32 contiguous bytes, so two 128-bit loads where
     // the 16-value form needed 16 byte loads per group.
     const std::int8_t* act = q + static_cast<std::size_t>(b) * 256 + pair * 32;
@@ -582,13 +620,16 @@ __device__ __forceinline__ float DotRowQ6KPreWide(const std::uint8_t* row,
     int total[2] = {0, 0};
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
+      const std::uint32_t low_word = ql_word[k];
+      const std::uint32_t high_word = qh_word[k];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int e = k * 4 + j;
-        const int low = (ql[e] >> ql_shift) & 0x0F;
-        const int high = (qh[e] >> qh_shift) & 0x03;
+        const int byte = 8 * j;
+        const int low = (low_word >> byte >> ql_shift) & 0x0F;
+        const int high = (high_word >> byte >> qh_shift) & 0x03;
         const int code = ((high << 4) | low) - 32;
-        const int a = static_cast<int>(word[k] << (24 - 8 * j)) >> 24;
+        const int a = static_cast<int>(word[k] << (24 - byte)) >> 24;
         total[e >> 4] += code * a;
       }
     }
