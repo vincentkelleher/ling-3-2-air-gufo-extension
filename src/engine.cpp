@@ -1068,16 +1068,21 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   // asynchronously, resolved after the single stream sync) so optimisation work is
   // driven by where the time actually goes.
   const bool profile = std::getenv("LING3_PROFILE") != nullptr;
+  // Slots per layer: 0/1/2 bracket the attention, FFN and residue windows, 3/4/5 the KDA
+  // sub-stages, 6/7 the routed gather, 8 the router's own dot (so 1 -> 8 is norm + router dot and
+  // 8 -> 6 the select). Room to spare on purpose: adding a mark is a measurement change, not a
+  // layout change.
+  constexpr int kProfileSlots = 12;
   std::vector<hipEvent_t> profile_events;
   if (profile) {
-    profile_events.resize(static_cast<std::size_t>(c.n_layer) * 8, nullptr);
+    profile_events.resize(static_cast<std::size_t>(c.n_layer) * kProfileSlots, nullptr);
     for (auto& event : profile_events) {
       hipEventCreateWithFlags(&event, hipEventDefault);
     }
   }
   auto mark = [&](std::uint32_t layer, int slot) {
     if (profile) {
-      hipEventRecord(profile_events[static_cast<std::size_t>(layer) * 8 + slot], stream);
+      hipEventRecord(profile_events[static_cast<std::size_t>(layer) * kProfileSlots + slot], stream);
     }
   };
 
@@ -1495,6 +1500,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         hip::LaunchGemv(dev(layer.gate_inp), Storage(layer.gate_inp.type), c.n_expert,
                         n_embd, m.ffn_h, m.moe_logits, stream);
       }
+      mark(il, 8);
       hip::LaunchRouterSelect(m.moe_logits,
                               static_cast<const float*>(dev(layer.exp_probs_b)),
                               c.n_expert, c.n_group, c.n_group_used,
@@ -1536,6 +1542,12 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                        forced_ids.size() * sizeof(std::int32_t), hipMemcpyHostToDevice,
                        stream);
       }
+      // The ffn/moe window's own split: 1 -> 6 is the norm and the router, 6 -> 7 the routed
+      // gather (gate/up/down, the silu*mul epilogue, the pair quantisation and the combine),
+      // 7 -> 2 the shared expert or the dense FFN. Two extra event pairs per layer, so this is a
+      // profiling path (it perturbs the window it measures by a few percent, which is why the
+      // stage totals above stay the numbers to quote).
+      mark(il, 6);
       hip::LaunchMoeGather(dev(layer.gate_exps), Storage(layer.gate_exps.type),
                            dev(layer.up_exps), Storage(layer.up_exps.type),
                            dev(layer.down_exps), Storage(layer.down_exps.type),
@@ -1544,6 +1556,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                            m.expert_down, m.moe_q8, m.moe_scale, m.moe_sums, m.moe_x32,
                            m.moe_x32_scale, m.moe_pair32, m.moe_pair32_scale,
                            m.moe_pair_rint, m.moe_pair_rint_scale, stream);
+      mark(il, 7);
       if (il == 2) {
         dump_raw("/work/d2_after_gather.bin", m.x, n_embd);
       }
@@ -1656,27 +1669,53 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     double rest_ms = 0.0;
     float elapsed = 0.0f;
     double ffn_ms = 0.0;
+    double moe_router_ms = 0.0;   // 1 -> 6: norm, the router's dot and its select
+    double moe_norm_ms = 0.0;     // 1 -> 8: just the norm and the router's dot
+    double moe_gather_ms = 0.0;
     double proj_ms = 0.0;
     double conv_ms = 0.0;
     double delta_ms = 0.0;
     double out_ms = 0.0;
     for (std::uint32_t il = 0; il < c.n_layer; ++il) {
-      hipEventElapsedTime(&elapsed, profile_events[il * 8], profile_events[il * 8 + 1]);
+      hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots],
+                          profile_events[il * kProfileSlots + 1]);
       attention_ms += elapsed;
-      hipEventElapsedTime(&elapsed, profile_events[il * 8 + 1], profile_events[il * 8 + 2]);
+      hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 1],
+                          profile_events[il * kProfileSlots + 2]);
       ffn_ms += elapsed;
-      const hipEvent_t next = il + 1 < c.n_layer ? profile_events[(il + 1) * 8]
-                                                 : profile_events[il * 8 + 2];
-      hipEventElapsedTime(&elapsed, profile_events[il * 8 + 2], next);
+      if (il >= c.n_dense_lead) {
+        // Marks 6 and 7 exist only on the MoE blocks of this loop, so a dense block would read the
+        // previous layer's timestamps -- accumulate them only where they were recorded
+        // (`n_dense_lead` is the trunk's dense prefix).
+        float part = 0.0f;
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 1],
+                            profile_events[il * kProfileSlots + 8]);
+        moe_router_ms += part;
+        moe_norm_ms += part;
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 8],
+                            profile_events[il * kProfileSlots + 6]);
+        moe_router_ms += part;  // 8 -> 6 is the router's select
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 6],
+                            profile_events[il * kProfileSlots + 7]);
+        moe_gather_ms += part;
+      }
+      const hipEvent_t next = il + 1 < c.n_layer
+                                  ? profile_events[(il + 1) * kProfileSlots]
+                                  : profile_events[il * kProfileSlots + 2];
+      hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 2], next);
       rest_ms += elapsed;
       if (c.IsKda(il)) {
-        hipEventElapsedTime(&elapsed, profile_events[il * 8], profile_events[il * 8 + 3]);
+        hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots],
+                            profile_events[il * kProfileSlots + 3]);
         proj_ms += elapsed;
-        hipEventElapsedTime(&elapsed, profile_events[il * 8 + 3], profile_events[il * 8 + 4]);
+        hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 3],
+                            profile_events[il * kProfileSlots + 4]);
         conv_ms += elapsed;
-        hipEventElapsedTime(&elapsed, profile_events[il * 8 + 4], profile_events[il * 8 + 5]);
+        hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 4],
+                            profile_events[il * kProfileSlots + 5]);
         delta_ms += elapsed;
-        hipEventElapsedTime(&elapsed, profile_events[il * 8 + 5], profile_events[il * 8 + 1]);
+        hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 5],
+                            profile_events[il * kProfileSlots + 1]);
         out_ms += elapsed;
       }
     }
@@ -1684,6 +1723,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     static double attention_total = 0.0;
     static double rest_total = 0.0;
     static double ffn_total = 0.0;
+    static double moe_router_total = 0.0;
+    static double moe_norm_total = 0.0;
+    static double moe_gather_total = 0.0;
     static double proj_total = 0.0;
     static double conv_total = 0.0;
     static double delta_total = 0.0;
@@ -1692,6 +1734,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     attention_total += attention_ms;
     rest_total += rest_ms;
     ffn_total += ffn_ms;
+    moe_router_total += moe_router_ms;
+    moe_norm_total += moe_norm_ms;
+    moe_gather_total += moe_gather_ms;
     proj_total += proj_ms;
     conv_total += conv_ms;
     delta_total += delta_ms;
@@ -1706,6 +1751,14 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                    delta_total / tokens_profiled, out_total / tokens_profiled,
                    ffn_total / tokens_profiled, rest_total / tokens_profiled,
                    (attention_total + ffn_total + rest_total) / tokens_profiled);
+      std::fprintf(stderr,
+                   "profile-moe: %ld tokens, norm+router dot %.2f, router select %.2f, "
+                   "routed gather %.2f, shared/dense %.2f ms/token\n",
+                   tokens_profiled, moe_norm_total / tokens_profiled,
+                   (moe_router_total - moe_norm_total) / tokens_profiled,
+                   moe_gather_total / tokens_profiled,
+                   (ffn_total - moe_router_total - moe_gather_total) /
+                       tokens_profiled);
     }
     for (auto& event : profile_events) {
       hipEventDestroy(event);

@@ -143,17 +143,41 @@ the first steps), so only the counts are used here:
 | `GemvExpertsQ4KPreSlotWideKernel` | 27 | routed `down` where it is Q4_K |
 | `GemvExpertsQ6KPreWideKernel` | 19 | routed `down`, Q6_K |
 
-Two structural levers for the 98.8 GB/s routed stage were built, measured and **rejected**:
+Three levers aimed at the routed stage's 98.8 GB/s were built, measured and **rejected** -- the last
+row is the one that says why all three were aimed at the wrong kernel:
 
 | lever | what it did | decode A/B (depth 0/512/2048) | verdict |
 | --- | --- | --- | --- |
 | compacted routed-expert grid (`LING3_MOE_ACTIVE`) | the grouped GEMV launched `min(experts, pairs)` blocks over a device-built list of selected experts instead of one block per table expert (512 -> 8 at top-8) | +0.35 / -0.25 / +0.27 %, +1.27 % at depth 8192 (2/3 wins) | **neutral, reverted.** Decode does not use the grouped GEMV at all (`LaunchMoeGather`, one warp per (slot, row) over the 8 selected slots), and on the grouped path the empty blocks cost nothing measurable -- a block that exits at its first instruction is not the stage's cost |
 | rows per warp in the prepared Q4_K expert dot (`LING3_EXPERT_ROWS`) | 2 and 4 output rows per warp sharing the activation item's two 128-bit loads, its scale and its integer sum -- QFN's own `rows_per_wave` map, in our kernel | 2 rows: **-0.67 / -0.14 / -1.40 %** (0/3, 1/3, 0/3 wins); 4 rows: **-0.95 / -0.54 / -0.57 %** (0/3, 1/3, 1/3) | **lost, reverted** (kernel and knob). The dot is not latency-bound on the weight stream, so a second independent stream per lane does not pay for the extra accumulator set and the doubled inner loop |
 
-What that leaves as the next lever on the same stage, not yet measured: `DotRowQ4KPreWide` still forms
-its integer dot with **scalar byte multiplies** (32 `code * a` products per item, `#pragma unroll`ed),
-where QFN's `mmvq` uses `ggml_hip_dp4a` on the same two `int` words. If the stage is instruction-bound
-rather than bandwidth-bound -- which is what the two rejections above imply -- that is where it is.
+| four integer products per instruction in the prepared Q4_K expert dot (`LING3_EXPERT_DOT4`) | `v_dot4_i32_i8` on the same two words the element loop reads, replacing 32 `code * a` products per item -- QFN's `ggml_hip_dp4a`, which this repo already had as `VDot4I32I8` | -0.46 / +0.29 / +0.04 %, -0.37 % at depth 8192 (1/3, 2/3, 2/3, 1/3) | **neutral, reverted**; bit-identical (0 of 157 184 logits differ, tokens identical), so the arithmetic is safe and the instruction count was simply not the limit |
+
+#### Where the ffn/moe stage's 15.2 ms actually goes (2026-12-01)
+
+The three rejections above only make sense once the stage is measured from the inside, so
+`LING3_PROFILE=1` now also brackets the pieces of the decode MoE window (marks 6/7 around the routed
+gather, 8 after the router's dot and before its select):
+
+| part of the ffn/moe window | ms/token (depth 0) | bytes/token | achieved |
+| --- | --- | --- | --- |
+| norm + router dot | 2.01 | 210 MB (F32 router) | ~105 GB/s |
+| **router select** | **2.25** | ~40 KB | **not bandwidth: 56 us per launch for 39 launches** |
+| **routed gather** (gate/up/down, silu*mul, pair quantise, combine) | **8.60** | 1 516 MB | **176 GB/s (74 % of roofline)** |
+| shared expert + dense FFN | 2.41 | 351 MB | 146 GB/s |
+| window total | 15.27 | | 113 GB/s |
+
+This is the correction the earlier per-stage table needed: the routed gather is at **176 GB/s**, not
+98.8 -- the stage number divided the whole window's bytes by the whole window's time. What is actually
+slow is (a) the router **select**, 2.25 ms/token on ~40 KB, i.e. 6.6 % of the step for no traffic at
+all, and (b) the router's own F32 dot at ~105 GB/s. The three rejected levers were all aimed at the
+gather, which was already the fastest part of the window.
+
+So the next levers, in measured order: **the router select** (same shape of defect P5 fixed in prefill,
+where `RouterKernel` went 104.6 -> 45.8 ms by moving its indices out of local memory), then the router
+dot's 105 GB/s, then the gather's remaining 1.36x to the roofline. The two extra event pairs cost a few
+percent of the window they measure (34.39 -> 34.15 ms/token for the same step, i.e. inside the session's
+noise), so the stage totals stay the numbers to quote and the split is a profiling aid.
 
 #### Gufo's native QFN kernels: what is there, what transfers (2026-12-01)
 
