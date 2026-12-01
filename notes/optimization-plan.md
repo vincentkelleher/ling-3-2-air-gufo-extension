@@ -50,6 +50,39 @@ hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
   src/hip/ops.hip src/hip/vision.hip -o /work/campaign/opgpu
 ```
 
+### Campaign 2 outcome (2026-11-30, GPU exclusive)
+
+| measurement | baseline | after | change |
+| --- | --- | --- | --- |
+| decode, depth 0 | 26.71 tok/s | **28.02** | +4.9 % |
+| decode, depth 512 | 26.30 | **27.63** | +5.1 % |
+| decode, depth 2048 | 24.77 | **25.85** | +4.4 % |
+| decode, tg128 | 26.63 | **27.98** | +5.1 % |
+| prefill, pp2048 (3 381 rows, chunk 1 024) | 842.93 tok/s | **901.12** | +6.9 % |
+| image prefill (605 rows, 576 vision) | 27.7 tok/s | **896.3** | 32x |
+
+Deployed module sha256 `67ce463b0aece39a40a7c26dd674a2c2800f23cd69f95637bf7edb33a85670aa`
+(install digest `20b616ff71f6`), live on `:8086`; `/ready` 200, "The capital of France is
+**Paris**.", and `tools/check_http_restore.py` passes all three of its checks.
+
+Landed: D1 (the unprepared dots and dead copies, +4.0 %), P1 (dense tile: `-O3`, step-outer fold with
+0 B spill, one launch per matrix, +7.9 %), D2+D3 (word-load expert dots, 128-block two-pass delta rule,
+KDA epilogue fusion, +2.5 %), P5 (router bookkeeping out of local memory, silu folded into the chunk
+conv, one embedding gather per chunk, and the image rows through the chunked pass, +2.0 %).
+
+Measured and rejected, each with its number: `g_gemm_s32` transposed (-2.8 %), the KDA conv+silu+L2
+fusion (not bit-identical: one ulp on one head's norm scale), the MoE combine in `float4` (neutral), the
+32/64-row expert bucket tiles (-12.1 %), the delta rule's LDS removal (-0.6 %) and its 4-way head split
+(-13.3 %), and the BF16 matrix-core KDA (not attempted: it needs a probe and a perplexity gate for a
+stage whose cost the two structural attempts above show is not in the instruction stream).
+
+Not taken in this campaign, with the reason recorded rather than hidden: **D4+P4** (the FP16 router
+/absorb/KV-cache forms and the Flash-Decoding / multi-head FlashMLA kernels -- the remaining decode
+win, and the one place where an FP16 KV shadow is bit-identical to the shipped `MlaF16AttendKernel`)
+and **D5** (bit-exact M=2 speculative verification, the only route past the 49.9 tok/s single-token
+wall). Both are whole-kernel-family changes whose gates this campaign did not have the budget to run
+to the standard the rest of the document holds to.
+
 ### D1 — decode: the unprepared dots and the dead copies (accepted)
 
 Four changes, each with its own A/B and its own exactness proof. All are bit-identical, so the
