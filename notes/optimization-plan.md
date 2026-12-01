@@ -147,6 +147,29 @@ first token; the continuation diverges at a near-tie exactly as the recorded chu
 difference does for text). A pass that straddles two image spans keeps the per-row fallback, and so
 does one whose span end pushes it past one chunk.
 
+### P3 — the 32- and 64-row expert bucket tiles: measured, **-12.1 %**, not shipped
+
+The card's premise was that a bucket of ~50 rows pays four 16-row weight-tile stages where one 64-row
+tile would do, and that a *128-thread* 32- or 64-row tile (unlike the 256-thread/16 KB version this
+plan already rejected) would keep its occupancy. Built, measured, and it does not:
+
+| configuration | pp2048 | vs the shipped 16-row tile |
+| --- | --- | --- |
+| shipped: 64 columns x 16 rows, 4 warps, 16 KB | **881.5 tok/s** | — |
+| three bands: 64x16 / 32x32 (8 KB) / 16x64 (4 KB), all 4 warps | **774.7 tok/s** | **-12.1 %**, 0/3 runs |
+
+All three instantiations compile to 0-60 B of scratch and 4-16 KB of LDS, so the loss is not a spill:
+it is the same effect the earlier campaign measured twice -- a bucket's stage is bound by how many
+independent staged tiles a CU keeps in flight, and a taller tile does fewer, larger stages for the
+same warp count, so halving the staged bytes costs more than it saves. The tiered dispatch is
+therefore gone from the tree rather than left behind a knob, and the routed stage stays at its
+measured ~1.08 s of a 3.87 s pass with the 16-row tile.
+
+One methodological note for the next attempt: the numbers above were taken while the wider tiers
+still had a staging bug (their values did not match the narrow tile, which the chunked-path logits
+comparison caught), and they are still the right measurement -- a slower schedule is slower whatever
+it computes. The bug is what stopped the integration, not the timing.
+
 ---
 
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
