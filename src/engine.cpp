@@ -329,6 +329,10 @@ struct Engine::Impl {
   /// `LING3_DELTA_WIDE=0` returns the decode delta rule to the per-head kernel (32 blocks of
   /// 128 threads, four state passes) instead of the 128-block two-pass form.
   bool delta_wide{true};
+  /// `LING3_KDA_FUSE=0` restores the separate norm / gate-multiply / quantise launches of the KDA
+  /// output gate's epilogue in the token path (one launch instead of three, and the g_a
+  /// projection moves ahead of the delta rule so its result is ready for it).
+  bool kda_epi_fuse{true};
   /// `LING3_DOT4_DENSE`: use the repacked tensors and the `v_dot4` prepared dot. Off reads
   /// the GGUF mapping through `GemvPreparedKernel<kQ8_0>`, which produces the same numbers.
   bool dot4_dense{false};
@@ -746,6 +750,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (const char* knob = std::getenv("LING3_DELTA_WIDE")) {
     m.delta_wide = std::atoi(knob) != 0;
   }
+  if (const char* knob = std::getenv("LING3_KDA_FUSE")) {
+    m.kda_epi_fuse = std::atoi(knob) != 0;
+  }
   if (m.expert_q8_prep) {
     m.moe_x32 = m.act_values;
     m.moe_x32_scale = m.act_scales32;
@@ -1157,9 +1164,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         dump_at("/work/p_vproj_%u.bin", m.v, kda_inner, position);
       }
       mark(il, 3);
+      const bool conv_debug =
+          il == 0 && std::getenv("LING3_DUMP") != nullptr;
       hip::LaunchConv1dStep(m.q, static_cast<const float*>(dev(layer.kda_conv_q)),
                             m.conv_state[il], kda_inner, 0, m.cq, stream,
-                            (il == 0 && std::getenv("LING3_DUMP") != nullptr) ? m.kernel_debug : nullptr);
+                            conv_debug ? m.kernel_debug : nullptr);
       if (il == 0) {
         dump_at("/work/p_convq_%u.bin", m.kernel_debug, 32, position);
       }
@@ -1182,7 +1191,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       hip::LaunchSilu(m.ck, m.ck, kda_inner, stream);
       hip::LaunchConv1dStep(m.v, static_cast<const float*>(dev(layer.kda_conv_v)),
                             m.conv_state[il], kda_inner, 2, m.cv, stream,
-                            (il == 0 && std::getenv("LING3_DUMP") != nullptr) ? m.kernel_debug : nullptr);
+                            conv_debug ? m.kernel_debug : nullptr);
       if (il == 0) {
         dump_at("/work/p_convv_%u.bin", m.kernel_debug, 32, position);
       }
@@ -1215,6 +1224,17 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         dump_at("/work/p_kn_%u.bin", m.kn, kda_inner, position);
         dump_at("/work/p_gate_%u.bin", m.kda_gate, kda_inner, position);
         dump_at("/work/p_beta_%u.bin", m.beta, heads, position);
+      }
+      // The output gate's projection reads only this layer's normalised input, so it runs here,
+      // before the delta rule, which lets the norm/gate/quantise epilogue below be one launch.
+      if (m.kda_epi_fuse) {
+        if (Storage(layer.kda_g_a.type) == hip::kQ8_0) {
+          m.DenseQ8Gemv(layer.kda_g_a, kda_inner, n_embd, m.act_values, m.act_scales32,
+                        m.gate_pre, stream);
+        } else {
+          hip::LaunchGemv(dev(layer.kda_g_a), Storage(layer.kda_g_a.type), kda_inner,
+                          n_embd, m.h, m.gate_pre, stream);
+        }
       }
       // `cq` is free after the L2 normalisation; the delta step reads `kn`
       // while writing, so it needs a different buffer.
@@ -1262,6 +1282,23 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                 heads * kda_dim * kda_dim, position);
       }
       mark(il, 5);
+      if (m.kda_epi_fuse) {
+        if (Storage(layer.kda_out.type) == hip::kQ8_0) {
+          hip::LaunchRmsNormMulSigmoidQuant32(m.cq,
+                                             static_cast<const float*>(dev(layer.kda_o_norm)),
+                                             m.gate_pre, m.qn, m.act_values,
+                                             m.act_scales32, heads, kda_dim, eps, stream);
+          m.DenseQ8Gemv(layer.kda_out, n_embd, kda_inner, m.act_values, m.act_scales32,
+                        m.attn_out, stream);
+        } else {
+          hip::LaunchRmsNormMulSigmoidQuant32(m.cq,
+                                             static_cast<const float*>(dev(layer.kda_o_norm)),
+                                             m.gate_pre, m.qn, m.act_values,
+                                             m.act_scales32, heads, kda_dim, eps, stream);
+          hip::LaunchGemv(dev(layer.kda_out), Storage(layer.kda_out.type), n_embd,
+                          kda_inner, m.qn, m.attn_out, stream);
+        }
+      } else {
       hip::LaunchRmsNorm(m.cq, static_cast<const float*>(dev(layer.kda_o_norm)), m.qn,
                          heads, kda_dim, eps, stream);
       if (il == 0) {
@@ -1292,6 +1329,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       } else {
         hip::LaunchGemv(dev(layer.kda_out), Storage(layer.kda_out.type), n_embd,
                         kda_inner, m.qn, m.attn_out, stream);
+      }
       }
       if (il == 0) {
         dump_raw("/work/d0_onorm_gated.bin", m.qn, kda_inner);

@@ -2298,6 +2298,66 @@ __global__ void RmsNormQuant32Kernel(const float* x, std::size_t x_stride,
   }
 }
 
+/// `RmsNormKernel`, `MulSigmoidKernel` and `QuantizeActivations32Kernel` over one `[rows][cols]`
+/// buffer in one launch: the KDA output gate's whole epilogue, where `cols` is one head's 128
+/// channels and `rows` the head count. The norm keeps `RmsNormKernel`'s reduction (128 threads
+/// stride by 1, the same shuffle tree, the warps summed in order), the gate multiply is
+/// `MulSigmoidKernel`'s `v * 1/(1+expf(-gate))`, and each 32-value group is quantised exactly as
+/// `QuantizeActivations32Kernel` does (amax over the group -- a maximum, so a tree and a serial
+/// scan agree -- `amax / 127`, `__float2int_rn(v * (1/scale))` with the same clamp). `y` is the
+/// gated value the output projection's float path reads, and the 16 KB never leaves registers.
+__global__ void RmsNormMulSigmoidQuant32Kernel(const float* x, const float* weight,
+                                               const float* gate, float* y,
+                                               signed char* values, float* scales,
+                                               int rows, int cols, float eps) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const float* source = x + static_cast<std::size_t>(row) * cols;
+  float* target = y + static_cast<std::size_t>(row) * cols;
+  __shared__ float warp_sums[32];
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    sum += source[i] * source[i];
+  }
+  sum = WarpSum(sum);
+  if ((threadIdx.x & 31) == 0) {
+    warp_sums[threadIdx.x >> 5] = sum;
+  }
+  __syncthreads();
+  float total = 0.0f;
+  for (int w = 0; w < static_cast<int>((blockDim.x + 31) / 32); ++w) {
+    total += warp_sums[w];
+  }
+  const float scale = rsqrtf(total / static_cast<float>(cols) + eps);
+  // `gate` is the flat [rows][cols] gate projection, i.e. this row's slice starts at
+  // row * cols -- not at 0, which is what the first version read for every head.
+  const float* const gate_row = gate + static_cast<std::size_t>(row) * cols;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    const float normalized = source[i] * scale * weight[i];
+    target[i] = normalized * (1.0f / (1.0f + expf(-gate_row[i])));
+  }
+  __syncthreads();
+  // One warp per 32-value group: the group's maximum is a warp reduction and lane `j` owns the
+  // group's value `j`, so the codes and the scale are the shipped quantiser's.
+  const int groups = cols / 32;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  for (int b = warp; b < groups; b += static_cast<int>(blockDim.x / 32)) {
+    const int index = b * 32 + lane;
+    const float value = target[index];
+    const float block_amax = WarpMax(fabsf(value));
+    const float group_scale = block_amax > 0.0f ? block_amax / 127.0f : 1.0f;
+    int a = __float2int_rn(value * (1.0f / group_scale));
+    a = a > 127 ? 127 : (a < -127 ? -127 : a);
+    values[static_cast<std::size_t>(row) * cols + index] = static_cast<signed char>(a);
+    if (lane == 0) {
+      scales[static_cast<std::size_t>(row) * groups + b] = group_scale;
+    }
+  }
+}
+
 __global__ void SiluKernel(const float* x, float* y, std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -3573,6 +3633,16 @@ void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight
   RmsNormKernel<<<static_cast<int>(rows), kThreads, 0, stream>>>(
       x, x_stride, weight, y, y_stride, static_cast<int>(rows), static_cast<int>(cols),
       eps);
+}
+
+void LaunchRmsNormMulSigmoidQuant32(const float* x, const float* weight, const float* gate,
+                                    float* y, signed char* values, float* scales,
+                                    std::size_t rows, std::size_t cols, float eps,
+                                    hipStream_t stream) {
+  RmsNormMulSigmoidQuant32Kernel<<<static_cast<int>(rows), static_cast<int>(cols), 0,
+                                   stream>>>(x, weight, gate, y, values, scales,
+                                             static_cast<int>(rows),
+                                             static_cast<int>(cols), eps);
 }
 
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream) {
