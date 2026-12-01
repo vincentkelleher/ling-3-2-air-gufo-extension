@@ -87,6 +87,26 @@ tokens even though it does not move the 4-step probe's logits, and the change is
 left behind a knob. That is the sharpest evidence in this campaign for why the gate is golden and not
 "logits look identical": the lever is real and worth 2.4 %, and it still does not qualify.
 
+**Fresh decode stage profile on the campaign-2 tree** (`LING3_PROFILE=1`, 32 tokens; the
+pre-campaign column is the D1-era table above):
+
+| stage (ms/token) | pre-campaign | campaign 2 |
+| --- | --- | --- |
+| attention, total | 20.15 | **18.49** |
+| - KDA projections | 5.95 | 5.60 |
+| - conv + gate | 3.85 | 5.44 |
+| - delta rule | 2.97 | **2.28** |
+| - norm / out proj / kda_out | 4.60 | 2.45 |
+| ffn / MoE | 28.98 | **14.77** |
+| other | 0.40 | 0.48 |
+| **total** | 49.52 | **33.74** |
+
+At 33.74 ms/token the step moves 4.75 GB at **141 GB/s, 59 % of the 237 GB/s roofline**, and the
+remaining gap is now in one place: `ffn/moe` spends 14.77 ms on ~1.52 GB (**103 GB/s**), against the
+190-218 GB/s the same class of kernel sustains in the prefill route. That is where a next decode
+campaign should start -- more parallel work per warp on the 2 560-wide matrices, since the lane
+starvation of the 768-wide ones was already fixed.
+
 **D5 baseline re-measured on the campaign-2 tree** (so the next owner starts from a known state):
 `ling3_air_mtp_test` is **0 failures**, its speculative loop accepts **16 of 16** drafts and reproduces
 plain decode exactly, and the engine probe accepts 4 of 5. The cost is the whole problem: that loop
