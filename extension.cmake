@@ -52,13 +52,20 @@ gufo_extension_target(
 )
 if(TARGET gufo_ling3_air_hip)
   target_include_directories(gufo_ling3_air_hip PUBLIC ${GUFO_EXTENSION_BUILD_ROOT})
+  # -O3 for the device code. The build type is RelWithDebInfo (-O2), and the tiled GEMM's
+  # register allocation is sensitive to it: at -O2 `GemmVwmmaTileKernel<Q8_0>` spends 256
+  # VGPRs and spills 108 B per lane, which is the whole dense prefill stage's cost. The
+  # standalone benches are built with hipcc -O3 and do not spill, so the flag is what makes
+  # the engine compile the kernel the bench measured. No -ffast-math: every kernel's arithmetic
+  # order is a correctness requirement here.
   gufo_extension_hip_sources(gufo_ling3_air_hip SOURCES
     src/hip/kernels.hip
     src/hip/layers.hip
     src/hip/attention.hip
     src/hip/moe.hip
     src/hip/ops.hip
-    src/hip/vision.hip)
+    src/hip/vision.hip
+    OPTIONS -O3)
 endif()
 
 # A replacement module can be loaded into a Gufo binary with an older Ling

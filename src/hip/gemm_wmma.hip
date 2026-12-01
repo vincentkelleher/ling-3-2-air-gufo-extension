@@ -459,7 +459,7 @@ __global__ void GemmTile2dKernel(const std::uint8_t* weights, float* y, int rows
 //                  spills 172 bytes and hides them. Asking for eight blocks per CU
 //                  falls back to the 192/588 allocation.
 constexpr int kGemm128Groups = 2;          // 16-column groups per block
-constexpr int kGemm128WarpsPerGroup = 2;   // warps per group: half the slices each
+constexpr int kGemm128WarpsPerGroup = 4;   // warps per group: two slices each
 constexpr int kGemm128Passes = 1;
 constexpr int kGemm128RowTiles = 8;        // 16-row slices per tile -> 128 rows
 constexpr int kGemm128MinBlocks = 4;
@@ -472,7 +472,7 @@ constexpr int kGemm128MinBlocks = 4;
 // tile's traffic. Half the threads so the register budget per lane is halved, so the
 // launch-bounds hint asks for two blocks per CU instead of four.
 constexpr int kGemm256Groups = 2;          // 16-column groups per block
-constexpr int kGemm256WarpsPerGroup = 4;   // warps per group: four slices each
+constexpr int kGemm256WarpsPerGroup = 8;   // warps per group: two slices each
 constexpr int kGemm256Passes = 1;
 constexpr int kGemm256RowTiles = 16;       // 16-row slices per tile -> 256 rows
 constexpr int kGemm256MinBlocks = 2;
@@ -549,6 +549,8 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
     // behind each of its D elements. A tail slice clamps into the prepared buffer
     // and its results are not stored.
     const std::uint8_t* a_rows[kSlicesPerWarp];
+    // The prepared-buffer row behind each of this lane's D elements, clamped for a tail tile.
+    int act_index[kSlicesPerWarp][8];
 #pragma unroll
     for (int mt = 0; mt < kSlicesPerWarp; ++mt) {
       const int token = m0 + kTileRows * (slice0 + mt) + act_row;
@@ -556,6 +558,11 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
                    static_cast<std::size_t>(prepared_row +
                                             (token < batch ? token : batch - 1)) *
                        kPreparedCols;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int t = m0 + kTileRows * (slice0 + mt) + 8 * half_row + j;
+        act_index[mt][j] = prepared_row + (t < batch ? t : batch - 1);
+      }
     }
 
     float accf[kSlicesPerWarp][8];
@@ -595,81 +602,91 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
         }
       }
 
+      // Step outer, slice inner. The step is one 16-code mma for Q6_K and a *pair* of them
+      // for the storages whose group is 32 codes, so the weight fragment and its scale are
+      // loaded once per step and reused by every slice of the tile. The (slice, step) order
+      // this replaces reloaded the same fragment four times and kept a `prev` accumulator per
+      // slice, which is what pushed the kernel to 256 VGPRs with 108 B of spill; here each
+      // slice accumulates its pair in place, and with two slices per warp the tile compiles to
+      // 255 VGPRs with no scratch at all (measured from the built module's metadata).
+      constexpr int kStep = kPairFold ? 2 : 1;
+      float act_scale[kSlicesPerWarp][8];
+      if constexpr (QT != kQ8_0) {
 #pragma unroll
-      for (int mt = 0; mt < kSlicesPerWarp; ++mt) {
-        const int slice = slice0 + mt;
-        float act_scale[8];
-        if constexpr (QT != kQ8_0) {
+        for (int mt = 0; mt < kSlicesPerWarp; ++mt) {
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
-            const int token = m0 + kTileRows * slice + 8 * half_row + j;
-            const int index =
-                prepared_row + (token < batch ? token : batch - 1);
-            act_scale[j] = g_gemm_s[static_cast<std::size_t>(index) * scale_stride + b];
+            act_scale[mt][j] =
+                g_gemm_s[static_cast<std::size_t>(act_index[mt][j]) * scale_stride + b];
           }
         }
-        v8i prev = zero;
+      }
 #pragma unroll
-        for (int t = 0; t < 16; ++t) {
-          uint4 bfrag;
+      for (int t = 0; t < 16; t += kStep) {
+        uint4 bfrag0;
+        if constexpr (kPreswz) {
+          bfrag0 = *reinterpret_cast<const uint4*>(read_codes + 256 * b + 16 * t);
+        } else {
+          bfrag0 = *reinterpret_cast<const uint4*>(
+              lds + w_tile_row * kTileDwords + 4 * (t ^ (w_tile_row & 7)));
+        }
+        uint4 bfrag1 = make_uint4(0, 0, 0, 0);
+        if constexpr (kPairFold) {
           if constexpr (kPreswz) {
-            bfrag = *reinterpret_cast<const uint4*>(read_codes + 256 * b + 16 * t);
+            bfrag1 = *reinterpret_cast<const uint4*>(read_codes + 256 * b + 16 * (t + 1));
           } else {
-            bfrag = *reinterpret_cast<const uint4*>(
-                lds + w_tile_row * kTileDwords + 4 * (t ^ (w_tile_row & 7)));
+            bfrag1 = *reinterpret_cast<const uint4*>(
+                lds + w_tile_row * kTileDwords + 4 * ((t + 1) ^ (w_tile_row & 7)));
           }
-          float weight_scale = 0.0f;
-          float weight_bias = 0.0f;
-          if constexpr (QT == kQ6K) {
-            weight_scale = block_scale * static_cast<float>(
-                                            reinterpret_cast<const std::int8_t*>(
-                                                reinterpret_cast<const BlockQ6K*>(block)
-                                                    ->scales)[t]);
-          } else if constexpr (QT == kQ8_0) {
-            if ((t & 1) == 0) {
+        }
+        // The weight scale of the step, which both mma of a pair share: a Q8_0 block is 32
+        // codes, a K-quant group is 32 codes, and a Q6_K group is the 16 codes of one mma.
+        float weight_scale = 0.0f;
+        float weight_bias = 0.0f;
+        if constexpr (QT == kQ6K) {
+          weight_scale = block_scale * static_cast<float>(
+                                          reinterpret_cast<const std::int8_t*>(
+                                              reinterpret_cast<const BlockQ6K*>(block)
+                                                  ->scales)[t]);
+        } else if constexpr (QT == kQ8_0) {
+          if constexpr (kPreswz) {
+            weight_scale = HalfToFloat(read_scales[8 * b + (t >> 1)]);
+          } else {
+            weight_scale =
+                HalfToFloat((reinterpret_cast<const BlockQ8_0*>(block) + (t >> 1))->d);
+          }
 #pragma unroll
-              for (int j = 0; j < 8; ++j) {
-                const int token = m0 + kTileRows * slice + 8 * half_row + j;
-                const int index =
-                    prepared_row + (token < batch ? token : batch - 1);
-                act_scale[j] =
-                    g_gemm_s32[static_cast<std::size_t>(index) * group_stride +
-                               8 * b + (t >> 1)];
-              }
+          for (int mt = 0; mt < kSlicesPerWarp; ++mt) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              act_scale[mt][j] = g_gemm_s32[static_cast<std::size_t>(act_index[mt][j]) *
+                                                group_stride +
+                                            8 * b + (t >> 1)];
             }
-            if constexpr (kPreswz) {
-              weight_scale = HalfToFloat(read_scales[8 * b + (t >> 1)]);
-            } else {
-              weight_scale =
-                  HalfToFloat((reinterpret_cast<const BlockQ8_0*>(block) + (t >> 1))->d);
-            }
-          } else {
-            float sc = 0.0f;
-            float m = 0.0f;
-            Q4ScaleMin(t >> 1,
-                       QT == kQ4K ? reinterpret_cast<const BlockQ4K*>(block)->scales
-                                  : reinterpret_cast<const BlockQ5K*>(block)->scales,
-                       sc, m);
-            weight_scale = block_scale * sc;
-            weight_bias = block_min * m;
           }
-          const uint4 afrag =
+        } else {
+          float sc = 0.0f;
+          float m = 0.0f;
+          Q4ScaleMin(t >> 1,
+                     QT == kQ4K ? reinterpret_cast<const BlockQ4K*>(block)->scales
+                                : reinterpret_cast<const BlockQ5K*>(block)->scales,
+                     sc, m);
+          weight_scale = block_scale * sc;
+          weight_bias = block_min * m;
+        }
+        const int group_id = (QT == kQ6K) ? t : (t >> 1);
+#pragma unroll
+        for (int mt = 0; mt < kSlicesPerWarp; ++mt) {
+          const uint4 afrag0 =
               *reinterpret_cast<const uint4*>(a_rows[mt] + 256 * b + 16 * t);
-          v8i acc;
+          v8i acc = MmaIu8(afrag0, bfrag0, zero);
           if constexpr (kPairFold) {
-            acc = MmaIu8(afrag, bfrag, (t & 1) != 0 ? prev : zero);
-            prev = acc;
-          } else {
-            acc = MmaIu8(afrag, bfrag, zero);
+            const uint4 afrag1 =
+                *reinterpret_cast<const uint4*>(a_rows[mt] + 256 * b + 16 * (t + 1));
+            acc = MmaIu8(afrag1, bfrag1, acc);
           }
-          if constexpr (kPairFold) {
-            if ((t & 1) == 0) continue;
-          }
-          const int group_id = (QT == kQ6K) ? t : (t >> 1);
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
-            const int token = m0 + kTileRows * slice + 8 * half_row + j;
-            const int index = prepared_row + (token < batch ? token : batch - 1);
             if constexpr (QT == kQ8_0) {
               // Same association as `DotRow<kQ8_0>`, `GemmWideQ8_0Kernel` and
               // `GemvPreparedKernel<kQ8_0>`: the two scales pair before the integer sum
@@ -678,17 +695,18 @@ __global__ void __launch_bounds__(kWarpsPerGroup * kGroups * 32, kMinBlocks)
               // group's term moved by up to an ulp and a row's value depended on which
               // path took it (`tests/operator_gpu_test.cpp`, the Q8_0 fold ladder). The
               // fused multiply keeps this at the old instruction count.
-              accf[mt][j] =
-                  fmaf(weight_scale * act_scale[j], static_cast<float>(acc[j]), accf[mt][j]);
+              accf[mt][j] = fmaf(weight_scale * act_scale[mt][j],
+                                 static_cast<float>(acc[j]), accf[mt][j]);
             } else {
               float value = weight_scale * static_cast<float>(acc[j]);
               if constexpr (kMinTerm) {
                 value -= weight_bias * static_cast<float>(
-                                            g_gemm_sum[static_cast<std::size_t>(index) *
+                                            g_gemm_sum[static_cast<std::size_t>(
+                                                           act_index[mt][j]) *
                                                            group_stride +
                                                        b * 8 + group_id]);
               }
-              accf[mt][j] = fmaf(value, act_scale[j], accf[mt][j]);
+              accf[mt][j] = fmaf(value, act_scale[mt][j], accf[mt][j]);
             }
           }
         }

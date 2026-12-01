@@ -1340,7 +1340,10 @@ __global__ void GroupedExpertGemvKernel(const std::uint8_t* weights,
 // switch between them can only reorder the float fold, not the integer sums.
 //   g_gemm_q     per-256 values (Q4_K/Q5_K/Q6_K) and per-32 values (Q8_0)
 //   g_gemm_s     one scale per 256-value block (K-quants)
-//   g_gemm_s32   one scale per 32 values (Q8_0)
+//   g_gemm_s32   one scale per 32 values (Q8_0). Row-major on purpose: a [group][row] layout
+//                measured 2.8 % slower in the tiled GEMM (notes/optimization-plan.md), because
+//                the warps of a block share a row window across many groups and the transposed
+//                layout gives each of them its own sector
 //   g_gemm_sum   one integer sum per 32-value group (Q4_K/Q5_K's dmin*m term)
 // kPreparedCols is the widest `cols` either tile handles. The buffers hold
 // kGemmPreparedRows rows -- a whole prefill chunk -- because a launcher may be handed a
@@ -3188,6 +3191,22 @@ bool LaunchGemmVwmma(const void* weights, StorageType type, std::size_t rows,
   return true;
 }
 
+/// One launch over a whole number of tiles: `grid.y` is the tile index, which the kernel
+/// already derives `m0` from, so the batch no longer has to be sliced on the host.
+template <int QT, bool kPreswz, int kGroups, int kWarpsPerGroup, int kPasses,
+          int kRowTiles, int kMinBlocks>
+void LaunchGemmVwmmaTileRowsGrid(const std::uint8_t* data, const std::int8_t* codes,
+                                 const std::uint16_t* scales, float* y, int rows, int cols,
+                                 int row_bytes, int batch, int y_stride, int act_row,
+                                 dim3 grid, hipStream_t stream) {
+  constexpr int kCols = kGroups * kTileRows;
+  constexpr int kThreads = kGroups * kWarpsPerGroup * 32;
+  GemmVwmmaTileKernel<QT, kPreswz, kGroups, kWarpsPerGroup, kPasses, kRowTiles,
+                      kMinBlocks>
+      <<<grid, kThreads, 0, stream>>>(data, codes, scales, y, rows, cols, row_bytes,
+                                      batch, y_stride, act_row);
+}
+
 template <int QT, bool kPreswz, int kGroups, int kWarpsPerGroup, int kPasses,
           int kRowTiles, int kMinBlocks>
 void LaunchGemmVwmmaTileRows(const std::uint8_t* data, const std::int8_t* codes,
@@ -3235,21 +3254,75 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
   const int x_int = static_cast<int>(x_stride);
   const int y_int = static_cast<int>(y_stride);
   std::size_t offset = 0;
-  for (; offset < batch; offset += kTileBatch) {
-    const std::size_t slice = batch - offset < kTileBatch ? batch - offset : kTileBatch;
-    // `tails` runs a short last tile through the tile itself: the kernel predicates its
-    // rows and its stores, so a partial tile clamps into the prepared buffer and drops the
-    // rows past `batch`. The alternative is the 32-row wide tile, which re-reads the same
-    // weights for those rows and pays the integer dot for them.
-    if (!tails && slice < kTileBatch) {
-      break;
+  // The tiles of a batch go into one launch: the kernel's `blockIdx.y` is the tile index
+  // (`m0 = blockIdx.y * kRows`), so a 1 024-row chunk is one grid of 4 or 8 tiles per matrix
+  // instead of that many launches with the batch sliced on the host. Every tile keeps its own
+  // activation window, so the values are the tile's own.
+  constexpr int kTileColsOut = kGroups * kTileRows;
+  const std::size_t full_tiles = batch / kTileBatch;
+  const std::size_t tiled_rows = full_tiles * kTileBatch;
+  if (full_tiles > 0) {
+    const bool use_prepared = prepared.prepared && type == kQ8_0;
+    const int act_row = use_prepared ? prepared.row : 0;
+    const int tiled = static_cast<int>(tiled_rows);
+    if (!use_prepared) {
+      if (type == kQ8_0) {
+        const dim3 quant_grid(static_cast<unsigned>((cols / 32 + 31) / 32),
+                              static_cast<unsigned>(tiled));
+        QuantizeGemmActivations32Kernel<<<quant_grid, 32, 0, stream>>>(x_block, tiled,
+                                                                      cols_int, x_int);
+      } else {
+        const dim3 quant_grid(static_cast<unsigned>((cols / 256 + 31) / 32),
+                              static_cast<unsigned>(tiled));
+        QuantizeGemmActivationsKernel<<<quant_grid, 32, 0, stream>>>(x_block, tiled,
+                                                                    cols_int, x_int);
+      }
     }
+    const dim3 grid(static_cast<unsigned>((rows_int + kTileColsOut - 1) / kTileColsOut),
+                    static_cast<unsigned>(full_tiles));
+    switch (type) {
+      case kQ4K:
+        LaunchGemmVwmmaTileRowsGrid<kQ4K, false, kGroups, kWarpsPerGroup, kPasses,
+                                    kRowTiles, kMinBlocks>(
+            data, nullptr, nullptr, y_block, rows_int, cols_int, row_bytes, tiled, y_int,
+            act_row, grid, stream);
+        break;
+      case kQ5K:
+        LaunchGemmVwmmaTileRowsGrid<kQ5K, false, kGroups, kWarpsPerGroup, kPasses,
+                                    kRowTiles, kMinBlocks>(
+            data, nullptr, nullptr, y_block, rows_int, cols_int, row_bytes, tiled, y_int,
+            act_row, grid, stream);
+        break;
+      case kQ6K:
+        LaunchGemmVwmmaTileRowsGrid<kQ6K, false, kGroups, kWarpsPerGroup, kPasses,
+                                    kRowTiles, kMinBlocks>(
+            data, nullptr, nullptr, y_block, rows_int, cols_int, row_bytes, tiled, y_int,
+            act_row, grid, stream);
+        break;
+      default:
+        if (preswz.codes != nullptr) {
+          LaunchGemmVwmmaTileRowsGrid<kQ8_0, true, kGroups, kWarpsPerGroup, kPasses,
+                                      kRowTiles, kMinBlocks>(
+              data, preswz.codes, preswz.scales, y_block, rows_int, cols_int, row_bytes,
+              tiled, y_int, act_row, grid, stream);
+        } else {
+          LaunchGemmVwmmaTileRowsGrid<kQ8_0, false, kGroups, kWarpsPerGroup, kPasses,
+                                      kRowTiles, kMinBlocks>(
+              data, nullptr, nullptr, y_block, rows_int, cols_int, row_bytes, tiled, y_int,
+              act_row, grid, stream);
+        }
+        break;
+    }
+    offset = tiled_rows;
+  }
+  // The under-one-tile remainder: `tails` runs it through the tile (the kernel predicates its
+  // rows and its stores, so a partial tile clamps into the prepared buffer and drops the rows
+  // past `batch`); otherwise it is the 32-row wide tile's, which re-reads the weights for
+  // those rows and pays the integer dot.
+  if (offset < batch && tails) {
+    const std::size_t slice = batch - offset;
     const float* x = x_block + offset * x_stride;
     float* y = y_block + offset * y_stride;
-    // Quantize the tile immediately before its GEMM: same-stream ordering makes the
-    // dependency hold without a synchronisation, and the quantiser is per row. A prepared
-    // Q8_0 slice is one the caller quantised for the whole norm, so the tile reads its own
-    // window of the buffer and quantises nothing.
     const int tile_rows = static_cast<int>(slice);
     const bool use_prepared = prepared.prepared && type == kQ8_0;
     int act_row = 0;
@@ -3303,8 +3376,8 @@ bool LaunchGemmVwmmaRows(const void* weights, StorageType type, std::size_t rows
     }
   }
   if (!tails && offset < batch) {
-    // Under one tile the 32-row wide tile is the better path, so the tail is the wide
-    // GEMM's (`LING3_GEMM_TAILS=0`), on the prepared window that starts at this offset.
+    // Under one tile the 32-row wide tile is the better path (`LING3_GEMM_TAILS=0`), on the
+    // prepared window that starts at this offset.
     PreparedActivations tail = prepared;
     tail.row = prepared.row + static_cast<int>(offset);
     LaunchGemmWide(weights, type, rows, cols, x_block + offset * x_stride, batch - offset,
