@@ -43,7 +43,7 @@ __global__ void Conv1dStepKernel(const float* x, const float* weight,
 // back (from `x`, or from the carried state for the first three rows of the chunk).
 __global__ void Conv1dRowsKernel(const float* x, const float* weight, float* state,
                                  float* out, int channels, int rows, int row_tile,
-                                 int x_stride, int y_stride, int slot) {
+                                 int x_stride, int y_stride, int slot, int silu) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int first = blockIdx.y * row_tile;
   if (c >= channels || first >= rows) {
@@ -68,7 +68,10 @@ __global__ void Conv1dRowsKernel(const float* x, const float* weight, float* sta
     sum += w[1] * s1;
     sum += w[2] * s2;
     sum += w[3] * v;
-    out[static_cast<std::size_t>(i) * y_stride + c] = sum;
+    // `LaunchSilu` over the chunk buffer in the same launch: the identical expression on the
+    // identical value, with the 16 KB per layer it used to re-read staying in a register.
+    out[static_cast<std::size_t>(i) * y_stride + c] =
+        silu != 0 ? sum / (1.0f + expf(-sum)) : sum;
     s0 = s1;
     s1 = s2;
     s2 = v;
@@ -616,7 +619,7 @@ void LaunchConv1dStep(const float* x, const float* weight, float* state,
 void LaunchConv1dRows(const float* x, const float* weight, float* state,
                       std::size_t channels, std::size_t rows, std::size_t x_stride,
                       std::size_t slot, float* out, std::size_t y_stride,
-                      hipStream_t stream) {
+                      hipStream_t stream, bool silu) {
   // Rows per block: enough tiles to fill the GPU on a chunk, and each tile re-reads only
   // the three rows the tile before it ended on.
   constexpr std::size_t kRowTile = 32;
@@ -625,7 +628,7 @@ void LaunchConv1dRows(const float* x, const float* weight, float* state,
   Conv1dRowsKernel<<<grid, kThreads, 0, stream>>>(
       x, weight, state, out, static_cast<int>(channels), static_cast<int>(rows),
       static_cast<int>(kRowTile), static_cast<int>(x_stride), static_cast<int>(y_stride),
-      static_cast<int>(slot));
+      static_cast<int>(slot), silu ? 1 : 0);
 }
 
 void LaunchL2Norm(const float* x, float* y, std::size_t heads,

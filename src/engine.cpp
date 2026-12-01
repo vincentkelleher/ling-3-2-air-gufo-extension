@@ -333,6 +333,11 @@ struct Engine::Impl {
   /// output gate's epilogue in the token path (one launch instead of three, and the g_a
   /// projection moves ahead of the delta rule so its result is ready for it).
   bool kda_epi_fuse{true};
+  /// `LING3_CONV_SILU=0` leaves the chunk conv kernel's output unactivated (the separate
+  /// `LaunchSilu` the chunk path used to run).
+  bool conv_silu{true};
+  /// `LING3_EMBED_ROWS=0` gathers a chunk's embeddings one launch per row again.
+  bool embed_rows{true};
   /// `LING3_DOT4_DENSE`: use the repacked tensors and the `v_dot4` prepared dot. Off reads
   /// the GGUF mapping through `GemvPreparedKernel<kQ8_0>`, which produces the same numbers.
   bool dot4_dense{false};
@@ -752,6 +757,12 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   }
   if (const char* knob = std::getenv("LING3_KDA_FUSE")) {
     m.kda_epi_fuse = std::atoi(knob) != 0;
+  }
+  if (const char* knob = std::getenv("LING3_CONV_SILU")) {
+    m.conv_silu = std::atoi(knob) != 0;
+  }
+  if (const char* knob = std::getenv("LING3_EMBED_ROWS")) {
+    m.embed_rows = std::atoi(knob) != 0;
   }
   if (m.expert_q8_prep) {
     m.moe_x32 = m.act_values;
@@ -1965,7 +1976,9 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
 
 bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                           std::uint32_t start_position,
-                          std::int32_t stop_after_block, std::string* error) {
+                          std::int32_t stop_after_block, std::string* error,
+                          const float* host_rows, std::size_t host_first,
+                          std::size_t host_count) {
   Impl& m = *impl_;
   const Ling3Config& c = m.config;
   const auto& weights = m.weights;
@@ -2120,11 +2133,37 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     }
   };
 
-  for (int i = 0; i < M; ++i) {
-    hip::LaunchEmbeddingRow(dev(weights.token_embd),
-                            RawType(weights.token_embd.type), c.n_vocab, n_embd,
-                            tokens[i], m.bx + static_cast<std::size_t>(i) * n_embd,
-                            stream);
+  if (m.embed_rows) {
+    // The kernel reads the ids on the device, and `tokens` is the caller's host array, so they are
+    // staged into the chunk's router workspace first (4 KB, and `LaunchRouterSelect` overwrites it
+    // later in every layer anyway). One 4 KB copy against 1 024 launches.
+    hipMemcpyAsync(m.brouter_ids, tokens, static_cast<std::size_t>(M) * sizeof(std::int32_t),
+                   hipMemcpyHostToDevice, stream);
+    hip::LaunchEmbeddingRows(dev(weights.token_embd), RawType(weights.token_embd.type),
+                             c.n_vocab, n_embd, m.brouter_ids, static_cast<std::size_t>(M),
+                             m.bx, n_embd, stream);
+  } else {
+    for (int i = 0; i < M; ++i) {
+      hip::LaunchEmbeddingRow(dev(weights.token_embd),
+                              RawType(weights.token_embd.type), c.n_vocab, n_embd,
+                              tokens[i], m.bx + static_cast<std::size_t>(i) * n_embd,
+                              stream);
+    }
+  }
+  // Vision rows: the tower's encodings take the place of the marker tokens' embeddings for the
+  // positions the caller names, so the whole prompt goes through the chunked pass. One copy into
+  // the chunk buffer, ordered against the gather above by the stream.
+  if (host_rows != nullptr && host_count > 0) {
+    if (host_first + host_count > static_cast<std::size_t>(M)) {
+      if (error != nullptr) *error = "engine: image rows fall outside the chunk";
+      return false;
+    }
+    if (hipMemcpyAsync(m.bx + host_first * n_embd, host_rows,
+                       host_count * n_embd * sizeof(float), hipMemcpyHostToDevice,
+                       stream) != hipSuccess) {
+      if (error != nullptr) *error = "engine: cannot upload the image rows";
+      return false;
+    }
   }
 
   for (std::uint32_t il = 0; il < c.n_layer; ++il) {
@@ -2178,16 +2217,18 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       const std::size_t rows = static_cast<std::size_t>(M);
       hip::LaunchConv1dRows(m.bq, static_cast<const float*>(dev(layer.kda_conv_q)),
                             m.conv_state[il], kda_inner, rows, kda_inner, 0, m.kchg_q,
-                            kda_inner, stream);
-      hip::LaunchSilu(m.kchg_q, m.kchg_q, rows * kda_inner, stream);
+                            kda_inner, stream, m.conv_silu);
       hip::LaunchConv1dRows(m.bk, static_cast<const float*>(dev(layer.kda_conv_k)),
                             m.conv_state[il], kda_inner, rows, kda_inner, 1, m.kchg_k,
-                            kda_inner, stream);
-      hip::LaunchSilu(m.kchg_k, m.kchg_k, rows * kda_inner, stream);
+                            kda_inner, stream, m.conv_silu);
       hip::LaunchConv1dRows(m.bv, static_cast<const float*>(dev(layer.kda_conv_v)),
                             m.conv_state[il], kda_inner, rows, kda_inner, 2, m.kchg_v,
-                            kda_inner, stream);
-      hip::LaunchSilu(m.kchg_v, m.kchg_v, rows * kda_inner, stream);
+                            kda_inner, stream, m.conv_silu);
+      if (!m.conv_silu) {
+        hip::LaunchSilu(m.kchg_q, m.kchg_q, rows * kda_inner, stream);
+        hip::LaunchSilu(m.kchg_k, m.kchg_k, rows * kda_inner, stream);
+        hip::LaunchSilu(m.kchg_v, m.kchg_v, rows * kda_inner, stream);
+      }
       hip::LaunchL2NormRows(m.kchg_q, m.kchg_q, heads, kda_dim, rows, kda_inner, eps,
                             stream);
       hip::LaunchL2NormRows(m.kchg_k, m.kchg_k, heads, kda_dim, rows, kda_inner, eps,

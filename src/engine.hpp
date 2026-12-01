@@ -67,10 +67,17 @@ class Engine {
   /// and shared expert are GEMMs over the chunk; KDA conv/delta, MLA attention and
   /// routed MoE stay per token. With `stop_after_block` set it stops after that
   /// block and leaves the chunk activations in the chunk buffer (for bisecting).
+  /// `host_rows`/`host_first`/`host_count` replace `host_count` rows of the chunk's gathered
+  /// embeddings with caller-provided ones (a vision tower's rows, whose positions are the image
+  /// markers): the pass is otherwise the same batched one, so an image prompt prefills at the
+  /// chunk rate instead of at decode speed.
   [[nodiscard]] bool PrefillChunk(const std::int32_t* tokens, std::size_t count,
                                   std::uint32_t start_position,
                                   std::int32_t stop_after_block,
-                                  std::string* error);
+                                  std::string* error,
+                                  const float* host_rows = nullptr,
+                                  std::size_t host_first = 0,
+                                  std::size_t host_count = 0);
 
   /// Copies `rows` rows of the chunk activation buffer out (debug/bisect).
   void ReadChunkActivations(std::size_t rows, float* host_rows);

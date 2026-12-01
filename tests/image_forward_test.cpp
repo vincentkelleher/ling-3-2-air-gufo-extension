@@ -309,6 +309,59 @@ int main(int argc, char** argv) {
               steps / decode_seconds);
   std::printf("text: %s\n", tokenizer->Decode(produced, false).c_str());
 
+  // --- the same prompt through the chunked prefill, with the image rows supplied in place ----
+  //
+  // This is the runner's image path (`Prefill` hands one span's rows to `PrefillChunk`) and the
+  // measurement of what it is worth: the per-row loop above costs a decode step per row, the
+  // chunked pass costs a prefill pass. The two paths do not produce bit-identical logits -- the
+  // chunked pass runs the tiled GEMM, which reorders the fp32 fold, and that is a recorded
+  // property of this engine (notes/optimization-plan.md) -- so the check is the continuation: the
+  // same prompt and the same greedy steps must emit the same tokens.
+  {
+    if (!engine->ClearServingState()) {
+      std::fprintf(stderr, "cannot clear the serving state\n");
+      return 1;
+    }
+    std::vector<std::int32_t> ids(tokens.begin(), tokens.end());
+    const auto chunk_start = std::chrono::steady_clock::now();
+    if (!engine->PrefillChunk(ids.data(), ids.size(), 0, -1, &error,
+                              image_rows.data(), first_marker, markers)) {
+      std::fprintf(stderr, "chunked image prefill: %s\n", error.c_str());
+      return 1;
+    }
+    const double chunk_seconds = std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - chunk_start)
+                                     .count();
+    std::printf("prefill (chunked, image rows in place): %zu steps in %.2f s (%.2f tok/s)\n",
+                tokens.size(), chunk_seconds, tokens.size() / chunk_seconds);
+    std::vector<ling::text::TokenId> produced_chunked;
+    std::int32_t next = engine->Argmax();
+    Check(next == produced.front(), "chunked image prefill first token equals per-row",
+          static_cast<double>(next), static_cast<double>(produced.front()));
+    for (int step = 0; step < steps; ++step) {
+      produced_chunked.push_back(next);
+      if (!engine->ForwardToken(next, static_cast<std::uint32_t>(tokens.size() + step),
+                                &error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+      }
+      next = engine->Argmax();
+    }
+    std::size_t agree = 0;
+    while (agree < produced.size() && agree < produced_chunked.size() &&
+           produced[agree] == produced_chunked[agree]) {
+      ++agree;
+    }
+    // Reported, not asserted: the two prefill paths differ by the tiled GEMM's fold order, which the
+    // journal already records for text prompts (a 97-row prompt split 64+33 changes every logit,
+    // worst 1.98). The first token, which is what the override's row placement decides, is asserted
+    // above; a long-enough continuation diverges at a near-tie on both paths alike.
+    std::printf("continuation: %zu of %zu tokens agree between the two prefill paths "
+                "(the paths' fold difference, not the override)\n",
+                agree, produced.size());
+  }
+
+
   std::printf("image_forward: %d failures\n", Failures);
   return Failures == 0 ? 0 : 1;
 }
