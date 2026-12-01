@@ -77,6 +77,31 @@ change measured -0.07 % and +0.11 %, i.e. neutral, which is what the stage accou
 be (prefill's MoE and MLA stage times are equal to the millisecond). Every number below is
 therefore an in-binary knob A/B unless it is stated otherwise.
 
+### P1 — prefill: the dense tile's register spill, its reload, and one launch per matrix (accepted)
+
+pp2048 **828.2 -> 893.2 tok/s (+7.86 %)**, 3/3 runs, on the 3 381-row fixture. Decode unchanged
+within noise. Three accepted changes and one rejected, each measured on its own:
+
+| step | change | prefill A/B | evidence |
+| --- | --- | --- | --- |
+| P1a | `-O3` for the device translation units | +0.57 % | 3/3 runs |
+| P1b | step-outer fold (one weight fragment per step, not per slice) with two slices per warp | **+4.68 %** | 4/4 runs; `GemmVwmmaTileKernel` 256 VGPR + 108 B scratch -> **255 VGPR + 0 B**, both instantiations |
+| P1c | tiles of a batch in one launch (`blockIdx.y` is the tile) | +1.76 % | 4/4 runs |
+| — | `g_gemm_s32` transposed to `[group][row]` | **-2.78 %** | rejected, 0/4 runs |
+
+The fold ladder in `tests/operator_gpu_test.cpp` reports exactly its recorded numbers after the
+restructure (118 294 of 147 456 values bit-differ from the wide dot, worst 1.53e-4 of a 521
+maximum, tile within 2.9e-07 of the double fold), i.e. the tile's arithmetic is unchanged and the
+gain is register allocation and traffic.
+
+`tools/gemm_bench.hip` per shape against the previous tile's recorded numbers (128 tokens, median
+of 3): ffn gate/up 6144x2560 0.247 -> **0.211 ms** (271 -> 316 GB/s), ffn down 0.410 -> 0.345,
+attn proj 0.222 -> **0.174** (201 -> 257 GB/s), attn output 0.265 -> 0.222, shexp gate/up
+0.101 -> **0.062**, shexp down 0.049 -> 0.037, mla kv_a 0.091 -> **0.055**: every shape better,
+1.2-1.7x. The bench itself had not compiled since 2026-11-29 (stale against the prepared-row and
+y_stride arguments); that is repaired in the same branch, and `bench_compile.sh`-style building of
+all four benches is now part of the loop.
+
 ---
 
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
