@@ -102,6 +102,30 @@ attn proj 0.222 -> **0.174** (201 -> 257 GB/s), attn output 0.265 -> 0.222, shex
 y_stride arguments); that is repaired in the same branch, and `bench_compile.sh`-style building of
 all four benches is now part of the loop.
 
+### D2 + D3 — decode: the routed dot's load shape, the delta rule, the KDA epilogue (accepted)
+
+Decode **27.28 -> 27.95 / 26.93 -> 27.60 / 25.28 -> 25.86 tok/s** (+2.46 / +2.49 / +2.29 %) at depth
+0/512/2048, 3/3 runs each. Prefill untouched: its stages measure the same to 0.1 %
+(`LING3_MOE_TIMING` 377.9/354.8/352.1/153.4 ms against 378.4/354.4/351.7/153.6; MLA 78.5 against
+78.9) and its kernel mix is unchanged; the branch's wall-clock prefill reading moves by ~1 %, which is
+the cross-binary placement artefact recorded under D1.
+
+| step | change | decode A/B | exactness |
+| --- | --- | --- | --- |
+| D3 | `DeltaRuleStepWideKernel`: 128 blocks (32 columns each) instead of 32, and two state passes instead of four | **+1.54 / +1.22 / +1.39 %** | 0 of 157 184 logits differ |
+| D2.1 | word loads in the Q4_K/Q6_K prepared expert dots | **+2.28 / +2.19 / +1.86 %** | 0 of 157 184 logits differ (cross-binary); Q4_K wide 71 -> 44 VGPR |
+| D2.3 | the KDA output gate's norm + sigmoid + quantise in one launch, with the g_a projection moved ahead of the delta rule | +0.38 / +0.38 / +0.43 % | operator check: 0 differing y, 0 codes, 0 scales |
+
+**Rejected: conv1d + silu + L2 norm as one kernel.** Worth five launches per KDA layer, and its conv
+output and state were bit-identical, but 128 of 512 normed values disagreed with the three-launch
+chain in the last digit (0.0762826279 against 0.0762826204, one ulp of that head's scale) and the
+token stream diverged from the first token. The cause of that one-head reduction difference was not
+localised, so the kernel was removed rather than guessed at.
+
+What the delta rule actually was: 2.97 ms per token for 73.4 MB of state, i.e. ~100 GB/s over six
+passes, with 32 blocks on 40 CUs. The two-pass 128-block form keeps the per-column serial sum and
+lands at 1.4 ms.
+
 ---
 
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
