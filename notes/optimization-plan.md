@@ -87,6 +87,14 @@ tokens even though it does not move the 4-step probe's logits, and the change is
 left behind a knob. That is the sharpest evidence in this campaign for why the gate is golden and not
 "logits look identical": the lever is real and worth 2.4 %, and it still does not qualify.
 
+**D5 baseline re-measured on the campaign-2 tree** (so the next owner starts from a known state):
+`ling3_air_mtp_test` is **0 failures**, its speculative loop accepts **16 of 16** drafts and reproduces
+plain decode exactly, and the engine probe accepts 4 of 5. The cost is the whole problem: that loop
+needs **2.92 s for 32 tokens (11 tok/s)** against 28 tok/s plain, because each step still takes the
+155 MB `SnapshotState`/`RestoreState` pair and two trunk re-feeds -- i.e. exactly the zero-copy
+rollback (MLA position decrement, double-buffered KDA state) and 2-token shared-weight GEMVs that the
+D5 card designs.
+
 Not taken in this campaign, with the reason recorded rather than hidden: **D4+P4** (the FP16 router
 /absorb/KV-cache forms and the Flash-Decoding / multi-head FlashMLA kernels -- the remaining decode
 win, and the one place where an FP16 KV shadow is bit-identical to the shipped `MlaF16AttendKernel`)
