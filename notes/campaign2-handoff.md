@@ -14,6 +14,56 @@ State when the campaign stopped: `master` at `f339a4e`, six phase branches pushe
 Closed: D1, P1, D2+D3, P5, plus P2 and P3 closed **by measurement** (their levers were built and lost:
 see the Campaign 2 records). Open: **D4+P4** and **D5**.
 
+## Session of 2026-12-01 (second campaign, measurement base first)
+
+`master` at `dc8a506`, pushed. Three commits on top of `95fdefb`:
+
+- **`4f9a889`** — the bytes report: `LING3_BYTES=1 ling3_air_config_test` sums the mapped
+  `Tensor::bytes` each tensor family reads (`LING3_BYTES_DEPTH` adds the KDA state and MLA cache),
+  `tools/bytes_per_token.py` joins that with `LING3_PROFILE`/`LING3_MOE_TIMING` into bytes/ms/GB/s per
+  family and marks the analysis' claims confirmed/contradicted, `tools/campaign2/profile_stages.sh`
+  takes the inputs, `tools/bytes_per_token_test.py` covers the parsers on the CPU.
+- **`cf5aeca`** — `tools/campaign2/matrix.sh` (the campaign-level arms in one command; depth 32768
+  behind `full` because the harness fills a depth one decode step per token, ~22 min per run),
+  `engine_wrap.sh` (honours `LING3_CONTEXT`, so depths above 4096 are not capped). Baseline below.
+- **`dc8a506`** — `LING3_PROFILE=1` also splits the decode ffn/moe window, and the three rejected
+  levers are recorded with their numbers.
+
+**The decode stage map changed the picture.** One token: 34.4 ms, 4.915 GB of weights (the analysis'
+4 753 MB is low; the difference is mostly the 117 MB of F32 absorb matrices).
+
+| part | ms/token | bytes | achieved |
+| --- | --- | --- | --- |
+| kda proj | 5.57 | 1 170 MB | **210 GB/s, 89 % — no headroom left** |
+| conv/gate | 5.50 | 799 MB | 144 GB/s |
+| delta rule | 2.22 | state x6 | 193 GB/s |
+| norm/out | 2.44 | 390 MB | 160 GB/s |
+| ffn/moe | 15.27 | | 113 GB/s |
+| — norm + router dot | 2.01 | 210 MB | ~105 GB/s |
+| — **router select** | **2.25** | ~40 KB | **no traffic at all: 56 us x 39 launches** |
+| — routed gather | 8.60 | 1 516 MB | **176 GB/s, 74 %** |
+| — shared expert + dense FFN | 2.41 | 351 MB | 146 GB/s |
+| mla attention | 2.70 | 326 MB | 121 GB/s |
+
+So the routed gather was never at 98.8 GB/s — that number divided the whole window's bytes by the
+whole window's time. The three levers aimed at it (compacted expert grid, rows per warp, `v_dot4_i32_i8`)
+all measured neutral-to-negative and are reverted with their numbers in `notes/optimization-plan.md`.
+**The next levers, in measured order: the router select (2.25 ms for no traffic — the same defect P5
+fixed in prefill), the router dot (105 GB/s), then the gather's remaining 1.36x.**
+
+Matrix baseline on `dc8a506`'s parent tree (`4f9a889`, forward_test sha256 `11c2c21a…`), GPU exclusive:
+pp512 874.2, pp2048 910.2, pp4096 919.8, pp8192 909.2 tok/s; decode 28.38 / 28.02 / 26.14 / 21.40 at
+depth 0/512/2048/8192; TG128 28.36, TG256 28.31; MTP 16/16 drafts accepted, 2.85 s per 32 tokens.
+
+**Pending here:** depth 32768 in the matrix (`matrix.sh base full`, ~45 min) and the prefill-side
+QFN comparison (recorded as unavailable in comparable form: the only same-box QFN numbers are the
+Swift-1.5/Qwen3.8 service that shares this GPU, on a different checkpoint).
+
+**Box state:** llama-swap's router is up on :8080 (pid 179947; it reloads its model on the next
+request — I stopped its container for the exclusive window and `podman stop`ped it, which llama-swap
+restarts on demand). The GPU is free: GTT 10 GB of 124 GB used. `llama-swap.service` is not a unit in
+this user's systemd scope, so `systemctl` cannot manage it; the process is the handle.
+
 ## What to do first
 
 1. Rebuild the loop: `tools/campaign2/README.md` lists every wrapper and the paths it assumes. The two
