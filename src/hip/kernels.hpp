@@ -315,6 +315,14 @@ void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight
                        float eps, hipStream_t stream);
 
 /// y = x * sigmoid(x)
+/// `LaunchRmsNorm` + `LaunchMulSigmoid` + `LaunchQuantizeActivations32` over `[rows][cols]` in one
+/// launch, for the KDA output gate's epilogue (one head's channels per row). Bit-identical to the
+/// three, with the intermediate staying in registers.
+void LaunchRmsNormMulSigmoidQuant32(const float* x, const float* weight, const float* gate,
+                                    float* y, signed char* values, float* scales,
+                                    std::size_t rows, std::size_t cols, float eps,
+                                    hipStream_t stream);
+
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream);
 
 /// y = x * sigmoid(gate)

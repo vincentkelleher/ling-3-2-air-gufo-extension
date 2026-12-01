@@ -2971,6 +2971,87 @@ int main() {
     }
   }
 
+  // The KDA output gate's epilogue: `LaunchRmsNorm` + `LaunchMulSigmoid` +
+  // `LaunchQuantizeActivations32` against the fused `LaunchRmsNormMulSigmoidQuant32`, on the same
+  // input. The fused form keeps the normalised and gated value in registers between the three
+  // steps, so the buffer, the codes and the scales must all match bit for bit.
+  {
+    constexpr int e_rows = 4;
+    constexpr int e_cols = 128;   // one head
+    std::vector<float> e_x(e_rows * e_cols), e_weight(e_cols), e_gate(e_rows * e_cols);
+    for (auto& v : e_x) v = dist(rng);
+    for (auto& v : e_weight) v = 0.5f + 0.5f * dist(rng);
+    for (auto& v : e_gate) v = 2.0f * dist(rng);
+    const std::size_t groups = e_rows * (e_cols / 32);
+    float* dx = nullptr;
+    float* dw = nullptr;
+    float* dg = nullptr;
+    float* dy_ref = nullptr;
+    float* dy_fused = nullptr;
+    signed char* dq_ref = nullptr;
+    signed char* dq_fused = nullptr;
+    float* ds_ref = nullptr;
+    float* ds_fused = nullptr;
+    HIP_CHECK(hipMalloc(&dx, e_x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dw, e_weight.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dg, e_gate.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_ref, e_x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dy_fused, e_x.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dq_ref, e_x.size()));
+    HIP_CHECK(hipMalloc(&dq_fused, e_x.size()));
+    HIP_CHECK(hipMalloc(&ds_ref, groups * sizeof(float)));
+    HIP_CHECK(hipMalloc(&ds_fused, groups * sizeof(float)));
+    HIP_CHECK(hipMemcpy(dx, e_x.data(), e_x.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dw, e_weight.data(), e_weight.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dg, e_gate.data(), e_gate.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    hipk::LaunchRmsNorm(dx, dw, dy_ref, e_rows, e_cols, 1e-6f, 0);
+    hipk::LaunchMulSigmoid(dy_ref, dg, e_rows * e_cols, 0);
+    hipk::LaunchQuantizeActivations32(dy_ref, e_rows * e_cols, dq_ref, ds_ref, 0);
+    hipk::LaunchRmsNormMulSigmoidQuant32(dx, dw, dg, dy_fused, dq_fused, ds_fused, e_rows,
+                                         e_cols, 1e-6f, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> y_ref(e_x.size()), y_fused(e_x.size());
+    std::vector<float> s_ref(groups), s_fused(groups);
+    std::vector<signed char> q_ref(e_x.size()), q_fused(e_x.size());
+    HIP_CHECK(hipMemcpy(y_ref.data(), dy_ref, y_ref.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(y_fused.data(), dy_fused, y_fused.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(q_ref.data(), dq_ref, q_ref.size(),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(q_fused.data(), dq_fused, q_fused.size(),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(s_ref.data(), ds_ref, s_ref.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(s_fused.data(), ds_fused, s_fused.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    const auto count_float_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+      int n = 0;
+      for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) ++n;
+      }
+      return n;
+    };
+    int codes_differ = 0;
+    for (std::size_t i = 0; i < q_ref.size(); ++i) {
+      if (q_ref[i] != q_fused[i]) ++codes_differ;
+    }
+    const int y_diff = count_float_diff(y_ref, y_fused);
+    const int s_diff = count_float_diff(s_ref, s_fused);
+    std::printf("     fused kda epilogue: y %d, codes %d, scales %d\n", y_diff, codes_differ,
+                s_diff);
+    Check(y_diff == 0, "fused kda epilogue y bit-identical", y_diff, 0);
+    Check(codes_differ == 0, "fused kda epilogue codes bit-identical", codes_differ, 0);
+    Check(s_diff == 0, "fused kda epilogue scales bit-identical", s_diff, 0);
+    const void* const freed_epi[] = {dx, dw, dg, dy_ref, dy_fused, dq_ref, dq_fused, ds_ref,
+                                     ds_fused};
+    for (const void* pointer : freed_epi) {
+      HIP_CHECK(hipFree(const_cast<void*>(pointer)));
+    }
+  }
+
   std::printf("operators: %d failures\n", Failures);
   return Failures == 0 ? 0 : 1;
 }

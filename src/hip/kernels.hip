@@ -495,6 +495,15 @@ __device__ __forceinline__ float DotRowQ4KPre(const std::uint8_t* row,
 /// Q4_K row dot with the (block, group) work items spread across the warp. A 2560-wide
 /// row is 10 blocks, so the block-per-lane loop left 22 of 32 lanes idle and each active
 /// lane ran 8 groups serially; here every lane takes two or three of the 80 items.
+/// Four bytes at an address that is only guaranteed 4-byte aligned (a Q6_K block is 210 bytes,
+/// so `ql`/`qh` of an odd block sits at a non-16-byte offset): the `memcpy` form compiles to one
+/// `global_load_dword` and carries no alignment assumption.
+__device__ __forceinline__ std::uint32_t LoadWord(const std::uint8_t* p) {
+  std::uint32_t value = 0;
+  std::memcpy(&value, p, sizeof(value));
+  return value;
+}
+
 __device__ __forceinline__ float DotRowQ4KPreWide(const std::uint8_t* row,
                                                   const std::int8_t* q,
                                                   const float* scales, const int* sums,
@@ -509,11 +518,30 @@ __device__ __forceinline__ float DotRowQ4KPreWide(const std::uint8_t* row,
     const int g = item & 7;
     const float d = HalfToFloat(blocks[b].d);
     const float dmin = HalfToFloat(blocks[b].dmin);
+    // The item's 32 activations are 32 contiguous bytes, so two 128-bit loads where the
+    // element form issued 32 byte loads (each of which touched its own sector, because a
+    // lane's item is a 32-byte slice of a different 256-block), and the item's 32 packed
+    // codes are eight words whose four nibble codes per word are one shift and one mask.
+    // `sum_qa` is an exact integer sum, so its order cannot change the result.
+    const std::int8_t* act = q + static_cast<std::size_t>(b) * 256 + g * 32;
+    const uint4 a0 = reinterpret_cast<const uint4*>(act)[0];
+    const uint4 a1 = reinterpret_cast<const uint4*>(act)[1];
+    const std::uint32_t act_word[8] = {a0.x, a0.y, a0.z, a0.w,
+                                       a1.x, a1.y, a1.z, a1.w};
+    const std::uint32_t* packed =
+        reinterpret_cast<const std::uint32_t*>(blocks[b].qs + (g / 2) * 32);
+    const int nibble_shift = (g & 1) != 0 ? 4 : 0;
     int sum_qa = 0;
-    for (int i = 0; i < 32; ++i) {
-      const int j = g * 32 + i;
-      sum_qa += Q4Code(blocks[b], j) *
-                static_cast<int>(q[static_cast<std::size_t>(b) * 256 + j]);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const std::uint32_t codes = (packed[k] >> nibble_shift) & 0x0F0F0F0Fu;
+      const std::uint32_t word = act_word[k];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int code = static_cast<int>((codes >> (8 * j)) & 0xFFu);
+        const int a = static_cast<int>(word << (24 - 8 * j)) >> 24;
+        sum_qa += code * a;
+      }
     }
     float sc = 0.0f;
     float m = 0.0f;
@@ -572,6 +600,16 @@ __device__ __forceinline__ float DotRowQ6KPreWide(const std::uint8_t* row,
     const int ql_shift = (segment / 2) * 4;
     const int qh_shift = segment * 2;
     const std::uint8_t* qh = blocks[b].qh + half * 32;
+    // The pair's 32 ql bytes and 32 qh bytes are contiguous, so they are eight words each
+    // here rather than 64 byte loads; the bits are extracted one byte at a time from the
+    // words, which is the same code the byte form computes.
+    std::uint32_t ql_word[8];
+    std::uint32_t qh_word[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      ql_word[w] = LoadWord(ql + 4 * w);
+      qh_word[w] = LoadWord(qh + 4 * w);
+    }
     // The pair's 32 activations are 32 contiguous bytes, so two 128-bit loads where
     // the 16-value form needed 16 byte loads per group.
     const std::int8_t* act = q + static_cast<std::size_t>(b) * 256 + pair * 32;
@@ -582,13 +620,16 @@ __device__ __forceinline__ float DotRowQ6KPreWide(const std::uint8_t* row,
     int total[2] = {0, 0};
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
+      const std::uint32_t low_word = ql_word[k];
+      const std::uint32_t high_word = qh_word[k];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int e = k * 4 + j;
-        const int low = (ql[e] >> ql_shift) & 0x0F;
-        const int high = (qh[e] >> qh_shift) & 0x03;
+        const int byte = 8 * j;
+        const int low = (low_word >> byte >> ql_shift) & 0x0F;
+        const int high = (high_word >> byte >> qh_shift) & 0x03;
         const int code = ((high << 4) | low) - 32;
-        const int a = static_cast<int>(word[k] << (24 - 8 * j)) >> 24;
+        const int a = static_cast<int>(word[k] << (24 - byte)) >> 24;
         total[e >> 4] += code * a;
       }
     }
@@ -2257,6 +2298,66 @@ __global__ void RmsNormQuant32Kernel(const float* x, std::size_t x_stride,
   }
 }
 
+/// `RmsNormKernel`, `MulSigmoidKernel` and `QuantizeActivations32Kernel` over one `[rows][cols]`
+/// buffer in one launch: the KDA output gate's whole epilogue, where `cols` is one head's 128
+/// channels and `rows` the head count. The norm keeps `RmsNormKernel`'s reduction (128 threads
+/// stride by 1, the same shuffle tree, the warps summed in order), the gate multiply is
+/// `MulSigmoidKernel`'s `v * 1/(1+expf(-gate))`, and each 32-value group is quantised exactly as
+/// `QuantizeActivations32Kernel` does (amax over the group -- a maximum, so a tree and a serial
+/// scan agree -- `amax / 127`, `__float2int_rn(v * (1/scale))` with the same clamp). `y` is the
+/// gated value the output projection's float path reads, and the 16 KB never leaves registers.
+__global__ void RmsNormMulSigmoidQuant32Kernel(const float* x, const float* weight,
+                                               const float* gate, float* y,
+                                               signed char* values, float* scales,
+                                               int rows, int cols, float eps) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const float* source = x + static_cast<std::size_t>(row) * cols;
+  float* target = y + static_cast<std::size_t>(row) * cols;
+  __shared__ float warp_sums[32];
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    sum += source[i] * source[i];
+  }
+  sum = WarpSum(sum);
+  if ((threadIdx.x & 31) == 0) {
+    warp_sums[threadIdx.x >> 5] = sum;
+  }
+  __syncthreads();
+  float total = 0.0f;
+  for (int w = 0; w < static_cast<int>((blockDim.x + 31) / 32); ++w) {
+    total += warp_sums[w];
+  }
+  const float scale = rsqrtf(total / static_cast<float>(cols) + eps);
+  // `gate` is the flat [rows][cols] gate projection, i.e. this row's slice starts at
+  // row * cols -- not at 0, which is what the first version read for every head.
+  const float* const gate_row = gate + static_cast<std::size_t>(row) * cols;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    const float normalized = source[i] * scale * weight[i];
+    target[i] = normalized * (1.0f / (1.0f + expf(-gate_row[i])));
+  }
+  __syncthreads();
+  // One warp per 32-value group: the group's maximum is a warp reduction and lane `j` owns the
+  // group's value `j`, so the codes and the scale are the shipped quantiser's.
+  const int groups = cols / 32;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  for (int b = warp; b < groups; b += static_cast<int>(blockDim.x / 32)) {
+    const int index = b * 32 + lane;
+    const float value = target[index];
+    const float block_amax = WarpMax(fabsf(value));
+    const float group_scale = block_amax > 0.0f ? block_amax / 127.0f : 1.0f;
+    int a = __float2int_rn(value * (1.0f / group_scale));
+    a = a > 127 ? 127 : (a < -127 ? -127 : a);
+    values[static_cast<std::size_t>(row) * cols + index] = static_cast<signed char>(a);
+    if (lane == 0) {
+      scales[static_cast<std::size_t>(row) * groups + b] = group_scale;
+    }
+  }
+}
+
 __global__ void SiluKernel(const float* x, float* y, std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -3532,6 +3633,16 @@ void LaunchRmsNormRows(const float* x, std::size_t x_stride, const float* weight
   RmsNormKernel<<<static_cast<int>(rows), kThreads, 0, stream>>>(
       x, x_stride, weight, y, y_stride, static_cast<int>(rows), static_cast<int>(cols),
       eps);
+}
+
+void LaunchRmsNormMulSigmoidQuant32(const float* x, const float* weight, const float* gate,
+                                    float* y, signed char* values, float* scales,
+                                    std::size_t rows, std::size_t cols, float eps,
+                                    hipStream_t stream) {
+  RmsNormMulSigmoidQuant32Kernel<<<static_cast<int>(rows), static_cast<int>(cols), 0,
+                                   stream>>>(x, weight, gate, y, values, scales,
+                                             static_cast<int>(rows),
+                                             static_cast<int>(cols), eps);
 }
 
 void LaunchSilu(const float* x, float* y, std::size_t count, hipStream_t stream) {
