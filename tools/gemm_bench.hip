@@ -604,21 +604,24 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
                                 Config::warps_per_group, Config::passes,
                                 Config::row_tiles, Config::min_blocks>
                 <<<grid, kThreads>>>(dev_w, nullptr, nullptr, dev_tiled, rows, cols,
-                                     row_bytes, batch, rows);
+                                     row_bytes, batch, /*y_stride=*/rows,
+                                     /*prepared_row=*/0);
             break;
           case kQ4K:
             GemmVwmmaTileKernel<kQ4K, false, Config::groups,
                                 Config::warps_per_group, Config::passes,
                                 Config::row_tiles, Config::min_blocks>
                 <<<grid, kThreads>>>(dev_w, nullptr, nullptr, dev_tiled, rows, cols,
-                                     row_bytes, batch, rows);
+                                     row_bytes, batch, /*y_stride=*/rows,
+                                     /*prepared_row=*/0);
             break;
           default:
             GemmVwmmaTileKernel<kQ6K, false, Config::groups,
                                 Config::warps_per_group, Config::passes,
                                 Config::row_tiles, Config::min_blocks>
                 <<<grid, kThreads>>>(dev_w, nullptr, nullptr, dev_tiled, rows, cols,
-                                     row_bytes, batch, rows);
+                                     row_bytes, batch, /*y_stride=*/rows,
+                                     /*prepared_row=*/0);
             break;
         }
       };
@@ -663,15 +666,18 @@ Result RunCase(const Shape& shape, const QuantSpec& spec, int reps,
       switch (spec.quant) {
         case kQ8_0:
           GemmVwmmaKernel<kQ8_0><<<tiled_grid, 32>>>(
-              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, /*y_stride=*/rows,
+              /*prepared_row=*/0);
           break;
         case kQ4K:
           GemmVwmmaKernel<kQ4K><<<tiled_grid, 32>>>(
-              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, /*y_stride=*/rows,
+              /*prepared_row=*/0);
           break;
         default:
           GemmVwmmaKernel<kQ6K><<<tiled_grid, 32>>>(
-              dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+              dev_w, dev_tiled, rows, cols, row_bytes, batch, /*y_stride=*/rows,
+              /*prepared_row=*/0);
           break;
       }
       return;
@@ -791,7 +797,8 @@ bool CheckTails(const Shape& shape, std::mt19937& rng) {
     const dim3 tiled_grid((rows + kTileRows - 1) / kTileRows,
                           (batch + kGemmWmmaRows - 1) / kGemmWmmaRows);
     GemmVwmmaKernel<kQ8_0><<<tiled_grid, 32>>>(
-        dev_w, dev_tiled, rows, cols, row_bytes, batch, rows);
+        dev_w, dev_tiled, rows, cols, row_bytes, batch, /*y_stride=*/rows,
+        /*prepared_row=*/0);
     CheckHip(hipDeviceSynchronize(), "tail run");
     CheckHip(hipMemcpy(y_ref.data(), dev_ref, y_ref.size() * sizeof(float),
                        hipMemcpyDeviceToHost),
