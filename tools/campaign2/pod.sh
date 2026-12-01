@@ -1,0 +1,23 @@
+#!/bin/sh
+# Usage: pod.sh <script-name> [args...]   -- runs /work/campaign/<script-name> in the 0.38.1 devshell
+# Set NOGPU=1 to run without the GPU devices (host-only work such as compiling).
+set -u
+SCRIPT=$1
+shift || true
+ARGS="$*"
+if [ "${NOGPU:-0}" = "1" ]; then
+  DEV=""
+else
+  DEV="--device /dev/kfd --device /dev/dri --group-add keep-groups"
+fi
+exec podman run --rm --security-opt label=disable --cgroups=split --ulimit memlock=-1:-1 \
+  $DEV \
+  -e NIX_CONFIG=$'experimental-features = nix-command flakes\nsandbox = false' \
+  -e LING3_GGUF=/models/bartowski/Ling-3.2-air-GGUF/Ling-3.2-air-Q4_K_M/Ling-3.2-air-Q4_K_M-00001-of-00003.gguf \
+  -e EXTRA_ENV="${EXTRA_ENV:-}" \
+  -e LING3_PREFILL_CHUNK="${LING3_PREFILL_CHUNK:-}" \
+  -e LING3_CHUNK_SIZE="${LING3_CHUNK_SIZE:-}" \
+  -e LING3_PROMPT_FILE="${LING3_PROMPT_FILE:-}" \
+  -v gufo-nix:/nix -v /home/ai-box/ling32-work:/work -v /home/ai-box/Models:/models:ro \
+  -w /work/gufo-src-0381 docker.io/nixos/nix:latest \
+  sh -c "exec nix develop --accept-flake-config -c sh /work/campaign/$SCRIPT $ARGS"
