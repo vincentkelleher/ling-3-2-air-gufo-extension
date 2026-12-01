@@ -170,6 +170,30 @@ still had a staging bug (their values did not match the narrow tile, which the c
 comparison caught), and they are still the right measurement -- a slower schedule is slower whatever
 it computes. The bug is what stopped the integration, not the timing.
 
+### P2 — the chunkwise delta rule's LDS and its block split: measured, **not shipped**
+
+Both halves of the card were built and measured against the shipped kernel (pp2048, interleaved, on the
+same binary where the change is a knob):
+
+| change | pp2048 | vs shipped |
+| --- | --- | --- |
+| delete the thread-private `dot`/`delta` from LDS (16 KB per block freed), one block per head | 898.9 | **-0.58 %**, 1/4 runs |
+| ... and split each head's 128 columns across four blocks (128 blocks, 32 threads each) | 780.0 | **-13.3 %**, 0/3 runs |
+
+Two things this settles. First, the 16 KB of per-column LDS was not what limited occupancy: the block
+already holds 24 KB of the sub-chunk's scaled copies, so freeing the rest did not buy a second block
+per CU. Second, the split is actively expensive because `kn_t`/`kc_t`/`qc_t` are *shared* per head --
+each block has to prepare the whole 128 x 16 tile for its own 32 columns, so four blocks do 4x that
+work for a quarter of the output each (and, in the version measured, the untouched columns of the
+scaled tiles were stale, which the chunked-path logits comparison caught immediately: 157 184 of
+157 184 differ). The stage stays at ~462 ms of the 3.87 s pass, one block per head, 102 VGPRs.
+
+The card's second half -- BF16 matrix cores for the four sub-chunk matmuls, which *would* be
+representable (`e^{+-80}` fits BF16's fp32 exponent range, unlike FP16) -- was not attempted: it needs
+a layout probe and a perplexity gate for a stage whose arithmetic is 0.85 TFLOP/s against a 44.6
+TFLOP/s instruction ceiling, and the two structural attempts above say the stage's cost is not in the
+instruction stream.
+
 ---
 
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
