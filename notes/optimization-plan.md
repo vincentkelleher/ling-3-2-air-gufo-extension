@@ -76,6 +76,17 @@ fusion (not bit-identical: one ulp on one head's norm scale), the MoE combine in
 (-13.3 %), and the BF16 matrix-core KDA (not attempted: it needs a probe and a perplexity gate for a
 stage whose cost the two structural attempts above show is not in the instruction stream).
 
+**D4, first step attempted and rejected by its gate.** The token path read the router `ffn_gate_inp`,
+the KDA `ssm_beta` and the MLA `attn_gate` from their F32 tensors (224 MB of the 4 753 MB a token
+reads) although the load-time fp16 casts already exist for the chunk path. A `GemvF16Kernel` in the
+F32 dot's own lane order (`i = L, L + 32, ...`, the same shuffle tree) measured **+2.47 / +2.39 /
++2.32 %** decode at depth 0/512/2048, 3/3 runs, with 0 of 157 184 final logits differing on a 4-step
+probe — and then failed the gate: the golden set drops from **4/4 to 3/4** with it on and is 4/4 with
+`LING3_DECODE_F16=0`. So the fp16 rounding of those three matrices does move a near-tie inside 24
+tokens even though it does not move the 4-step probe's logits, and the change is reverted rather than
+left behind a knob. That is the sharpest evidence in this campaign for why the gate is golden and not
+"logits look identical": the lever is real and worth 2.4 %, and it still does not qualify.
+
 Not taken in this campaign, with the reason recorded rather than hidden: **D4+P4** (the FP16 router
 /absorb/KV-cache forms and the Flash-Decoding / multi-head FlashMLA kernels -- the remaining decode
 win, and the one place where an FP16 KV shadow is bit-identical to the shipped `MlaF16AttendKernel`)
