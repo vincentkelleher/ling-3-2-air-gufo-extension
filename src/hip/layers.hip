@@ -262,6 +262,60 @@ __global__ void DeltaRuleKernel(const float* q, const float* k, const float* v,
   }
 }
 
+/// The decode delta rule with a head's state columns split across blocks of 32 threads, and the
+/// state walked twice instead of four times.
+///
+/// The per-head kernel launched one 128-thread block per head -- 32 blocks on 40 CUs -- and read
+/// the state twice and wrote it twice on top of that (`*= decay`, then `dot`, then `+= k*delta`,
+/// then `q`): six passes over 2.1 MB per layer. Here a block owns 32 consecutive columns, which is
+/// one coalesced 128-byte line per state row, so a head is `head_dim / 32` blocks and 35 layers
+/// fill 128 blocks; and the decay is folded into the dot's pass while the update is folded into the
+/// q read's, which is the same pairing `DeltaRuleChunkKernel` uses for a prefill chunk. Each thread
+/// still owns one column and walks `i` ascending, and every value is computed by the shipped
+/// kernel's expression -- the decayed value is what the dot multiplies, the updated value is what
+/// the q read multiplies -- so the result is bit-identical.
+__global__ void DeltaRuleStepWideKernel(const float* q, const float* k, const float* v,
+                                        const float* g, const float* beta, float* state,
+                                        float* out, int heads, int head_dim,
+                                        int col_tile, int n_tiles) {
+  const int head = blockIdx.x;
+  const int tile = blockIdx.y;
+  const int j = tile * col_tile + threadIdx.x;  // this thread's state column
+  extern __shared__ float shared[];
+  float* k_shared = shared;                     // [head_dim]
+  float* q_shared = k_shared + head_dim;        // [head_dim]
+  float* decay_shared = q_shared + head_dim;    // [head_dim]
+  for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+    k_shared[i] = k[head * head_dim + i];
+    q_shared[i] = q[head * head_dim + i];
+    decay_shared[i] = expf(g[head * head_dim + i]);
+  }
+  __syncthreads();
+  const float beta_head = beta[head];
+  const std::size_t head_base = static_cast<std::size_t>(head) * head_dim;
+  const auto at = [&](int i) {
+    return state + (head_base + static_cast<std::size_t>(i)) * head_dim + j;
+  };
+  float dot = 0.0f;
+  for (int i = 0; i < head_dim; ++i) {
+    float* cell = at(i);
+    const float decayed = *cell * decay_shared[i];
+    *cell = decayed;
+    dot += decayed * k_shared[i];
+  }
+  const float delta = (v[head * head_dim + j] - dot) * beta_head;
+  float sum = 0.0f;
+  for (int i = 0; i < head_dim; ++i) {
+    float* cell = at(i);
+    const float updated = *cell + k_shared[i] * delta;
+    *cell = updated;
+    sum += updated * q_shared[i];
+  }
+  out[static_cast<std::size_t>(head) * head_dim + j] =
+      sum / sqrtf(static_cast<float>(head_dim));
+  (void)n_tiles;
+}
+
 /// The delta rule for a whole chunk in one launch: the per-row maths is identical to
 /// DeltaRuleKernel (same order, same layout), but the recurrent state stays resident across the
 /// chunk's rows instead of being read and written to global memory once per row. Each row does
@@ -617,6 +671,19 @@ void LaunchDeltaRuleStep(const float* q, const float* k, const float* v,
                     shared, stream>>>(q, k, v, g, beta, state, out,
                                       static_cast<int>(heads),
                                       static_cast<int>(head_dim), debug);
+}
+
+void LaunchDeltaRuleStepWide(const float* q, const float* k, const float* v,
+                             const float* g, const float* beta, float* state,
+                             float* out, std::size_t heads, std::size_t head_dim,
+                             hipStream_t stream) {
+  constexpr int kColTile = 32;
+  const int n_tiles = static_cast<int>((head_dim + kColTile - 1) / kColTile);
+  const std::size_t shared = 3 * head_dim * sizeof(float);
+  const dim3 grid(static_cast<unsigned>(heads), static_cast<unsigned>(n_tiles));
+  DeltaRuleStepWideKernel<<<grid, kColTile, shared, stream>>>(
+      q, k, v, g, beta, state, out, static_cast<int>(heads), static_cast<int>(head_dim),
+      kColTile, n_tiles);
 }
 
 void LaunchDeltaRuleChunk(const float* q, const float* k, const float* v,

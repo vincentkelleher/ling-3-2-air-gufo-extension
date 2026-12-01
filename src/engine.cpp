@@ -326,6 +326,9 @@ struct Engine::Impl {
   /// `LING3_EXPERT_Q8_PREP=0` puts a Q8_0 routed matrix back on the per-row
   /// `DotRow<kQ8_0>` dot, i.e. no prepared per-32 activation.
   bool expert_q8_prep{true};
+  /// `LING3_DELTA_WIDE=0` returns the decode delta rule to the per-head kernel (32 blocks of
+  /// 128 threads, four state passes) instead of the 128-block two-pass form.
+  bool delta_wide{true};
   /// `LING3_DOT4_DENSE`: use the repacked tensors and the `v_dot4` prepared dot. Off reads
   /// the GGUF mapping through `GemvPreparedKernel<kQ8_0>`, which produces the same numbers.
   bool dot4_dense{false};
@@ -739,6 +742,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   }
   if (const char* knob = std::getenv("LING3_EXPERT_Q8_PREP")) {
     m.expert_q8_prep = std::atoi(knob) != 0;
+  }
+  if (const char* knob = std::getenv("LING3_DELTA_WIDE")) {
+    m.delta_wide = std::atoi(knob) != 0;
   }
   if (m.expert_q8_prep) {
     m.moe_x32 = m.act_values;
@@ -1237,11 +1243,16 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                     static_cast<std::size_t>(heads) * kda_dim * kda_dim, stream);
         }
       }
-      hip::LaunchDeltaRuleStep(m.qn, m.kn, m.cv, m.kda_gate, m.beta,
-                               m.delta_state[il], m.cq, heads, kda_dim, stream,
-                               (il == 0 && std::getenv("LING3_DUMP") != nullptr)
-                                   ? m.kernel_debug
-                                   : nullptr);
+      float* const delta_debug =
+          (il == 0 && std::getenv("LING3_DUMP") != nullptr) ? m.kernel_debug : nullptr;
+      if (m.delta_wide && delta_debug == nullptr) {
+        hip::LaunchDeltaRuleStepWide(m.qn, m.kn, m.cv, m.kda_gate, m.beta,
+                                     m.delta_state[il], m.cq, heads, kda_dim, stream);
+      } else {
+        hip::LaunchDeltaRuleStep(m.qn, m.kn, m.cv, m.kda_gate, m.beta,
+                                 m.delta_state[il], m.cq, heads, kda_dim, stream,
+                                 delta_debug);
+      }
       if (il == 0) {
         dump_at("/work/p_kernel_%u.bin", m.kernel_debug, 8 * kda_dim, position);
       }
@@ -2316,8 +2327,13 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                     static_cast<std::size_t>(heads) * kda_dim * kda_dim, stream);
         }
       }
-      hip::LaunchDeltaRuleStep(m.qn, m.kn, m.cv, m.kda_gate, m.beta,
+      if (m.delta_wide) {
+        hip::LaunchDeltaRuleStepWide(m.qn, m.kn, m.cv, m.kda_gate, m.beta,
+                                     m.delta_state[il], m.cq, heads, kda_dim, stream);
+      } else {
+        hip::LaunchDeltaRuleStep(m.qn, m.kn, m.cv, m.kda_gate, m.beta,
                                  m.delta_state[il], m.cq, heads, kda_dim, stream);
+      }
       hip::LaunchRmsNorm(m.cq, static_cast<const float*>(dev(layer.kda_o_norm)), m.qn,
                            heads, kda_dim, eps, stream);
         hip::LaunchGemv(dev(layer.kda_g_a), Storage(layer.kda_g_a.type), kda_inner,

@@ -89,6 +89,14 @@ void LaunchDeltaRuleStep(const float* q, const float* k, const float* v,
                          float* out, std::size_t heads, std::size_t head_dim,
                          hipStream_t stream, float* debug = nullptr);
 
+/// The same step with the head's columns split across `head_dim / 32` blocks (`heads * 4` blocks
+/// instead of `heads`) and the state walked twice instead of four times: bit-identical, and faster
+/// because 32 blocks leave 8 of this GPU's 40 CUs idle and each extra pass is 2.1 MB per layer.
+void LaunchDeltaRuleStepWide(const float* q, const float* k, const float* v,
+                             const float* g, const float* beta, float* state,
+                             float* out, std::size_t heads, std::size_t head_dim,
+                             hipStream_t stream);
+
 /// Index of the largest value; ties resolve to the lower index.
 void LaunchArgmax(const float* x, std::size_t count, std::int32_t* result,
                   hipStream_t stream);
