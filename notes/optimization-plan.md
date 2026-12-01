@@ -126,6 +126,27 @@ What the delta rule actually was: 2.97 ms per token for 73.4 MB of state, i.e. ~
 passes, with 32 blocks on 40 CUs. The two-pass 128-block form keeps the per-column serial sum and
 lands at 1.4 ms.
 
+### P5 — prefill tail, and the image rows through the chunked pass (accepted)
+
+pp2048 **883.7 -> 902.8 tok/s (+1.99 %)**, 4/4 runs. Attribution from one kernel trace of the same
+pass, before -> after:
+
+| kernel band | before | after | note |
+| --- | --- | --- | --- |
+| `RouterKernel` | 104.6 ms | **45.8 ms** | the group/top-k bookkeeping moved to shared memory: its indices are runtime values, and a dynamically indexed local array is spilled to scratch |
+| conv + silu | 53.7 + 38.8 ms | **58.7 + 18.3 ms** | silu folded into the row conv, 893 -> 473 launches |
+| `EmbeddingRow` | 3.8 ms, 3 383 launches | **0.3 ms, 3 launches** | one gather per chunk |
+| `MoeCombineGroupedKernel` (float4) | 61.6 ms | 61.2 ms | **rejected**, inside noise |
+
+The multimodal path is the item that was not a tuning step: an image prompt reached the trunk as one
+`ForwardEmbedding` per row, i.e. at decode speed. `Prefill` now gives one span's rows to
+`PrefillChunk` (a host-to-device copy of the tower rows into the chunk buffer, so the rest of the pass
+is the ordinary batched one) and a 605-token image prompt prefills at **896.3 tok/s against 27.7**
+(the same measurement in `tests/image_forward_test.cpp`, which now runs both paths and asserts the
+first token; the continuation diverges at a near-tie exactly as the recorded chunk-vs-token fold
+difference does for text). A pass that straddles two image spans keeps the per-row fallback, and so
+does one whose span end pushes it past one chunk.
+
 ---
 
 Status: plan written 2026-11-29 after the prefill campaign that took pp2048 from 29.5 to **668.9 tok/s**
