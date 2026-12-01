@@ -99,6 +99,84 @@ What that changes about the plan:
   which is the row-padding the loader's `Tensor::bytes` carries and the table does not; the report
   prints the delta so a future drift shows up instead of being assumed away.
 
+#### Campaign-level matrix baseline (2026-12-01, GPU exclusive)
+
+`tools/campaign2/matrix.sh <label> [quick|full]` runs the gate list's campaign-level arms in one
+command: prefill at 512/2048/4096/8192 rows, TG128 and TG256, decode at depths 0/512/2048/8192 and --
+with `full` -- 32768, and the MTP pair. Measured on `4f9a889` (`ling3_air_forward_test` sha256
+`11c2c21afab8…b4234`), medians of 2 runs, decode 16 steps:
+
+| arm | tok/s |
+| --- | --- |
+| pp512 (424 rows, chunk 1024) | **874.2** |
+| pp2048 (3 381 rows, chunk 1024) | **910.2** |
+| pp4096 (8 192 rows, chunk 1024) | **919.8** |
+| pp8192 (17 008 rows, chunk 1024) | **909.2** |
+| decode depth 0 | **28.38** |
+| decode depth 512 | **28.02** |
+| decode depth 2048 | **26.14** |
+| decode depth 8192 (context 10 240) | **21.40** |
+| TG128 / TG256 | **28.36 / 28.31** |
+| MTP speculative loop (32 tokens) | 16/16 drafts accepted, **2.85 s = 11.2 tok/s**, 0 failures |
+
+Two notes on the matrix itself: the prefill fixtures are cut from the pinned pp2048 file at ~4 bytes
+per token, and the row count the engine reports is what the rate is divided by (pp512 evaluates 424
+rows because the cut text tokenises to 425); and depth 32768 is `full`-only because the harness fills
+a depth one decode step per token -- that arm is ~22 min per run at 40 ms/token, so it is a deliberate
+45-minute measurement rather than something every arm pays.
+
+#### The routed-expert stage's kernel map, and two levers that lost (2026-12-01)
+
+A decode kernel trace (`rocprofv3`, 8 steps, same tree) counts the launches one token takes, which
+is what the stage's 15.36 ms is made of -- the durations are profiler-inflated and do not reconcile
+with `LING3_PROFILE` (51.4 against 34.39 ms/token, and the load-time `RepackQ8_0SoaKernel` lands in
+the first steps), so only the counts are used here:
+
+| kernel | launches/token | what it is |
+| --- | --- | --- |
+| `GemvPreparedKernel` | 358 | the dense/KDA prepared dots |
+| `Conv1dStepKernel` | 105 | 3 per KDA block |
+| `RmsNormQuant32Kernel` | 84 | one norm+quantise per projection group |
+| `GemvExpertsQ4KPreWideKernel` | 69 | routed gate/up, one warp per (slot, row) |
+| `RouterKernel` | 40 |
+| `DeltaRuleStepWideKernel` | 35 |
+| `GemvExpertsQ4KPreSlotWideKernel` | 27 | routed `down` where it is Q4_K |
+| `GemvExpertsQ6KPreWideKernel` | 19 | routed `down`, Q6_K |
+
+Two structural levers for the 98.8 GB/s routed stage were built, measured and **rejected**:
+
+| lever | what it did | decode A/B (depth 0/512/2048) | verdict |
+| --- | --- | --- | --- |
+| compacted routed-expert grid (`LING3_MOE_ACTIVE`) | the grouped GEMV launched `min(experts, pairs)` blocks over a device-built list of selected experts instead of one block per table expert (512 -> 8 at top-8) | +0.35 / -0.25 / +0.27 %, +1.27 % at depth 8192 (2/3 wins) | **neutral, reverted.** Decode does not use the grouped GEMV at all (`LaunchMoeGather`, one warp per (slot, row) over the 8 selected slots), and on the grouped path the empty blocks cost nothing measurable -- a block that exits at its first instruction is not the stage's cost |
+| rows per warp in the prepared Q4_K expert dot (`LING3_EXPERT_ROWS`) | 2 and 4 output rows per warp sharing the activation item's two 128-bit loads, its scale and its integer sum -- QFN's own `rows_per_wave` map, in our kernel | 2 rows: **-0.67 / -0.14 / -1.40 %** (0/3, 1/3, 0/3 wins); 4 rows: **-0.95 / -0.54 / -0.57 %** (0/3, 1/3, 1/3) | **lost, reverted** (kernel and knob). The dot is not latency-bound on the weight stream, so a second independent stream per lane does not pay for the extra accumulator set and the doubled inner loop |
+
+What that leaves as the next lever on the same stage, not yet measured: `DotRowQ4KPreWide` still forms
+its integer dot with **scalar byte multiplies** (32 `code * a` products per item, `#pragma unroll`ed),
+where QFN's `mmvq` uses `ggml_hip_dp4a` on the same two `int` words. If the stage is instruction-bound
+rather than bandwidth-bound -- which is what the two rejections above imply -- that is where it is.
+
+#### Gufo's native QFN kernels: what is there, what transfers (2026-12-01)
+
+The reference is the Qwen3.8-Flash-Next model Gufo ships natively
+(`~/ling32-work/gufo-src-0381/src/models/qwen38_flash_next/kernels/rocm/`), the same shape of problem
+(MoE trunk, MLA, MTP draft head) with a matrix-vector kernel family built for a 2 560-wide GEMV:
+
+| technique | where | transfers? |
+| --- | --- | --- |
+| `rows_per_wave` of 2 (default) and 4/8 for short-K `down` slots, so one activation load feeds several weight streams | `mmvq.hpp: launch_moe`, `mul_mat_vec_moe_dispatch` | **measured and rejected here** (table above): our dot is instruction-bound, not latency-bound |
+| `ggml_hip_dp4a` (V_DOT4_I32_I8) on 32-bit words instead of per-byte multiplies | `moe_wave32.hip.cpp: dot_q4k_preloaded`, `vecdotq.hpp` | **the open candidate** for our `DotRowQ4KPreWide` |
+| a device-side group builder: `MoeBatchGroup{expert, anchor, token[8], slots[8]}` so tokens that share an expert read its weights once | `mmvq.hpp: MoeBatchGroup`, `group_moe_slots`, `mul_mat_vec_moe_batched_wave32_split` | **yes, and it is exactly the D5 M=2 shape**: "Both keep each slot's 32-lane dot reduction, so a row's result does not depend on the batch it shares" is the invariant D5's verification requires |
+| per-storage batch caps tuned for this APU (`Q4_K`/`Q5_K` 4, others 8) | `mmvq.hpp: mmvq_moe_max_batch` | yes, when D5's M=2 path is built |
+| wave32 (32-lane) blocks, so blocks are counted in waves the CU can co-schedule | `moe_wave32.hip.cpp` (`--launch_bounds__(32)`) | no: our expert dots already launch 256-thread blocks of 8 independent warps |
+| a two-bit sketch of the Q4_K draft head, then the exact dot only for the rows within `margin` of the best sketch logit | `mmvq.hpp: mul_mat_vec_q4k_sketch_dispatch` | **yes for D5's draft head**: the draft only needs its own distribution, and the exact set is re-checked |
+
+**QFN figures measured on this box: unavailable in comparable form.** The only same-box QFN
+measurement is the Swift-1.5/Qwen3.8-Flash-Next service that shared this GPU during the session
+(its own log line: `prefill_tps=1323.3 decode_tps=56.2 draft_accepted=98/137 acceptance_pct=71.5` at
+`batch_width=1`, 9 535-token prompt with MTP on). A different checkpoint with different bytes per
+token and speculation enabled cannot be turned into a GB/s for our routed stage, so it is recorded as
+such rather than divided into the model.
+
 ### Campaign 2 outcome (2026-11-30, GPU exclusive)
 
 | measurement | baseline | after | change |

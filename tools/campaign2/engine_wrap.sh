@@ -7,4 +7,4 @@
 set -u
 export LING3_GGUF="$1"
 export LING3_CONTEXT="${LING3_CONTEXT:-4096}"
-exec /work/ext-hip-0381/extensions/build/ling3_air/build/ling3_air_forward_test "$1" "$2" "$3"
+exec /work/ext-hip-0381/extensions/build/ling3_air/build/ling3_air_forward_test "$1" "$2" "${3:-}"
