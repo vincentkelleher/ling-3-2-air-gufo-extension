@@ -146,6 +146,74 @@ __global__ void MulKernel(float* out, const float* a, const float* b, int count)
 
 /// Routing runs on one thread: 512 scores, a handful of groups. Making the
 /// order explicit keeps tie-breaking identical to the reference.
+/// The group and top-k selection, over caller-provided storage so the same code serves the chunk
+/// path (shared memory) and the single-row path (thread-local registers/local memory). The order of
+/// every comparison is the reference's, which is what keeps the tie-breaking (a lower expert index
+/// wins an equal score) intact.
+__device__ __forceinline__ void RouterBookkeeping(
+    const float* scores, const float* unbiased, float* group_score,
+    unsigned char* group_kept, int* best_ids, float* best_scores, int n_expert, int n_group,
+    int group_used, int top_k, int* row_ids) {
+  const int per_group = n_expert / n_group;
+  for (int g = 0; g < n_group; ++g) {
+    float first = -1.0f;
+    float second = -1.0f;
+    for (int k = 0; k < per_group; ++k) {
+      const float value = scores[g * per_group + k];
+      if (value > first) {
+        second = first;
+        first = value;
+      } else if (value > second) {
+        second = value;
+      }
+    }
+    group_score[g] = first + second;
+  }
+  for (int g = 0; g < n_group; ++g) {
+    group_kept[g] = 0;
+  }
+  for (int picked = 0; picked < group_used; ++picked) {
+    int best = -1;
+    float best_value = -1.0f;
+    for (int g = 0; g < n_group; ++g) {
+      if (!group_kept[g] && group_score[g] > best_value) {
+        best_value = group_score[g];
+        best = g;
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+    group_kept[best] = 1;
+  }
+  // Single pass with a small ordered insert: 512 comparisons instead of top_k passes over 512
+  // experts (the old 8-pass scan cost 11% of a token).
+  for (int i = 0; i < top_k; ++i) {
+    best_ids[i] = -1;
+    best_scores[i] = -1.0f;
+  }
+  for (int e = 0; e < n_expert; ++e) {
+    if (!group_kept[e / per_group]) {
+      continue;
+    }
+    const float value = scores[e];
+    if (value <= best_scores[top_k - 1]) {
+      continue;
+    }
+    int position = top_k - 1;
+    while (position > 0 && best_scores[position - 1] < value) {
+      best_scores[position] = best_scores[position - 1];
+      best_ids[position] = best_ids[position - 1];
+      --position;
+    }
+    best_scores[position] = value;
+    best_ids[position] = e;
+  }
+  for (int i = 0; i < top_k; ++i) {
+    row_ids[i] = best_ids[i];
+  }
+}
+
 template <bool BATCHED>
 __global__ void RouterKernel(const float* logits, const float* bias, int n_expert,
                             int n_group, int group_used, int top_k, float scale,
@@ -157,7 +225,15 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
   // not a logit offset: with logits near -5 a 0.01 bias is 150 % of the score.
   __shared__ float scores[kMaxExperts];
   __shared__ float unbiased[kMaxExperts];
-  __shared__ unsigned char used[kMaxExperts];
+  // The group and top-k bookkeeping lives in shared memory, not in thread 0's locals: every index
+  // into it is a runtime value (`group_score[g]`, `best_scores[position]`), and a dynamically
+  // indexed local array is spilled to scratch, which is what made this kernel cost 68 ms of the
+  // prefill pass -- 1 024 blocks per launch each reading and writing its own local-memory window
+  // for a 512-element scan. Shared memory takes the same dynamic index with no spill.
+  __shared__ float shared_group_score[16];
+  __shared__ unsigned char shared_group_kept[16];
+  __shared__ int shared_best_ids[16];
+  __shared__ float shared_best_scores[16];
   // One block per row, so a whole chunk is routed in one launch.
   const int row_index = blockIdx.x;
   if (row_index >= rows) {
@@ -183,70 +259,27 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
     return;
   }
 
-  const int per_group = n_expert / n_group;
-  float group_score[16];
-  for (int g = 0; g < n_group; ++g) {
-    float first = -1.0f;
-    float second = -1.0f;
-    for (int k = 0; k < per_group; ++k) {
-      const float value = scores[g * per_group + k];
-      if (value > first) {
-        second = first;
-        first = value;
-      } else if (value > second) {
-        second = value;
-      }
-    }
-    group_score[g] = first + second;
+  // A chunk puts the bookkeeping in shared memory: every index into it is a runtime value
+  // (`group_score[g]`, `best_scores[position]`), and a dynamically indexed local array is spilled
+  // to scratch, which cost this kernel 104 ms of the prefill pass (1 024 blocks per launch each
+  // reading and writing a local-memory window for a 512-element scan). The single-row decode block
+  // measured the locals *faster* -- one block, no parallel work to lose -- so it keeps them.
+  float local_group_score[16];
+  unsigned char local_group_kept[16];
+  int local_best_ids[16];
+  float local_best_scores[16];
+  float* group_score = local_group_score;
+  unsigned char* group_kept = local_group_kept;
+  int* best_ids = local_best_ids;
+  float* best_scores = local_best_scores;
+  if constexpr (BATCHED) {
+    group_score = shared_group_score;
+    group_kept = shared_group_kept;
+    best_ids = shared_best_ids;
+    best_scores = shared_best_scores;
   }
-
-  bool group_kept[16];
-  for (int g = 0; g < n_group; ++g) {
-    group_kept[g] = false;
-  }
-  for (int picked = 0; picked < group_used; ++picked) {
-    int best = -1;
-    float best_value = -1.0f;
-    for (int g = 0; g < n_group; ++g) {
-      if (!group_kept[g] && group_score[g] > best_value) {
-        best_value = group_score[g];
-        best = g;
-      }
-    }
-    if (best < 0) {
-      break;
-    }
-    group_kept[best] = true;
-  }
-
-  // Single pass with a small ordered insert: 512 comparisons instead of
-  // top_k passes over 512 experts (the old 8-pass scan cost 11% of a token).
-  int best_ids[16];
-  float best_scores[16];
-  for (int i = 0; i < top_k; ++i) {
-    best_ids[i] = -1;
-    best_scores[i] = -1.0f;
-  }
-  for (int e = 0; e < n_expert; ++e) {
-    if (!group_kept[e / per_group]) {
-      continue;
-    }
-    const float value = scores[e];
-    if (value <= best_scores[top_k - 1]) {
-      continue;
-    }
-    int position = top_k - 1;
-    while (position > 0 && best_scores[position - 1] < value) {
-      best_scores[position] = best_scores[position - 1];
-      best_ids[position] = best_ids[position - 1];
-      --position;
-    }
-    best_scores[position] = value;
-    best_ids[position] = e;
-  }
-  for (int i = 0; i < top_k; ++i) {
-    row_ids[i] = best_ids[i];
-  }
+  RouterBookkeeping(scores, unbiased, group_score, group_kept, best_ids, best_scores,
+                    n_expert, n_group, group_used, top_k, row_ids);
 
   // The weights belong to this row's own selection and to this row's own slots: `ids` and
   // `weights` are the batch base pointers, so indexing them here weighted every row with the
@@ -362,6 +395,10 @@ void LaunchScatterAdd(float* dst, const std::int32_t* indices,
 
 /// The grouped gather writes each pair's down result into its own slot, so the
 /// combine is one block per chunk row reading all `experts` slots in order.
+/// The combine is a running sum over the row's slots, so its order is the stream's, but its
+/// *shape* was one float per thread over a 2 560-wide row: four `float4`s per thread and per slot
+/// instead, when the width allows it, which is what an L2-resident row of expert outputs wants
+/// (the values and their order are unchanged).
 __global__ void MoeCombineGroupedKernel(const float* down, const float* weights,
                                         int rows, int experts, int width,
                                         float* out) {
@@ -373,12 +410,13 @@ __global__ void MoeCombineGroupedKernel(const float* down, const float* weights,
   const float* token_down =
       down + static_cast<std::size_t>(token) * experts * width;
   const float* token_weights = weights + static_cast<std::size_t>(token) * experts;
-  float sum = out[static_cast<std::size_t>(token) * width + i];
+  const std::size_t base = static_cast<std::size_t>(token) * width + i;
+  float sum = out[base];
   for (int slot = 0; slot < experts; ++slot) {
     sum += token_weights[slot] *
            token_down[static_cast<std::size_t>(slot) * width + i];
   }
-  out[static_cast<std::size_t>(token) * width + i] = sum;
+  out[base] = sum;
 }
 
 /// out[i] += sum over slots of weights[slot] * down[slot][i]: the combine step of

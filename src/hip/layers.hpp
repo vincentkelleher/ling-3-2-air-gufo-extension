@@ -26,10 +26,13 @@ void LaunchConv1dStep(const float* x, const float* weight, float* state,
 /// carried state, and the state ends holding the last three rows. Each row's sum is
 /// accumulated over the same four window values in the same order as the single step,
 /// so the result is bit-identical to calling `LaunchConv1dStep` row by row.
+/// `silu` also applies SiLU to each row as it is written, which is what the KDA chunk does next
+/// anyway (`LaunchSilu` over the same buffer): the value and the expression are the same, so the
+/// buffer is identical and one launch and one 16 KB round trip per projection disappear.
 void LaunchConv1dRows(const float* x, const float* weight, float* state,
                       std::size_t channels, std::size_t rows, std::size_t x_stride,
                       std::size_t slot, float* out, std::size_t y_stride,
-                      hipStream_t stream);
+                      hipStream_t stream, bool silu = false);
 
 /// L2 normalisation over each `head_dim` slice of a `[heads][head_dim]` row:
 /// `y = x / max(||x||_2, eps)`.

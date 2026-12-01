@@ -734,11 +734,51 @@ TextPrefillStep Ling3Runner::Prefill(TextRunnerState& state,
     }
   }
   std::vector<std::int32_t> ids(prompt.begin() + offset, prompt.begin() + end);
-  // Image rows enter as embeddings, one marker at a time, because the chunked path takes
-  // token ids. Without an image context nothing below changes.
+  // Image rows enter as embeddings. A pass that touches at most one image span supplies those rows
+  // to the chunked path and keeps its rate; a pass that straddles two spans keeps the per-row
+  // fallback, which is correct for any layout but runs at decode speed.
   const auto image_context = runner_state.context();
   const auto* images = dynamic_cast<const Ling3ImageContext*>(image_context.get());
   if (images != nullptr && !images->spans.empty() && images->row_width > 0) {
+    std::size_t touched = 0;
+    std::size_t host_first = 0;
+    std::size_t host_count = 0;
+    const float* host_rows = nullptr;
+    std::size_t row_cursor = 0;
+    for (const auto& span : images->spans) {
+      const std::size_t span_end = span.first + span.second;
+      const std::size_t lo = std::max(offset, span.first);
+      const std::size_t hi = std::min(end, span_end);
+      if (lo < hi) {
+        ++touched;
+        host_first = lo - offset;
+        host_count = hi - lo;
+        host_rows = images->rows.data() +
+                    (row_cursor + (lo - span.first)) * images->row_width;
+      }
+      row_cursor += span.second;
+    }
+    // A span end can extend the pass past the scheduler's width, and the chunked pass has a fixed
+    // buffer; anything wider than one chunk keeps the per-row fallback.
+    if (touched <= 1 && ids.size() <= Engine::kPrefillChunkRows) {
+      std::string error;
+      auto lock = runner_state.LockEngine();
+      if (!ids.empty() &&
+          !runner_state.engine().PrefillChunk(ids.data(), ids.size(),
+                                              static_cast<std::uint32_t>(offset), -1,
+                                              &error, host_rows, host_first, host_count)) {
+        if (Trace()) {
+          std::fprintf(stderr, "[runner] image chunk prefill: %s\n", error.c_str());
+        }
+        step.interrupted = true;
+        return step;
+      }
+      runner_state.set_position(end);
+      step.consumed_tokens = ids.size();
+      step.decode_ready = end == prompt.size();
+      if (!ids.empty()) runner_state.set_hidden_valid(true);
+      return step;
+    }
     std::string error;
     std::size_t consumed = 0;
     for (std::size_t position = offset; position < end; ++position) {

@@ -119,20 +119,14 @@ __global__ void MlaAppendKernel(const float* latent, const float* k_pe,
   }
 }
 
-__global__ void EmbeddingRowKernel(const void* weights, int type, int vocab,
-                                   int cols, int token, float* out) {
-  if (token < 0 || token >= vocab) {
-    return;
-  }
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= cols) {
-    return;
-  }
+/// One element of one token's embedding row, shared by the per-row and batched gathers so the two
+/// cannot drift: `type` 0 is F32, anything else Q8_0 (32-value blocks with an fp16 scale).
+__device__ __forceinline__ float EmbeddingElement(const void* weights, int type, int cols,
+                                                  int token, int i) {
   if (type == 0) {  // F32
     const auto* row = static_cast<const float*>(weights) +
                       static_cast<std::size_t>(token) * cols;
-    out[i] = row[i];
-    return;
+    return row[i];
   }
   // Q8_0: 32-value blocks with an fp16 scale.
   const int blocks_per_row = cols / 32;
@@ -143,7 +137,35 @@ __global__ void EmbeddingRowKernel(const void* weights, int type, int vocab,
   std::memcpy(&scale_bits, block, sizeof(scale_bits));
   const __half scale = *reinterpret_cast<const __half*>(&scale_bits);
   const auto quant = static_cast<std::int8_t>(block[2 + (i % 32)]);
-  out[i] = __half2float(scale) * static_cast<float>(quant);
+  return __half2float(scale) * static_cast<float>(quant);
+}
+
+__global__ void EmbeddingRowKernel(const void* weights, int type, int vocab,
+                                   int cols, int token, float* out) {
+  if (token < 0 || token >= vocab) {
+    return;
+  }
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= cols) {
+    return;
+  }
+  out[i] = EmbeddingElement(weights, type, cols, token, i);
+}
+
+/// One block row per token: a chunk's embeddings in one launch instead of one launch each (a
+/// 3 381-row prompt was 3 381 launches of a 2 560-element gather).
+__global__ void EmbeddingRowsKernel(const void* weights, int type, int vocab, int cols,
+                                    const std::int32_t* tokens, float* out, int out_stride) {
+  const int row = blockIdx.y;
+  const int token = tokens[row];
+  if (token < 0 || token >= vocab) {
+    return;
+  }
+  float* target = out + static_cast<std::size_t>(row) * out_stride;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols;
+       i += blockDim.x * gridDim.x) {
+    target[i] = EmbeddingElement(weights, type, cols, token, i);
+  }
 }
 
 __global__ void DequantizeQ8_0Kernel(const std::uint8_t* src, int blocks,
@@ -268,6 +290,19 @@ void LaunchEmbeddingRow(const void* weights, int type, std::size_t vocab,
   EmbeddingRowKernel<<<blocks, kThreads, 0, stream>>>(
       weights, type, static_cast<int>(vocab), static_cast<int>(cols),
       static_cast<int>(token), out);
+}
+
+void LaunchEmbeddingRows(const void* weights, int type, std::size_t vocab,
+                         std::size_t cols, const std::int32_t* tokens, std::size_t rows,
+                         float* out, std::size_t out_stride, hipStream_t stream) {
+  if (rows == 0 || cols == 0) {
+    return;
+  }
+  const dim3 grid(static_cast<unsigned>((cols + kThreads - 1) / kThreads),
+                  static_cast<unsigned>(rows));
+  EmbeddingRowsKernel<<<grid, kThreads, 0, stream>>>(
+      weights, type, static_cast<int>(vocab), static_cast<int>(cols), tokens, out,
+      static_cast<int>(out_stride));
 }
 
 bool LaunchDequantize(const void* src, StorageType type, std::size_t count, float* dst,

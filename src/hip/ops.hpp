@@ -59,6 +59,12 @@ void LaunchEmbeddingRow(const void* weights, int type, std::size_t vocab,
                         std::size_t cols, std::int32_t token, float* out,
                         hipStream_t stream);
 
+/// The same gather for `rows` tokens in one launch: `tokens[row]`'s embedding lands in
+/// `out + row * out_stride`. Every element is `LaunchEmbeddingRow`'s expression.
+void LaunchEmbeddingRows(const void* weights, int type, std::size_t vocab,
+                         std::size_t cols, const std::int32_t* tokens, std::size_t rows,
+                         float* out, std::size_t out_stride, hipStream_t stream);
+
 /// Dequantizes `count` weights of `type` into floats; false for a storage type this
 /// kernel does not cover (F32, Q8_0 and Q4_0 are).
 [[nodiscard]] bool LaunchDequantize(const void* src, StorageType type, std::size_t count,
