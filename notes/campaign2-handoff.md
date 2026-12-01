@@ -35,6 +35,21 @@ see the Campaign 2 records). Open: **D4+P4** and **D5**.
    (**103 GB/s**, against 190-218 GB/s the same kernel class sustains in the prefill route). That is
    where a decode-only campaign should start.
 
+## The two open cards, as measured here
+
+**D4 — the FP16 KV cache shadow**: built, *bit-identical* (0 of 157 184 logits on a chunked 3 381-row
+pass) and **neutral**: prefill 910.5 -> 909.6 tok/s (-0.10 %, 1/4 runs), decode -0.05 % at depth 0 and
+-0.14 % at 2048. Halving the MLA cache bytes buys nothing at these depths because that stage is
+L2-bound, not DRAM-bound -- the same conclusion the earlier campaign reached when a 3.6x cut in key
+loads bought 6 %. Reverted.
+
+**D4 — the FP16 router / beta / gate read**: +2.4 % decode and golden 3/4. Reverted; it needs a
+numerics answer, not a wider cast.
+
+**D5** — baseline green, cost isolated (see above). Its remaining work is a kernel family (2-token
+shared-weight GEMVs, 2-token MLA, deduplicated 16-slot gather, an M=2 pass whose per-row reduction
+order is the single-row kernel's), which is why it is the last card.
+
 ## Discipline that produced these numbers
 
 Interleaved A/B with a median of 3, a knob inside **one** binary for anything under ~2 % (cross-binary
