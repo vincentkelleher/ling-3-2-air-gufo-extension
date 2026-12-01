@@ -276,6 +276,137 @@ bool LoadWeights(const core::GgufReader& reader, const Ling3Config& config,
   return true;
 }
 
+std::string DescribeActiveBytes(const Ling3Config& config, const Ling3Weights& weights,
+                                std::uint64_t rows) {
+  // One pass of `rows` tokens. A prefill pass stages an expert's weights once and reuses them for
+  // every row that selected it, so the table share is the number of distinct experts the pass can
+  // touch, capped by the table; a decode token touches exactly `n_expert_used` of them.
+  const std::uint64_t used = config.n_expert_used;
+  const std::uint64_t experts =
+      rows <= 1 ? used : std::min<std::uint64_t>(rows * used, config.n_expert);
+  const auto share = [experts](const Tensor& table) -> std::uint64_t {
+    if (!table.Valid() || table.ne[2] == 0) {
+      return 0;
+    }
+    const std::uint64_t total = table.ne[2];
+    return table.bytes / total * std::min(experts, total);
+  };
+  const auto bytes = [](const Tensor& tensor) -> std::uint64_t {
+    return tensor.Valid() ? tensor.bytes : 0;
+  };
+  const auto sum = [](std::initializer_list<std::uint64_t> values) {
+    std::uint64_t total = 0;
+    for (const std::uint64_t value : values) {
+      total += value;
+    }
+    return total;
+  };
+
+  // The absorb matrices are the F32 dequantised copies the attention kernels read
+  // (`engine.cpp`, one `heads * latent * nope` and one `heads * head_dim_v * latent` per MLA block),
+  // not the Q8_0/Q4_0 tables they are made from.
+  const std::uint64_t absorb_per_mla =
+      static_cast<std::uint64_t>(config.n_head) * config.n_lora_kv * config.NopeDim() * 4 +
+      static_cast<std::uint64_t>(config.n_head) * config.n_head_dim_v_mla * config.n_lora_kv * 4;
+
+  struct Family {
+    const char* name;
+    std::uint64_t bytes;
+  };
+  std::vector<Family> trunk;
+  const auto add = [&trunk](const char* name, std::uint64_t value) {
+    for (Family& family : trunk) {
+      if (family.name == std::string_view(name)) {
+        family.bytes += value;
+        return;
+      }
+    }
+    trunk.push_back({name, value});
+  };
+
+  std::uint64_t mtp = 0;
+  for (std::uint32_t il = 0; il < config.n_layer_total; ++il) {
+    const LayerWeights& layer = weights.layers[il];
+    // Block `n_layer` is the MTP draft block: its weights are only read when speculation is on.
+    const bool draft = il >= config.n_layer;
+    std::uint64_t here = 0;
+    const auto put = [&](const char* name, std::uint64_t value) {
+      if (draft) {
+        here += value;
+      } else {
+        add(name, value);
+      }
+    };
+
+    if (config.IsKda(il)) {
+      put("kda_proj", sum({bytes(layer.kda_q), bytes(layer.kda_k), bytes(layer.kda_v)}));
+      put("kda_conv",
+          sum({bytes(layer.kda_conv_q), bytes(layer.kda_conv_k), bytes(layer.kda_conv_v)}));
+      put("kda_gate", sum({bytes(layer.kda_f_a), bytes(layer.kda_beta), bytes(layer.kda_a),
+                           bytes(layer.kda_dt), bytes(layer.kda_g_a)}));
+      put("kda_out", sum({bytes(layer.kda_o_norm), bytes(layer.kda_out)}));
+    } else {
+      put("mla_proj", sum({bytes(layer.mla_q), bytes(layer.mla_kv_a),
+                           bytes(layer.mla_kv_a_norm), bytes(layer.mla_gate),
+                           bytes(layer.mla_out)}));
+      put("mla_absorb", absorb_per_mla);
+    }
+
+    if (layer.dense) {
+      put("dense_ffn", sum({bytes(layer.ffn_gate), bytes(layer.ffn_up), bytes(layer.ffn_down)}));
+    } else {
+      put("moe_routed", sum({share(layer.gate_exps), share(layer.up_exps), share(layer.down_exps)}));
+      put("shared_expert", sum({bytes(layer.gate_shexp), bytes(layer.up_shexp),
+                                bytes(layer.down_shexp)}));
+    }
+    put("router", sum({bytes(layer.gate_inp), bytes(layer.exp_probs_b)}));
+    put("norms", sum({bytes(layer.attn_norm), bytes(layer.ffn_norm)}));
+    put("nextn", sum({bytes(layer.nextn_eh_proj), bytes(layer.nextn_enorm),
+                      bytes(layer.nextn_hnorm), bytes(layer.nextn_shared_head_norm)}));
+    mtp += here;
+  }
+
+  // The embedding gather reads one row per token, the output head reads its whole matrix for the
+  // last row's logits (a GEMV over the vocabulary, in both scopes).
+  const std::uint64_t embd =
+      weights.token_embd.Valid() && weights.token_embd.ne[1] != 0
+          ? weights.token_embd.bytes / weights.token_embd.ne[1] * rows
+          : 0;
+  const std::uint64_t head = sum({bytes(weights.output_norm), bytes(weights.output)});
+
+  std::uint64_t total = 0;
+  std::ostringstream out;
+  out << "active-bytes scope=" << (rows <= 1 ? "token" : "pass") << " rows=" << rows
+      << " n_expert=" << config.n_expert << " n_expert_used=" << config.n_expert_used;
+  for (const Family& family : trunk) {
+    out << ' ' << family.name << '=' << family.bytes;
+    total += family.bytes;
+  }
+  out << " head=" << head << " embd=" << embd << " mtp=" << mtp << " total="
+      << (total + head + embd + mtp);
+  return out.str();
+}
+
+std::string DescribeCacheBytes(const Ling3Config& config, std::uint64_t depth) {
+  // Same sizes `engine.cpp` allocates: one F32 `heads * kda_dim^2` delta state and one 9-entry-per-
+  // channel conv state per KDA block, one F32 `latent + n_rot` row per cached position per MLA block.
+  const std::uint64_t kda = config.KdaCount();
+  const std::uint64_t mla = config.MlaCount();
+  const std::uint64_t delta_state =
+      kda * static_cast<std::uint64_t>(config.n_head) * config.n_kda_head_dim *
+      config.n_kda_head_dim * 4;
+  const std::uint64_t conv_state = kda * 9 * config.KdaInner() * 4;
+  const std::uint64_t cache_per_position =
+      mla * (static_cast<std::uint64_t>(config.n_lora_kv) + config.n_rot) * 4;
+
+  std::ostringstream out;
+  out << "cache-bytes depth=" << depth << " kda_delta_state=" << delta_state
+      << " kda_conv_state=" << conv_state << " mla_cache_per_position=" << cache_per_position
+      << " mla_cache=" << cache_per_position * depth
+      << " delta_rule=" << delta_state * kDeltaRulePasses;
+  return out.str();
+}
+
 std::string DescribeWeights(const Ling3Weights& weights) {
   std::ostringstream out;
   out << "tensors: " << weights.tensor_count << ", "

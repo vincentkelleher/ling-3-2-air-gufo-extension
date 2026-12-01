@@ -50,6 +50,55 @@ hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
   src/hip/ops.hip src/hip/vision.hip -o /work/campaign/opgpu
 ```
 
+### Measurement base: active bytes per token, and the stage profile beside them (2026-12-01, GPU exclusive)
+
+The analysis' numbers were checked against what the engine actually reads. `LING3_BYTES=1` makes
+`ling3_air_config_test` sum the mapped `Tensor::bytes` of the tensors each family's launch sites
+consume (routed experts at `n_expert_used / n_expert`), and print them per scope; `LING3_BYTES_DEPTH`
+adds the cached-state half of the traffic from the engine's own buffer sizes. `tools/bytes_per_token.py`
+joins those counts with a `LING3_PROFILE=1` stage log and with `LING3_MOE_TIMING=1`'s per-chunk routed
+stage, prints bytes/ms/GB/s per family, and marks each of the analysis' claims confirmed, contradicted
+or unmeasured. `tools/campaign2/profile_stages.sh` takes the inputs; `tools/bytes_per_token_test.py`
+covers the parsers and the claim arithmetic on the CPU.
+
+One decode token reads **4.915 GB** of weights (trunk; the MTP block's 75 MB is printed separately and
+is only read with speculation) plus 440 MB of delta-rule state traffic and the MLA cache at that depth.
+Decode numbers are one 16-step run at depth 0 on `95fdefb` + this commit; the depth 512/2048/8192
+steps of the same profile read 34.27 / 35.34 / 39.67 ms/token with the MLA attention stage growing
+18.55 -> 24.13 ms and every KDA window flat, i.e. the cache is the only depth-dependent term:
+
+| stage | MB/token | ms/token | GB/s | of 237 GB/s |
+| --- | --- | --- | --- | --- |
+| kda proj | 1 169.8 | 5.57 | **210.0** | 89 % |
+| conv/gate | 798.8 | 5.56 | 143.7 | 61 % |
+| delta (state x6 passes) | 440.4 | 2.28 | 193.2 | 82 % |
+| norm/out | 390.0 | 2.44 | 159.8 | 67 % |
+| **ffn/moe** | 1 727.0 | **15.36** | **112.4** | 47 % |
+| — of which routed experts | 1 516.2 | — | **98.8** | 42 % |
+| mla attention | 325.7 | 2.70 | 120.6 | 51 % |
+| other (norms, embedding) | 0.9 | 0.47 | 1.8 | launch-bound |
+| head (outside the layer windows) | 427.6 | unprofiled | — | — |
+| **layer total** | 4 412.1 | 34.39 | 128.3 | 54 % |
+
+What that changes about the plan:
+
+- **The routed expert stage is confirmed as the single biggest lever**: 15.36 ms of a 34.39 ms step at
+  98.8 GB/s, 42 % of the roofline. At the KDA projection's 210 GB/s it would cost 7.2 ms.
+- **The KDA projections have no bandwidth headroom**: 210 GB/s is 89 % of the measured peak, so the
+  card's "cut the 5.60 ms" can only come from reading fewer bytes, not from a faster kernel. Recorded
+  before spending a branch on it.
+- **conv/gate (143.7 GB/s) and norm/out (159.8 GB/s) are the two KDA stages with headroom**, not the
+  projections: 2.0-1.6x to the roofline.
+- **The prefill routed stage is faster than the analysis claimed**: the same byte model gives
+  4 chunks x 74.6 GB over 1 229.8 ms of `LING3_MOE_TIMING` = **242.8 GB/s**, above the 190-218 GB/s the
+  analysis attributed to it (and 2.5 % above the box's 237 GB/s read probe, i.e. at the aperture's
+  limit). The decode number is therefore 2.5x behind the same kernel class, not 1.8x.
+- **The 4.753 GB/token figure is low**: the engine reads 4.915 GB (the difference is mostly the 117 MB
+  of F32 absorb matrices, which the analysis' model leaves out). Recorded as a correction.
+- The routed-expert bytes agree with the GGUF tensor table to 2.2 % (runner 1.166 GB against 1.193 GB),
+  which is the row-padding the loader's `Tensor::bytes` carries and the table does not; the report
+  prints the delta so a future drift shows up instead of being assumed away.
+
 ### Campaign 2 outcome (2026-11-30, GPU exclusive)
 
 | measurement | baseline | after | change |

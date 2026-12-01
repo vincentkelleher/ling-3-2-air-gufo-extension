@@ -80,4 +80,26 @@ struct Ling3Weights {
 /// One-line-per-type byte summary, for logs and the config test.
 [[nodiscard]] std::string DescribeWeights(const Ling3Weights& weights);
 
+/// Active weight bytes of one pass, by tensor family, from the mapped tensors the kernels read:
+/// `rows == 1` is one decode token (a routed expert is read `n_expert_used / n_expert` of the
+/// table), `rows > 1` is one prefill pass of that width (an expert is read once if any row in the
+/// pass selects it, so the share is `min(rows * n_expert_used, n_expert) / n_expert`). The MTP block
+/// is reported on its own as `mtp`, because it is only read when speculation is on.
+///
+/// This is the counter the campaign-2 "bytes per token" report is computed from: it is the same
+/// `Tensor::bytes` the launch sites hand to the kernels, not a second model of the checkpoint.
+/// Activation and cached-state traffic (the KDA `delta_state`/`conv_state` and the MLA cache) is not
+/// weight traffic and is not in this line; see `DescribeCacheBytes`.
+[[nodiscard]] std::string DescribeActiveBytes(const Ling3Config& config,
+                                              const Ling3Weights& weights,
+                                              std::uint64_t rows);
+
+/// The other half of a step's traffic, from the engine's own buffer sizes (`engine.cpp`): the KDA
+/// delta state and conv state (fixed per layer, one pass each) and the MLA cache, which grows with
+/// `depth` -- one F32 `latent + n_rot` row per cached position per MLA block. The delta rule walks its
+/// state `kDeltaRulePasses` times per token (`LaunchDeltaRuleStepWide`), so the tool scales the state
+/// by that documented constant instead of assuming one pass.
+constexpr std::uint32_t kDeltaRulePasses = 6;
+[[nodiscard]] std::string DescribeCacheBytes(const Ling3Config& config, std::uint64_t depth);
+
 }  // namespace gufo::ext::ling3_air

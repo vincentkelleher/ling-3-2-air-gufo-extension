@@ -59,6 +59,35 @@ int main(int argc, char** argv) {
   }
   std::printf("%s\n", ling::DescribeWeights(weights).c_str());
 
+  // `LING3_BYTES=1` prints the campaign-2 bytes-per-token/pass accounting: one line per scope, from
+  // the mapped tensors the kernels read. `LING3_BYTES_ROWS` sets the pass width (default 2 420, the
+  // pp2048 fixture's row count after framing).
+  if (const char* bytes_knob = std::getenv("LING3_BYTES");
+      bytes_knob != nullptr && std::atoi(bytes_knob) != 0) {
+    const char* rows_env = std::getenv("LING3_BYTES_ROWS");
+    const std::uint64_t rows =
+        rows_env != nullptr && std::atoi(rows_env) > 0 ? std::strtoull(rows_env, nullptr, 10) : 2420;
+    std::printf("%s\n", ling::DescribeActiveBytes(config, weights, 1).c_str());
+    std::printf("%s\n", ling::DescribeActiveBytes(config, weights, rows).c_str());
+    // The MLA cache is the one term that depends on context depth; print it at the depth(s) the
+    // per-change gate measures so the join with `LING3_PROFILE` needs no second model of the cache.
+    // `LING3_BYTES_DEPTH` is a comma-separated list (0,512,2048,8192,32768 by default).
+    const char* depths_env = std::getenv("LING3_BYTES_DEPTH");
+    const std::string depths = depths_env == nullptr ? "0,512,2048,8192,32768" : depths_env;
+    std::size_t start = 0;
+    while (start <= depths.size()) {
+      const std::size_t comma = depths.find(',', start);
+      const std::string one = depths.substr(start, comma - start);
+      if (!one.empty()) {
+        std::printf("%s\n", ling::DescribeCacheBytes(config, std::strtoull(one.c_str(), nullptr, 10)).c_str());
+      }
+      if (comma == std::string::npos) {
+        break;
+      }
+      start = comma + 1;
+    }
+  }
+
   int failures = 0;
   const auto check = [&failures](bool condition, const char* what) {
     if (!condition) {
