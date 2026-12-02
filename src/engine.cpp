@@ -2066,6 +2066,40 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
   const double snapshot_begin = now_ms();
   SnapshotState(start_position);
   const double pass_begin = now_ms();
+  // Verify by decoding the drafted rows one at a time through the token path instead of through one
+  // chunked pass. It is the same arithmetic the chunk pass reproduces (that is what makes the chunk
+  // pass's logits identical), but the token path is the shape these rows are actually shaped like:
+  // measured 96.5 ms for two rows through `PrefillChunk` against 69.7 ms through two `ForwardToken`
+  // calls, because the chunk kernels are built for hundreds of rows. The state after the run is the
+  // state after that many plain steps, so a full acceptance needs no re-feed and a rollback is the
+  // same snapshot restore; the whole mtp loop measured 2.83 -> 2.35 s for 32 tokens (11.3 -> 13.6
+  // tok/s) with 0 failures and every logit delta still exactly 0.
+  // `LING3_VERIFY_SEQ=0` restores the chunked pass.
+  const char* seq_env = std::getenv("LING3_VERIFY_SEQ");
+  if (seq_env == nullptr || seq_env[0] != '0') {
+    const bool warm_seq = m.mtp_warm;
+    m.mtp_warm = false;
+    for (std::size_t row = 0; row < count; ++row) {
+      if (!ForwardToken(tokens[row], start_position + static_cast<std::uint32_t>(row),
+                        error)) {
+        m.mtp_warm = warm_seq;
+        return false;
+      }
+      // `Argmax()` is the same read the caller makes after a token step: the device argmax this
+      // pass just produced, nothing recomputed.
+      argmax_per_row[row] = Argmax();
+    }
+    m.mtp_warm = warm_seq;
+    if (spec_timing) {
+      const double end = now_ms();
+      std::fprintf(stderr,
+                   "[spec] rows %zu at %u (sequential): snapshot %.2f ms, pass %.2f ms, "
+                   "total %.2f ms\n",
+                   count, start_position, pass_begin - snapshot_begin, end - pass_begin,
+                   end - snapshot_begin);
+    }
+    return true;
+  }
   // The full trunk pass, not a stop after the last block's attention: the output
   // head reads the residual after that block's FFN, so the chunk buffer then holds
   // each row's final hidden state. The per-row head is RunOutputHead, the same
@@ -2895,6 +2929,29 @@ void Engine::WarmMtpRows(std::size_t rows, std::uint32_t position0, float* eh_ou
 bool Engine::ForwardMtp(std::int32_t token, std::uint32_t position,
                         std::string* error) {
   Impl& m = *impl_;
+  // `LING3_SPEC_TIMING=1`: what the draft itself costs, beside the verification pass VerifyDrafts
+  // reports. A speculative round is draft + verify + rollback, and the plan could only name them.
+  const bool mtp_timing = std::getenv("LING3_SPEC_TIMING") != nullptr;
+  const auto mtp_now = [] {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  const double mtp_begin = mtp_now();
+  struct MtpTimer {
+    bool on;
+    double begin;
+    std::uint32_t position;
+    ~MtpTimer() {
+      if (on) {
+        std::fprintf(stderr, "[spec] draft at %u: %.2f ms\n", position,
+                     (std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count()) -
+                         begin);
+      }
+    }
+  } mtp_timer{mtp_timing, mtp_begin, position};
   const Ling3Config& c = m.config;
   const auto& weights = m.weights;
   const LayerWeights& layer = weights.layers[c.n_layer];  // block 42

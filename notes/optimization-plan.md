@@ -209,13 +209,34 @@ at short context to 0.88 ms, and `RestoreState` mirrors the captured row count s
 disagree (the mtp test's restore assertions and its 16/16 exactness still pass; the loop moved
 2.85 -> 2.83-2.84 s, i.e. the copy was never the cost at these depths).
 
-What is the cost is that a 2-row verification goes through the **prefill** route: 95 ms for two rows
+What is the cost is that a 2-row verification went through the **prefill** route: 95 ms for two rows
 against ~35 ms for one decode token, 2.7x, because the chunk kernels are shaped for hundreds of rows
 (32-row dense tiles, bucket GEMMs, chunked KDA) and two rows pay their staging without filling them.
-The card's answer is the one to build: a decode-shaped 2-row pass -- two rows sharing each weight read
-(`M=2` GEMVs, a 2-step in-register delta rule, a 2-token MLA, a deduplicated expert gather) -- which
-should cost ~1.05x one decode step. At 40 ms for the pass the round would be ~45 ms for two tokens
-against 70 ms for two plain steps, i.e. the point where speculation starts to pay.
+
+**Accepted: verify through the token path instead of one chunked pass** (`LING3_VERIFY_SEQ`, default
+on; `=0` restores the chunked pass). The drafted rows are shaped like decode steps, so they are run
+as decode steps -- the very path the chunk pass was built to reproduce bit for bit, which makes the
+pass exact by construction rather than by argument:
+
+| measurement | chunked pass | token path |
+| --- | --- | --- |
+| verification pass, 2 rows | 96.5-96.8 ms | **69.5-69.8 ms** |
+| round (snapshot + pass + head) | 101.3 ms | **70.6 ms** |
+| the mtp test's loop, 32 tokens | 2.83-2.84 s (11.3 tok/s) | **2.35-2.36 s (13.6 tok/s)** |
+| 64-token probe | — | 28/37 drafts accepted, 5.18 s, **0 failures**, token/logit delta 0 |
+
+The draft block itself is **2.86 ms** (`LING3_SPEC_TIMING` now times `ForwardMtp` too), so a round is
+draft 2.9 + snapshot 0.9 + verify 69.5. The remaining half of a round in the *test's* loop is the
+caller's own restore-and-re-feed: it restores and re-feeds both tokens after every round even when the
+whole draft was accepted, which the token-path verify has already advanced. Removing that is the
+card's "no redundant trunk re-feeds"; it is local to a caller, and (2 rows x 2 feeds) it is the
+difference between 147 and 74 ms a round at 100 % acceptance.
+
+The M=2 pass is still the thing that makes speculation *pay* -- a round of two plain decode steps costs
+the same 70 ms it does now, so a decode-shaped 2-row pass (two rows sharing each weight read, ~40 ms)
+is what would put a round below two plain steps. The order to take it: first the shared-weight GEMV
+family for the two projection stages (the 358-launch dense dot and the expert dots), then the 2-step
+delta rule and the 2-token MLA, because those two are already at 176-210 GB/s and have less to gain.
 
 #### Decode MLA: the scores read the cache once, not once per head (accepted, 2026-12-01)
 
