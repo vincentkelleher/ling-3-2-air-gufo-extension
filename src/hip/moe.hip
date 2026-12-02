@@ -150,24 +150,34 @@ __global__ void MulKernel(float* out, const float* a, const float* b, int count)
 /// path (shared memory) and the single-row path (thread-local registers/local memory). The order of
 /// every comparison is the reference's, which is what keeps the tie-breaking (a lower expert index
 /// wins an equal score) intact.
+/// One group's top-2 (the router's group score). The scan is sequential inside the group and in the
+/// reference's order, so one thread per group computes exactly what one thread per row computed for
+/// all eight -- `LING3_ROUTER_GROUPS` is a parallelisation, not a reordering.
+__device__ __forceinline__ float RouterGroupScore(const float* scores, int group, int per_group) {
+  float first = -1.0f;
+  float second = -1.0f;
+  for (int k = 0; k < per_group; ++k) {
+    const float value = scores[group * per_group + k];
+    if (value > first) {
+      second = first;
+      first = value;
+    } else if (value > second) {
+      second = value;
+    }
+  }
+  return first + second;
+}
+
 __device__ __forceinline__ void RouterBookkeeping(
     const float* scores, const float* unbiased, float* group_score,
     unsigned char* group_kept, int* best_ids, float* best_scores, int n_expert, int n_group,
-    int group_used, int top_k, int* row_ids) {
+    int group_used, int top_k, int* row_ids, bool groups_precomputed = false,
+    bool kFast = false) {
   const int per_group = n_expert / n_group;
-  for (int g = 0; g < n_group; ++g) {
-    float first = -1.0f;
-    float second = -1.0f;
-    for (int k = 0; k < per_group; ++k) {
-      const float value = scores[g * per_group + k];
-      if (value > first) {
-        second = first;
-        first = value;
-      } else if (value > second) {
-        second = value;
-      }
+  if (!groups_precomputed) {
+    for (int g = 0; g < n_group; ++g) {
+      group_score[g] = RouterGroupScore(scores, g, per_group);
     }
-    group_score[g] = first + second;
   }
   for (int g = 0; g < n_group; ++g) {
     group_kept[g] = 0;
@@ -192,12 +202,17 @@ __device__ __forceinline__ void RouterBookkeeping(
     best_ids[i] = -1;
     best_scores[i] = -1.0f;
   }
+  // `kFast` keeps the current k-th best in a register: the rejection test is the loop's hot path
+  // (every expert that cannot enter the top-k), and `best_scores[top_k - 1]` is a leftover dynamic
+  // index -- spilled to scratch when the array lives in thread 0's locals. The cached value is the
+  // same value, refreshed after each insertion, so the comparison order is unchanged.
+  float kth = best_scores[top_k - 1];
   for (int e = 0; e < n_expert; ++e) {
     if (!group_kept[e / per_group]) {
       continue;
     }
     const float value = scores[e];
-    if (value <= best_scores[top_k - 1]) {
+    if (value <= (kFast ? kth : best_scores[top_k - 1])) {
       continue;
     }
     int position = top_k - 1;
@@ -208,13 +223,26 @@ __device__ __forceinline__ void RouterBookkeeping(
     }
     best_scores[position] = value;
     best_ids[position] = e;
+    if (kFast) {
+      kth = best_scores[top_k - 1];
+    }
   }
   for (int i = 0; i < top_k; ++i) {
     row_ids[i] = best_ids[i];
   }
 }
 
-template <bool BATCHED>
+/// `kShared` puts the bookkeeping in shared memory instead of thread 0's locals. Both compute the
+/// same comparisons in the same order; the difference is where the dynamically indexed arrays live
+/// (a local array indexed by a runtime value is spilled to scratch). Shared memory *alone* measured
+/// worse on the single-row path (2.42 against 2.25 ms/token, -0.84 % end to end, recorded in
+/// notes/optimization-plan.md), so nothing selects it by itself; it is what `kGroups` needs.
+/// `kGroups` gives the eight group scans to eight threads (one group each, same order inside the
+/// group) instead of leaving all eight to thread 0, and keeps the current k-th best in a register
+/// instead of re-reading a dynamically indexed local. It is the shipped single-row form
+/// (`LING3_ROUTER_GROUPS=0` restores the serial one) and implies the shared-memory bookkeeping,
+/// because the threads have to publish their group scores somewhere.
+template <bool BATCHED, bool kShared = false, bool kGroups = false>
 __global__ void RouterKernel(const float* logits, const float* bias, int n_expert,
                             int n_group, int group_used, int top_k, float scale,
                             int* ids, float* weights, int rows, int logits_stride) {
@@ -255,6 +283,13 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
     scores[e] = probability + (bias == nullptr ? 0.0f : bias[e]);
   }
   __syncthreads();
+  if constexpr (kGroups) {
+    if (threadIdx.x < static_cast<unsigned>(n_group)) {
+      shared_group_score[threadIdx.x] =
+          RouterGroupScore(scores, static_cast<int>(threadIdx.x), n_expert / n_group);
+    }
+    __syncthreads();
+  }
   if (threadIdx.x != 0) {
     return;
   }
@@ -272,14 +307,14 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
   unsigned char* group_kept = local_group_kept;
   int* best_ids = local_best_ids;
   float* best_scores = local_best_scores;
-  if constexpr (BATCHED) {
+  if constexpr (BATCHED || kShared || kGroups) {
     group_score = shared_group_score;
     group_kept = shared_group_kept;
     best_ids = shared_best_ids;
     best_scores = shared_best_scores;
   }
   RouterBookkeeping(scores, unbiased, group_score, group_kept, best_ids, best_scores,
-                    n_expert, n_group, group_used, top_k, row_ids);
+                    n_expert, n_group, group_used, top_k, row_ids, kGroups, kShared || kGroups);
 
   // The weights belong to this row's own selection and to this row's own slots: `ids` and
   // `weights` are the batch base pointers, so indexing them here weighted every row with the
@@ -312,6 +347,17 @@ void LaunchRouterSelect(const float* logits, const float* bias,
         reinterpret_cast<int*>(ids), weights, static_cast<int>(rows),
         static_cast<int>(logits_stride));
   } else {
+    // Default on: measured +1.58 / +2.00 / +1.30 % decode at depth 0/512/2048 (3/3 runs each),
+    // with the router-select window itself 2.25 -> 1.76 ms/token, golden 4/4 and 0 of 157 184
+    // logits different from the serial form. `LING3_ROUTER_GROUPS=0` restores it.
+    const char* groups_env = std::getenv("LING3_ROUTER_GROUPS");
+    if (groups_env == nullptr || groups_env[0] != '0') {
+      RouterKernel<false, false, true><<<1, kThreads, 0, stream>>>(
+          logits, bias, static_cast<int>(n_expert), static_cast<int>(n_group),
+          static_cast<int>(group_used), static_cast<int>(top_k), scale,
+          reinterpret_cast<int*>(ids), weights, 1, static_cast<int>(logits_stride));
+      return;
+    }
     RouterKernel<false><<<1, kThreads, 0, stream>>>(
         logits, bias, static_cast<int>(n_expert), static_cast<int>(n_group),
         static_cast<int>(group_used), static_cast<int>(top_k), scale,

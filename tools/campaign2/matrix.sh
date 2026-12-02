@@ -1,7 +1,7 @@
 #!/bin/sh
 # The campaign-level benchmark matrix, as one command.
 #
-#   matrix.sh <label> [quick|full] [arm]
+#   matrix.sh <label> [quick|full|deep] [arm]
 #
 # Covers what the campaign's gate list names beyond the per-change arms (`bench.sh`): prefill at
 # 512/2048/4096/8192 rows, TG128 and TG256, decode at depths 0/512/2048/8192 (and 32768 in `full`
@@ -54,6 +54,9 @@ grep -E '^ +[0-9]+ +[0-9.]+|tg128|decode min' "$OUT/decode-short.log"
 
 DEPTHS="8192"
 [ "$MODE" = "full" ] && DEPTHS="8192 32768"
+# `deep` runs only the 32 768-depth arm, so a session that is short of a full 45-minute window can
+# still fill the one row it is missing.
+[ "$MODE" = "deep" ] && DEPTHS="32768"
 for D in $DEPTHS; do
   C=$((D + 2048))
   env $EXTRA_ENV python3 "$R" --engine "$E" --model "$M" --context "$C" \

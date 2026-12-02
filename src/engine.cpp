@@ -1212,6 +1212,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         dump_at("/work/p_convv_%u.bin", m.kernel_debug, 32, position);
       }
       hip::LaunchSilu(m.cv, m.cv, kda_inner, stream);
+      mark(il, 9);
 
       if (Storage(layer.kda_f_a.type) == hip::kQ8_0) {
         if (!quantize_in_norm) {
@@ -1230,6 +1231,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       hip::LaunchGemv(dev(layer.kda_beta), Storage(layer.kda_beta.type), heads,
                       n_embd, m.h, m.beta_pre, stream);
       hip::LaunchSigmoid(m.beta_pre, m.beta, heads, stream);
+      mark(il, 10);
 
       hip::LaunchL2Norm(m.cq, m.qn, heads, kda_dim, eps, stream);
       hip::LaunchL2Norm(m.ck, m.kn, heads, kda_dim, eps, stream);
@@ -1672,6 +1674,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     double moe_router_ms = 0.0;   // 1 -> 6: norm, the router's dot and its select
     double moe_norm_ms = 0.0;     // 1 -> 8: just the norm and the router's dot
     double moe_gather_ms = 0.0;
+    double conv_silu_ms = 0.0;   // KDA window 3 -> 9: the three conv1d + silu launches
+    double gate_proj_ms = 0.0;   // 9 -> 10: the f_a projection, the gate fit and beta
+    double norm_g_a_ms = 0.0;    // 10 -> 4: the two L2 norms and the g_a projection
     double proj_ms = 0.0;
     double conv_ms = 0.0;
     double delta_ms = 0.0;
@@ -1705,6 +1710,16 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 2], next);
       rest_ms += elapsed;
       if (c.IsKda(il)) {
+        float part = 0.0f;
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 3],
+                            profile_events[il * kProfileSlots + 9]);
+        conv_silu_ms += part;
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 9],
+                            profile_events[il * kProfileSlots + 10]);
+        gate_proj_ms += part;
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 10],
+                            profile_events[il * kProfileSlots + 4]);
+        norm_g_a_ms += part;
         hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots],
                             profile_events[il * kProfileSlots + 3]);
         proj_ms += elapsed;
@@ -1724,6 +1739,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     static double rest_total = 0.0;
     static double ffn_total = 0.0;
     static double moe_router_total = 0.0;
+    static double conv_silu_total = 0.0;
+    static double gate_proj_total = 0.0;
+    static double norm_g_a_total = 0.0;
     static double moe_norm_total = 0.0;
     static double moe_gather_total = 0.0;
     static double proj_total = 0.0;
@@ -1736,6 +1754,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     ffn_total += ffn_ms;
     moe_router_total += moe_router_ms;
     moe_norm_total += moe_norm_ms;
+    conv_silu_total += conv_silu_ms;
+    gate_proj_total += gate_proj_ms;
+    norm_g_a_total += norm_g_a_ms;
     moe_gather_total += moe_gather_ms;
     proj_total += proj_ms;
     conv_total += conv_ms;
@@ -1751,6 +1772,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                    delta_total / tokens_profiled, out_total / tokens_profiled,
                    ffn_total / tokens_profiled, rest_total / tokens_profiled,
                    (attention_total + ffn_total + rest_total) / tokens_profiled);
+      std::fprintf(stderr,
+                   "profile-kda: %ld tokens, conv+silu %.2f, f_a+gate+beta %.2f, "
+                   "norms+g_a %.2f ms/token\n",
+                   tokens_profiled, conv_silu_total / tokens_profiled,
+                   gate_proj_total / tokens_profiled, norm_g_a_total / tokens_profiled);
       std::fprintf(stderr,
                    "profile-moe: %ld tokens, norm+router dot %.2f, router select %.2f, "
                    "routed gather %.2f, shared/dense %.2f ms/token\n",

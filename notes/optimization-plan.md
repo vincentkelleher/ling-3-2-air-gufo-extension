@@ -103,7 +103,7 @@ What that changes about the plan:
 
 `tools/campaign2/matrix.sh <label> [quick|full]` runs the gate list's campaign-level arms in one
 command: prefill at 512/2048/4096/8192 rows, TG128 and TG256, decode at depths 0/512/2048/8192 and --
-with `full` -- 32768, and the MTP pair. Measured on `4f9a889` (`ling3_air_forward_test` sha256
+with `full`/`deep` -- 32768, and the MTP pair. Measured on `4f9a889` (`ling3_air_forward_test` sha256
 `11c2c21afab8…b4234`), medians of 2 runs, decode 16 steps:
 
 | arm | tok/s |
@@ -116,6 +116,7 @@ with `full` -- 32768, and the MTP pair. Measured on `4f9a889` (`ling3_air_forwar
 | decode depth 512 | **28.02** |
 | decode depth 2048 | **26.14** |
 | decode depth 8192 (context 10 240) | **21.40** |
+| decode depth 32768 (context 34 816) | **9.41** (9.40 / 9.42, `matrix.sh base deep`, ~60 min per run) |
 | TG128 / TG256 | **28.36 / 28.31** |
 | MTP speculative loop (32 tokens) | 16/16 drafts accepted, **2.85 s = 11.2 tok/s**, 0 failures |
 
@@ -152,6 +153,55 @@ row is the one that says why all three were aimed at the wrong kernel:
 | rows per warp in the prepared Q4_K expert dot (`LING3_EXPERT_ROWS`) | 2 and 4 output rows per warp sharing the activation item's two 128-bit loads, its scale and its integer sum -- QFN's own `rows_per_wave` map, in our kernel | 2 rows: **-0.67 / -0.14 / -1.40 %** (0/3, 1/3, 0/3 wins); 4 rows: **-0.95 / -0.54 / -0.57 %** (0/3, 1/3, 1/3) | **lost, reverted** (kernel and knob). The dot is not latency-bound on the weight stream, so a second independent stream per lane does not pay for the extra accumulator set and the doubled inner loop |
 
 | four integer products per instruction in the prepared Q4_K expert dot (`LING3_EXPERT_DOT4`) | `v_dot4_i32_i8` on the same two words the element loop reads, replacing 32 `code * a` products per item -- QFN's `ggml_hip_dp4a`, which this repo already had as `VDot4I32I8` | -0.46 / +0.29 / +0.04 %, -0.37 % at depth 8192 (1/3, 2/3, 2/3, 1/3) | **neutral, reverted**; bit-identical (0 of 157 184 logits differ, tokens identical), so the arithmetic is safe and the instruction count was simply not the limit |
+
+#### Router select: the eight group scans on eight threads (accepted, 2026-12-01)
+
+The profile above says the router select costs 2.25 ms/token on ~40 KB, so this is pure bookkeeping.
+Three changes, one lever, `LING3_ROUTER_GROUPS` (default on, `=0` restores the serial form):
+
+| change | effect on the select window |
+| --- | --- |
+| the eight group top-2 scans move from thread 0 to eight threads, one group each (the scan inside a group stays sequential and in the reference's order) | 2.25 -> **1.76 ms/token** |
+| the bookkeeping arrays move to shared memory, since the eight threads have to publish into them | required by the above |
+| the current k-th best is kept in a register instead of re-reading `best_scores[top_k - 1]` (a dynamic index into a local array) on every rejected expert | part of the same 0.49 ms |
+
+Measured, same binary, interleaved, median of 3, wins per arm:
+
+| context / depth | A (serial) | B (groups) | delta | wins |
+| --- | --- | --- | --- | --- |
+| 4096, depth 0 | 28.45 | **28.90** | **+1.58 %** | 3/3 |
+| 4096, depth 512 | 27.99 | **28.55** | **+2.00 %** | 3/3 |
+| 4096, depth 2048 | 26.25 | **26.59** | **+1.30 %** | 3/3 |
+| 12 288, depth 0 | 28.47 | **28.84** | **+1.30 %** | 3/3 |
+| 12 288, depth 512 | 28.16 | **28.38** | **+0.78 %** | 3/3 |
+| 12 288, depth 2048 | 26.32 | **26.48** | **+0.61 %** | 2/3 |
+| 12 288, depth 8192 | 21.59 | **21.67** | +0.37 % (inside noise) | 2/3 |
+
+Gate with the knob on: golden **4/4** token-identical, `ctest -R '^ling3_air'` **12/12**, operator
+suite the documented six/8 baseline failures with unchanged values, and the change is **exact** --
+0 of 157 184 logits differ and the token stream is identical to the serial form, because every
+comparison is the one it replaces in the same order.
+
+**Rejected in the same pass:** moving the arrays to shared memory *without* parallelising the scans
+(`LING3_ROUTER_SMEM`, now removed) measured **2.42 ms** on the select window, worse than the 2.25 ms
+locals form, and **-0.84 / -0.57 / -0.57 %** end to end (0/3, 1/3, 1/3 wins). Shared memory alone pays
+for itself only once eight threads write it.
+
+#### The KDA conv/gate window's own split (2026-12-01)
+
+`LING3_PROFILE=1` now also brackets the KDA conv/gate window (marks 9 after the three conv+silu
+launches, 10 after the f_a/gate/beta group):
+
+| part | ms/token | bytes | achieved |
+| --- | --- | --- | --- |
+| conv1d q/k/v + silu (6 launches a block, 210 a token) | 0.69 | ~7 MB | launch-bound |
+| **f_a projection + gate fit + beta** | **2.92** | 389 MB (f_a) + 11 MB (beta) | **133 GB/s** |
+| the two L2 norms + g_a projection | 2.05 | 389 MB | **190 GB/s** |
+
+The two big GEMVs are the same shape (4 096 x 2 560) and differ by 1.4x, which localises the gap to
+the small kernels sharing the f_a segment -- the `kda_beta` GEMV is 32 rows x 2 560 (327 KB) and is
+pure latency, as is the gate fit. That is the next KDA lever, ahead of anything to do with the
+projections (which the byte map says are already at 210 GB/s).
 
 #### Where the ffn/moe stage's 15.2 ms actually goes (2026-12-01)
 
