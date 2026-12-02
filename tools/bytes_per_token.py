@@ -422,7 +422,7 @@ def format_claims(verdicts, bandwidth):
         value = verdict["value"]
         if value is None:
             shown = "unmeasured" + (f" ({verdict['note']})" if verdict["note"] else "")
-        elif verdict["measure"].endswith("bytes") or verdict["measure"] == "total_bytes":
+        elif "bytes" in verdict["measure"]:
             shown = f"{value / 1e9:.3f} GB"
         elif verdict["measure"].startswith("gb_s"):
             shown = f"{value:.1f} GB/s"
@@ -431,7 +431,7 @@ def format_claims(verdicts, bandwidth):
         expect = verdict["expect"]
         if isinstance(expect, (tuple, list)):
             wanted = f"{expect[0]:.0f}-{expect[1]:.0f}"
-        elif verdict["measure"].endswith("bytes") or verdict["measure"] == "total_bytes":
+        elif "bytes" in verdict["measure"]:
             wanted = f"{expect / 1e9:.3f} GB"
         elif verdict["measure"].startswith("gb_s"):
             wanted = f"{expect:.1f} GB/s"
