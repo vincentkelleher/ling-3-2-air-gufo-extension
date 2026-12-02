@@ -1230,10 +1230,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       hip::LaunchKdaGate(m.gate_pre, static_cast<const float*>(dev(layer.kda_dt)),
                          static_cast<const float*>(dev(layer.kda_a)), m.kda_gate,
                          kda_inner, kda_dim, c.kda_gate_lower_bound, stream);
+      mark(il, 10);
       hip::LaunchGemv(dev(layer.kda_beta), Storage(layer.kda_beta.type), heads,
                       n_embd, m.h, m.beta_pre, stream);
       hip::LaunchSigmoid(m.beta_pre, m.beta, heads, stream);
-      mark(il, 10);
+      mark(il, 11);
 
       hip::LaunchL2Norm(m.cq, m.qn, heads, kda_dim, eps, stream);
       hip::LaunchL2Norm(m.ck, m.kn, heads, kda_dim, eps, stream);
@@ -1699,7 +1700,8 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     double moe_gather_ms = 0.0;
     double conv_silu_ms = 0.0;   // KDA window 3 -> 9: the three conv1d + silu launches
     double gate_proj_ms = 0.0;   // 9 -> 10: the f_a projection, the gate fit and beta
-    double norm_g_a_ms = 0.0;    // 10 -> 4: the two L2 norms and the g_a projection
+    double beta_ms = 0.0;        // 10 -> 11: the beta GEMV (32 rows) and its sigmoid
+    double norm_g_a_ms = 0.0;    // 11 -> 4: the two L2 norms and the g_a projection
     double proj_ms = 0.0;
     double conv_ms = 0.0;
     double delta_ms = 0.0;
@@ -1741,6 +1743,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                             profile_events[il * kProfileSlots + 10]);
         gate_proj_ms += part;
         hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 10],
+                            profile_events[il * kProfileSlots + 11]);
+        beta_ms += part;
+        hipEventElapsedTime(&part, profile_events[il * kProfileSlots + 11],
                             profile_events[il * kProfileSlots + 4]);
         norm_g_a_ms += part;
         hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots],
@@ -1764,6 +1769,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     static double moe_router_total = 0.0;
     static double conv_silu_total = 0.0;
     static double gate_proj_total = 0.0;
+    static double beta_total = 0.0;
     static double norm_g_a_total = 0.0;
     static double moe_norm_total = 0.0;
     static double moe_gather_total = 0.0;
@@ -1779,6 +1785,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     moe_norm_total += moe_norm_ms;
     conv_silu_total += conv_silu_ms;
     gate_proj_total += gate_proj_ms;
+    beta_total += beta_ms;
     norm_g_a_total += norm_g_a_ms;
     moe_gather_total += moe_gather_ms;
     proj_total += proj_ms;
@@ -1796,10 +1803,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                    ffn_total / tokens_profiled, rest_total / tokens_profiled,
                    (attention_total + ffn_total + rest_total) / tokens_profiled);
       std::fprintf(stderr,
-                   "profile-kda: %ld tokens, conv+silu %.2f, f_a+gate+beta %.2f, "
+                   "profile-kda: %ld tokens, conv+silu %.2f, f_a+gate %.2f, beta %.2f, "
                    "norms+g_a %.2f ms/token\n",
                    tokens_profiled, conv_silu_total / tokens_profiled,
-                   gate_proj_total / tokens_profiled, norm_g_a_total / tokens_profiled);
+                   gate_proj_total / tokens_profiled, beta_total / tokens_profiled,
+                   norm_g_a_total / tokens_profiled);
       std::fprintf(stderr,
                    "profile-moe: %ld tokens, norm+router dot %.2f, router select %.2f, "
                    "routed gather %.2f, shared/dense %.2f ms/token\n",

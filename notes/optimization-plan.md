@@ -308,6 +308,20 @@ cannot share with anyone. Making it pay needs the positions split across blocks 
 split-K form, which changes the per-head summation order -- so it stays opt-in off and is recorded as a
 lever that needs a different design rather than a bigger `G`.
 
+#### Three more decode levers, measured: one kept (verify), two rejected (2026-12-02)
+
+| lever | what it did | measurement | verdict |
+| --- | --- | --- | --- |
+| `LING3_GEMV_SPREAD` — a small-row GEMV gets one warp per block so its warps spread over the CUs instead of packing into four blocks | the KDA `beta` projection is 32 rows x 2 560 (11 MB a token) and cost 1.03 ms/token, so the hypothesis was CU residency | beta window 1.03 -> **1.01-1.02 ms**, end to end +0.35 / +0.10 / +0.04 % (2/3, 1/3, 1/3 wins) | **neutral, reverted.** The 1.03 ms is the dot itself: 80 dependent loads per lane with 32 warps is a latency chain no residency change touches |
+| `LING3_VERIFY_SEQ` — the speculative verification runs the drafted rows through the token path instead of one chunked prefill pass | 2 rows through `PrefillChunk` cost 96.5 ms; through the token path 69.5 ms | round 101.3 -> **70.6 ms**, mtp loop 2.83 -> **2.35 s**/32 tokens, 64-token probe **exact** | **kept, default on** |
+| `LING3_SPEC_TIMING` — the round's parts | — | draft **2.86 ms**, snapshot 0.88, verify 69.5, head 3.9 | measurement, kept |
+
+The KDA window now resolves completely (depth 0): conv+silu **0.62-0.71**, `f_a`+gate fit **1.99**
+(195 GB/s), `beta` **1.03** (11 GB/s, the latency chain above), the two L2 norms + `g_a` **2.05**
+(190 GB/s). The only fat left in it is `beta`, and the way to take it is to fold its 32 rows into the
+`f_a` launch (same per-row dot, run concurrently with `f_a`'s 4 096 rows so the 24 us chain hides
+inside ~57 us of work) rather than to make the launch faster on its own.
+
 #### The KDA conv/gate window's own split (2026-12-01)
 
 `LING3_PROFILE=1` now also brackets the KDA conv/gate window (marks 9 after the three conv+silu
