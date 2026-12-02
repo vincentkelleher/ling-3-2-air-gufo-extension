@@ -75,6 +75,80 @@ __global__ void ScoresKernel(const float* q_abs, const float* q_pe,
   }
 }
 
+/// `G` heads against one cache row: `ScoresKernel` gives a block one head and walks `cache_len`
+/// positions, so the cache is read once per head -- at depth 8192 that is 16 x 18.9 MB of L2 traffic
+/// per layer to move 18.9 MB from DRAM, which is why the decode attention stage grows from 2.7 to
+/// 8.4 ms between depth 0 and 8192 while its cache bytes only reach 151 MB. Each thread here keeps
+/// `G` accumulators and reads the row once (the group's `G x 512` query words stay in L1), so the
+/// cache traffic falls by `G`. Every head's dot is still the same serial 512 + 64 term sum in the
+/// same order, so the scores are bit-identical to `ScoresKernel`'s.
+template <int G>
+__global__ void MlaScoresMultiHeadKernel(const float* q_abs, const float* q_pe,
+                                         const float* cache, int heads, int cache_len,
+                                         int tile, float* scores) {
+  const int head0 = blockIdx.x * G;
+  if (head0 >= heads) {
+    return;
+  }
+  const int begin = blockIdx.y * tile;
+  const int end = begin + tile < cache_len ? begin + tile : cache_len;
+  for (int p = begin + threadIdx.x; p < end; p += blockDim.x) {
+    const float* token = cache + static_cast<std::size_t>(p) * kMlaCacheStride;
+    float sum[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+      sum[g] = 0.0f;
+    }
+    for (std::size_t i = 0; i < kMlaLatent; ++i) {
+      const float value = token[i];
+#pragma unroll
+      for (int g = 0; g < G; ++g) {
+        sum[g] += q_abs[(static_cast<std::size_t>(head0) + g) * kMlaLatent + i] * value;
+      }
+    }
+    for (std::size_t j = 0; j < kMlaRope; ++j) {
+      const float value = token[kMlaLatent + j];
+#pragma unroll
+      for (int g = 0; g < G; ++g) {
+        sum[g] += q_pe[(static_cast<std::size_t>(head0) + g) * kMlaRope + j] * value;
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+      scores[(static_cast<std::size_t>(head0) + g) * cache_len + p] = sum[g] * kMlaScoreScale;
+    }
+  }
+}
+
+/// `G` heads' latent sums from one pass over the cache, for the same reason: `LatentSumKernel`
+/// reads the cache once per head. Thread `i` owns latent column `i` of all `G` heads and walks the
+/// positions in the same order, so each head's sum is the one `LatentSumKernel` computes.
+template <int G>
+__global__ void MlaLatentSumMultiHeadKernel(const float* probs, const float* cache,
+                                            int heads, int cache_len, float* latent) {
+  const int head0 = blockIdx.x * G;
+  const int i = threadIdx.x;
+  if (head0 >= heads || i >= static_cast<int>(kMlaLatent)) {
+    return;
+  }
+  float sum[G];
+#pragma unroll
+  for (int g = 0; g < G; ++g) {
+    sum[g] = 0.0f;
+  }
+  for (int p = 0; p < cache_len; ++p) {
+    const float value = cache[static_cast<std::size_t>(p) * kMlaCacheStride + i];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+      sum[g] += probs[(static_cast<std::size_t>(head0) + g) * cache_len + p] * value;
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < G; ++g) {
+    latent[(static_cast<std::size_t>(head0) + g) * kMlaLatent + i] = sum[g];
+  }
+}
+
 __global__ void SoftmaxKernel(float* scores, int heads, int cache_len) {
   const int head = blockIdx.x;
   if (head >= heads) {
@@ -1212,6 +1286,51 @@ void LaunchMlaScores(const float* q_abs, const float* q_pe, const float* cache,
   ScoresKernel<<<static_cast<int>(heads), kThreads, 0, stream>>>(
       q_abs, q_pe, cache, static_cast<int>(heads), static_cast<int>(cache_len),
       scores);
+}
+
+void LaunchMlaScoresMulti(const float* q_abs, const float* q_pe, const float* cache,
+                          std::size_t heads, std::size_t cache_len, int group,
+                          float* scores, hipStream_t stream) {
+  // Blocks: one per head group and position tile, targeting enough blocks to fill the CUs
+  // (`kCus` is the measured 40 of this APU's gfx1151). A short cache falls back to one tile.
+  constexpr int kCus = 40;
+  const int groups = static_cast<int>((heads + group - 1) / group);
+  int tiles = kCus / groups;
+  if (tiles < 1) {
+    tiles = 1;
+  }
+  const int tile = static_cast<int>((cache_len + tiles - 1) / tiles);
+  const dim3 grid(static_cast<unsigned>(groups),
+                  static_cast<unsigned>((static_cast<int>(cache_len) + tile - 1) / tile));
+  if (group == 16) {
+    MlaScoresMultiHeadKernel<16><<<grid, kThreads, 0, stream>>>(
+        q_abs, q_pe, cache, static_cast<int>(heads), static_cast<int>(cache_len), tile,
+        scores);
+  } else if (group == 8) {
+    MlaScoresMultiHeadKernel<8><<<grid, kThreads, 0, stream>>>(
+        q_abs, q_pe, cache, static_cast<int>(heads), static_cast<int>(cache_len), tile,
+        scores);
+  } else {
+    MlaScoresMultiHeadKernel<4><<<grid, kThreads, 0, stream>>>(
+        q_abs, q_pe, cache, static_cast<int>(heads), static_cast<int>(cache_len), tile,
+        scores);
+  }
+}
+
+void LaunchMlaLatentSumMulti(const float* probs, const float* cache, std::size_t heads,
+                             std::size_t cache_len, int group, float* latent,
+                             hipStream_t stream) {
+  const int groups = static_cast<int>((heads + group - 1) / group);
+  if (group == 16) {
+    MlaLatentSumMultiHeadKernel<16><<<groups, static_cast<int>(kMlaLatent), 0, stream>>>(
+        probs, cache, static_cast<int>(heads), static_cast<int>(cache_len), latent);
+  } else if (group == 8) {
+    MlaLatentSumMultiHeadKernel<8><<<groups, static_cast<int>(kMlaLatent), 0, stream>>>(
+        probs, cache, static_cast<int>(heads), static_cast<int>(cache_len), latent);
+  } else {
+    MlaLatentSumMultiHeadKernel<4><<<groups, static_cast<int>(kMlaLatent), 0, stream>>>(
+        probs, cache, static_cast<int>(heads), static_cast<int>(cache_len), latent);
+  }
 }
 
 void LaunchMlaSoftmax(float* scores, std::size_t heads, std::size_t cache_len,

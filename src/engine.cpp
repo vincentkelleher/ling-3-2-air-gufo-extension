@@ -1402,8 +1402,21 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         dump_raw("/work/d5_qabs.bin", m.q_abs, heads * latent);
         dump_raw("/work/d5_cache.bin", m.mla_cache[il], latent + c.n_rot);
       }
-      hip::LaunchMlaScores(m.q_abs, m.q_pe, m.mla_cache[il], heads, position + 1,
-                           m.scores, stream);
+      // `LING3_MLA_SCORES_MH=<group>`: `group` heads share each cache row, so the decode scores read
+      // the cache `heads / group` times instead of `heads` times (bit-identical: every head keeps its
+      // own serial 512 + 64 term sum). Default 16 -- the whole head count in one pass -- measured
+      // +1.67 % at depth 2048 and +5.17 % at depth 8192, neutral at depth 0/512; `=0` restores the
+      // per-head kernel. The latent sum's multi-head form measured -1.25 % (it drops the grid from
+      // 16 blocks to 1) and is opt-in only, `LING3_MLA_LATENT_MH=16`.
+      const char* scores_mh_env = std::getenv("LING3_MLA_SCORES_MH");
+      const int scores_group = scores_mh_env != nullptr ? std::atoi(scores_mh_env) : 16;
+      if (scores_group >= 4) {
+        hip::LaunchMlaScoresMulti(m.q_abs, m.q_pe, m.mla_cache[il], heads, position + 1,
+                                  scores_group > 16 ? 16 : scores_group, m.scores, stream);
+      } else {
+        hip::LaunchMlaScores(m.q_abs, m.q_pe, m.mla_cache[il], heads, position + 1,
+                             m.scores, stream);
+      }
       if (il == 5) {
         dump_raw("/work/d5_scores.bin", m.scores, heads * (position + 1));
       }
@@ -1425,8 +1438,16 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                      position, probs[0], position > 0 ? probs[1] : 0.0f,
                      probs[position + 1], position > 0 ? probs[position + 2] : 0.0f);
       }
-      hip::LaunchMlaLatentSum(m.scores, m.mla_cache[il], heads, position + 1,
-                              m.latent, stream);
+      const char* latent_mh_env = std::getenv("LING3_MLA_LATENT_MH");
+      const int latent_group = latent_mh_env != nullptr ? std::atoi(latent_mh_env) : 0;
+      if (latent_group >= 4) {
+        hip::LaunchMlaLatentSumMulti(m.scores, m.mla_cache[il], heads, position + 1,
+                                     latent_group > 16 ? 16 : latent_group, m.latent,
+                                     stream);
+      } else {
+        hip::LaunchMlaLatentSum(m.scores, m.mla_cache[il], heads, position + 1,
+                                m.latent, stream);
+      }
       if (il == 5) {
         report_buf("mla q_abs", m.q_abs, heads * latent);
         report_buf("mla probs", m.scores, heads * (position + 1));

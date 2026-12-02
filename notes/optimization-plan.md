@@ -190,6 +190,38 @@ comparison is the one it replaces in the same order.
 locals form, and **-0.84 / -0.57 / -0.57 %** end to end (0/3, 1/3, 1/3 wins). Shared memory alone pays
 for itself only once eight threads write it.
 
+#### Decode MLA: the scores read the cache once, not once per head (accepted, 2026-12-01)
+
+`ScoresKernel` gives a block one head and walks `cache_len` positions with 128 threads, so the MLA
+cache is read **once per head** -- 16 times per layer -- to move it from DRAM once. That is why the
+decode attention stage grows from 2.71 ms at depth 0 to 8.4 ms at depth 8192 while the cache itself
+only reaches 151 MB: the bytes are DRAM-sized but the traffic is L2-sized, which is exactly the
+"L2-bound, not DRAM-bound" reading the FP16 KV shadow produced (a 3.6x cut in key bytes bought 6 %).
+
+`MlaScoresMultiHeadKernel<G>` keeps `G` accumulators per thread and reads each cache row once, so the
+traffic falls by `G`; the group's `G x 512` query words stay in L1. The grid becomes (heads/G) x
+position tiles, sized to 40 blocks (this APU's CU count), so parallelism is unchanged. Every head's dot
+is still the same serial 512 + 64 term sum in the same order, so the scores are **bit-identical** --
+0 of 157 184 logits differ from the per-head kernel and the token stream is identical.
+
+| arm | A (per head) | B (16 heads per row) | delta | wins |
+| --- | --- | --- | --- | --- |
+| depth 0 | 28.88 | 28.80 | -0.28 % | 1/3 (neutral: one cached position) |
+| depth 512 | 28.53 | 28.57 | +0.14 % | 2/3 (neutral) |
+| depth 2048 | 26.76 | **27.20** | **+1.64 %** | 3/3 |
+| depth 8192 | 21.74 | **22.94** | **+5.52 %** | 3/3 |
+
+Gate: golden **4/4**, `ctest -R '^ling3_air'` **12/12**, operator suite at its documented baseline.
+Ships on by default; `LING3_MLA_SCORES_MH=0` restores the per-head kernel, `=4`/`=8` select smaller
+groups.
+
+**Rejected in the same pass:** the same grouping for the latent sum
+(`MlaLatentSumMultiHeadKernel`, `LING3_MLA_LATENT_MH`) measured **-1.25 %** at depth 2048 (0/2): it
+collapses the grid from 16 blocks to 1, and that block is bound by a serial walk over the positions it
+cannot share with anyone. Making it pay needs the positions split across blocks with a combine -- the
+split-K form, which changes the per-head summation order -- so it stays opt-in off and is recorded as a
+lever that needs a different design rather than a bigger `G`.
+
 #### The KDA conv/gate window's own split (2026-12-01)
 
 `LING3_PROFILE=1` now also brackets the KDA conv/gate window (marks 9 after the three conv+silu

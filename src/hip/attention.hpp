@@ -32,6 +32,17 @@ void LaunchMlaAbsorbQRows(const float* q_nope, const float* wk_b, float* q_abs,
 
 /// Scores of one query against `cache_len` cached tokens, scaled by
 /// `kMlaScoreScale`; `scores` holds `heads * cache_len` floats.
+/// The same scores with `group` heads sharing each cache row, so the cache is read `heads / group`
+/// times instead of `heads` times per layer. Bit-identical to `LaunchMlaScores`.
+void LaunchMlaScoresMulti(const float* q_abs, const float* q_pe, const float* cache,
+                          std::size_t heads, std::size_t cache_len, int group,
+                          float* scores, hipStream_t stream);
+
+/// And the latent sum, same grouping. Bit-identical to `LaunchMlaLatentSum`.
+void LaunchMlaLatentSumMulti(const float* probs, const float* cache, std::size_t heads,
+                             std::size_t cache_len, int group, float* latent,
+                             hipStream_t stream);
+
 void LaunchMlaScores(const float* q_abs, const float* q_pe, const float* cache,
                      std::size_t heads, std::size_t cache_len, float* scores,
                      hipStream_t stream);
