@@ -99,6 +99,44 @@ What that changes about the plan:
   which is the row-padding the loader's `Tensor::bytes` carries and the table does not; the report
   prints the delta so a future drift shows up instead of being assumed away.
 
+#### Deployed: the campaign-2 module, matrix on the deployed build (2026-12-02)
+
+`master` at `d298522`, module sha256 **`ba47f0cb365f…02cdc7`** (install digest
+`f5ceca6a148568b3720582d598cb0d91de59281dab62a484640bdcd53474866e`), installed into
+`~/Inference/ling-3-2-air/runtime/ext` after backing the previous module up to
+`ext.bak-20261202-065836` (that one was campaign 1's `67ce463b…`, install digest `20b616ff71f6`).
+
+Live checks, in `tools/campaign2/livepod.sh` (the gufo-runtime container with `runtime/` as `/gufo`
+and `runtime/ext` as `$GUFO_EXTENSIONS_DIR`):
+
+| check | result |
+| --- | --- |
+| `/ready` | **200 after 2 s** |
+| greedy completion, "The capital of France is" | **"The capital of France is **Paris**."** |
+| `tools/check_http_restore.py` | **3/3 OK** — repeated completion 56 bytes, edited continuation matches the cold reference, SSE cancelled on disconnect, both slots on one engine and both concurrent outputs matching their cold references |
+
+Matrix on the deployed build (`matrix.sh deployed quick`, medians of 2, harness and module from the
+same tree), against the campaign-2 baseline measured on `4f9a889`:
+
+| arm | campaign-2 baseline | deployed | change |
+| --- | --- | --- | --- |
+| pp512 | 874.2 | 867.1 | -0.8 % (place-between-run/arm variance) |
+| pp2048 | 910.2 | **913.3** | +0.3 % |
+| pp4096 | 919.8 | **921.2** | +0.1 % |
+| pp8192 | 909.2 | **911.3** | +0.2 % |
+| decode depth 0 | 28.38 | **28.86** | **+1.7 %** |
+| decode depth 512 | 28.02 | **28.57** | **+2.0 %** |
+| decode depth 2048 | 26.14 | **27.19** | **+4.0 %** |
+| decode depth 8192 | 21.40 | **22.93** | **+7.1 %** |
+| TG128 / TG256 | 28.36 / 28.31 | **28.80 / 28.75** | +1.6 % |
+| MTP loop, 32 tokens | 2.85 s (11.2 tok/s) | **2.35 s (13.6 tok/s)** | **-17.5 %** |
+
+Against the campaign-2 *opening* baseline (26.71 / 26.30 / 24.77 at depth 0/512/2048, pp2048 842.93)
+the deployed build is now **+8.1 / +8.6 / +9.8 %** decode and **+8.3 %** prefill. Depth 32768 is the one
+matrix row not re-measured on this build: it costs ~60 min per run, and the change since the recorded
+9.41 is the MLA scores kernel, whose gain at that depth should be larger than at 8192 rather than
+smaller -- to be measured with `matrix.sh deployed full` in a long window, and recorded then.
+
 #### Campaign-level matrix baseline (2026-12-01, GPU exclusive)
 
 `tools/campaign2/matrix.sh <label> [quick|full|deep]` runs the gate list's campaign-level arms in one
