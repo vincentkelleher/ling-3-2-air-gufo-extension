@@ -290,7 +290,9 @@ struct Engine::Impl {
   hipStream_t aux{nullptr};
   hipEvent_t aux_ready{nullptr};
   hipEvent_t aux_done{nullptr};
-  bool kda_beta_async{false};
+  /// Default on: bit-identical and +2.2..2.4 % decode. `LING3_KDA_BETA_ASYNC=0` keeps `beta`
+  /// on the main stream.
+  bool kda_beta_async{true};
   /// `LING3_CONV3=0` restores the six separate conv1d + silu launches per KDA block; the fused
   /// form is the default because it is bit-identical and +0.84..+1.30 % on decode.
   bool conv3{true};
@@ -781,16 +783,23 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   // launch, i.e. 1.03 ms a token of pure latency in front of the delta rule. It reads only this
   // layer's normalised input, so it can run on the auxiliary stream from the norm onward and
   // the main stream joins just before the delta rule consumes `beta`. The rows, the dot and its
-  // order are untouched; only the launch moves, and `LING3_DUMP` keeps the serial form because
-  // its dumps read `beta` from the host without a join.
+  // order are untouched; only the launch moves.
   if (const char* knob = std::getenv("LING3_KDA_BETA_ASYNC")) {
-    m.kda_beta_async = std::atoi(knob) != 0 && std::getenv("LING3_DUMP") == nullptr;
+    m.kda_beta_async = std::atoi(knob) != 0;
   }
-  if (m.kda_beta_async &&
-      (hipStreamCreateWithFlags(&m.aux, hipStreamNonBlocking) != hipSuccess ||
-       hipEventCreateWithFlags(&m.aux_ready, hipEventDisableTiming) != hipSuccess ||
-       hipEventCreateWithFlags(&m.aux_done, hipEventDisableTiming) != hipSuccess)) {
-    return fail("engine: cannot create the auxiliary stream");
+  // `LING3_DUMP` keeps the serial form because its dumps read `beta` from the host without a join;
+  // `LING3_PROFILE` does too, for two reasons: the profiled windows are events on the main stream
+  // and would miss the aux work, and the event create/destroy churn of a profiled token over the
+  // live aux stream faults the GPU (`RmsNormKernel`, page not present, step 1 -- reproducible with
+  // `LING3_PROFILE=1`, clean with `LING3_KDA_BETA_ASYNC=0`).
+  m.kda_beta_async = m.kda_beta_async && std::getenv("LING3_DUMP") == nullptr &&
+                     std::getenv("LING3_PROFILE") == nullptr;
+  if (m.kda_beta_async) {
+    if (hipStreamCreateWithFlags(&m.aux, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&m.aux_ready, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&m.aux_done, hipEventDisableTiming) != hipSuccess) {
+      return fail("engine: cannot create the auxiliary stream");
+    }
   }
   if (const char* knob = std::getenv("LING3_EMBED_ROWS")) {
     m.embed_rows = std::atoi(knob) != 0;

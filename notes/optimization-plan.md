@@ -372,6 +372,41 @@ Two harness fixes came out of this measurement and are committed with it: `bench
 fills a depth one decode step per token, so the context has to exceed the depth) -- it now takes
 `--context`; and `bitident.sh` did not unset an empty `LING3_PROMPT_FILE`, the trap the README names.
 
+#### The KDA `beta` dot on the auxiliary stream (2026-12-02)
+
+`beta` is 32 rows x 2 560: one warp a row, 80 dependent loads a lane, 24 us a launch, i.e. **1.03 ms a
+token of pure latency** in front of the delta rule. Nothing inside the launch can be widened -- one row
+per head, and each row's partials are a serial chain -- but it reads only that layer's normalised input,
+which the norm has already produced, so it can start on a second non-blocking stream as soon as the norm
+is enqueued, and the main stream joins on an event just before the delta rule consumes `beta`. The
+rows, the dot and its summation order are untouched; only the launch moves, so the result is
+**bit-identical**: 0 of 157 184 logits differ and the token stream is identical.
+
+| arm | A (serial) | B (aux stream) | delta | wins |
+| --- | --- | --- | --- | --- |
+| depth 0 | 29.09 | **29.74** | **+2.23 %** | 3/3 |
+| depth 512 | 28.81 | **29.50** | **+2.40 %** | 3/3 |
+| depth 2048 | 27.31 | **27.93** | **+2.27 %** | 3/3 |
+| depth 8192 | 22.73 | **23.26** | **+2.31 %** | 2/2 |
+
+Gate: golden **4/4**, `ctest -R '^ling3_air'` **12/12**, operator suite at its documented
+8-failure baseline -- the suite links `src/hip/*.hip` only and never the engine, so this change cannot
+reach it. Ships on by default; `LING3_KDA_BETA_ASYNC=0` restores the serial launch.
+
+**The trap the profile found:** `LING3_PROFILE=1` together with the aux stream faults the GPU --
+`RmsNormKernel`, "page not present", at step 1 -- and `LING3_KDA_BETA_ASYNC=0` under the same profile
+runs clean. A profiled token creates and destroys ~`n_layer` x 12 timing events on the main stream, and
+that churn over a second stream that still holds queued work is what breaks. Both knobs now force the
+serial form, which the profile needs anyway: its windows are events on the main stream and cannot see
+aux work, so a profiled run of the async form would report a window that is missing the `beta` dot.
+
+**Rejected in the same pass:** the same move for the shared expert (`LING3_MOE_SHARED_ASYNC`, its
+gate/up on the aux stream while the routed gather runs on the main one). It was reverted unmeasured
+rather than shipped: its profiled arms fault exactly as above, and the interleaved A/B was not carried to
+a number worth recording. The aux-stream mechanism itself is validated by the `beta` result; a retry
+should re-derive the shared expert's split with its own `aux_done` join and measure it in the serial
+profile form.
+
 #### Where the ffn/moe stage's 15.2 ms actually goes (2026-12-01)
 
 The three rejections above only make sense once the stage is measured from the inside, so
