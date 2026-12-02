@@ -18,12 +18,13 @@ DECODE_RE = re.compile(r"([0-9.]+) tok/s over [0-9]+ steps")
 PREFILL_RE = re.compile(r"prefill: (\d+) tokens in ([0-9.]+) s = ([0-9.]+) tok/s")
 
 
-def run(binary, steps, depth, prefill=False, prompt_file=None, extra=None):
+def run(binary, steps, depth, prefill=False, prompt_file=None, extra=None,
+        context="4096"):
     env = dict(os.environ)
     env.pop("LING3_PROMPT_FILE", None)
     env["LING3_GGUF"] = MODEL
     env["LING3_DEPTH"] = str(depth)
-    env["LING3_CONTEXT"] = "4096"
+    env["LING3_CONTEXT"] = str(context)
     if extra:
         env.update(extra)
     if prefill:
@@ -54,6 +55,10 @@ def main():
     parser.add_argument("--prefill", action="store_true")
     parser.add_argument("--prompt-file", default="/work/pp2048.txt")
     parser.add_argument("--expect-rows", type=int, default=3381)
+    parser.add_argument("--context", default="4096",
+                        help="LING3_CONTEXT for every arm; must exceed the deepest depth "
+                             "(the harness fills a depth one decode step per token, so a "
+                             "depth above the context faults in the MLA append)")
     parser.add_argument("--env-a", action="append", default=[], metavar="K=V",
                         help="env for arm A (default: arm B's env minus the knob)")
     parser.add_argument("--env-b", action="append", default=[], metavar="K=V",
@@ -74,8 +79,8 @@ def main():
     for depth in args.depths:
         a, b = [], []
         for _ in range(args.reps):
-            a.append(run(args.a, 16, depth, extra=env_a)[0])
-            b.append(run(args.b, 16, depth, extra=env_b)[0])
+            a.append(run(args.a, 16, depth, extra=env_a, context=args.context)[0])
+            b.append(run(args.b, 16, depth, extra=env_b, context=args.context)[0])
         ma, mb = statistics.median(a), statistics.median(b)
         wins = sum(1 for x, y in zip(a, b) if y > x)
         print(f"decode depth {depth:>5}: A {ma:7.2f}  B {mb:7.2f}  "
@@ -90,17 +95,19 @@ def main():
             # and a settled clock, which is worth ~0.1 % on this box.
             if rep % 2 == 1:
                 rbf, rows_b = run(args.b, 1, 0, prefill=True,
-                                  prompt_file=args.prompt_file, extra=env_b)
+                                  prompt_file=args.prompt_file, extra=env_b,
+                                  context=args.context)
                 raf, rows_a = run(args.a, 1, 0, prefill=True,
-                                  prompt_file=args.prompt_file, extra=env_a)
+                                  prompt_file=args.prompt_file, extra=env_a,
+                                  context=args.context)
                 a.append(raf)
                 b.append(rbf)
                 rows_a = rows_a
                 continue
             ra, rows_a = run(args.a, 1, 0, prefill=True, prompt_file=args.prompt_file,
-                             extra=env_a)
+                             extra=env_a, context=args.context)
             rb, rows_b = run(args.b, 1, 0, prefill=True, prompt_file=args.prompt_file,
-                             extra=env_b)
+                             extra=env_b, context=args.context)
             a.append(ra)
             b.append(rb)
         if rows_a != args.expect_rows or rows_b != args.expect_rows:

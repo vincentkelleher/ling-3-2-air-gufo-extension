@@ -10,6 +10,9 @@ STEPS=${STEPS:-4}
 export LING3_GGUF=$M LING3_CONTEXT=4096
 export LING3_PREFILL_CHUNK=${LING3_PREFILL_CHUNK:-}
 export LING3_CHUNK_SIZE=${LING3_CHUNK_SIZE:-}
+# pod.sh forwards `LING3_PROMPT_FILE` even when it is empty, and an empty value is not an
+# unset one: the harness tries to open "".
+[ -z "${LING3_PROMPT_FILE:-}" ] && unset LING3_PROMPT_FILE
 echo "=== logits, $KNOB=$OFF and $KNOB=1 ($STEPS steps)"
 env "$KNOB"="$OFF" LING3_FINAL_LOGITS_F32=/work/campaign/lg-off.f32 "$B" "$M" "$STEPS" >/work/campaign/run-off.log 2>&1
 echo "rc_off=$?"
