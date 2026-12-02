@@ -101,10 +101,13 @@ What that changes about the plan:
 
 #### Campaign-level matrix baseline (2026-12-01, GPU exclusive)
 
-`tools/campaign2/matrix.sh <label> [quick|full]` runs the gate list's campaign-level arms in one
+`tools/campaign2/matrix.sh <label> [quick|full|deep]` runs the gate list's campaign-level arms in one
 command: prefill at 512/2048/4096/8192 rows, TG128 and TG256, decode at depths 0/512/2048/8192 and --
 with `full`/`deep` -- 32768, and the MTP pair. Measured on `4f9a889` (`ling3_air_forward_test` sha256
-`11c2c21afab8…b4234`), medians of 2 runs, decode 16 steps:
+`11c2c21afab8…b4234`; the module installed in `runtime/ext` at that moment was campaign 1's
+`67ce463b0ace…70aa`, install digest `20b616ff71f6`, which is a **different** build -- the numbers below
+are the dev tree's, and task-deploy replaces the module and re-records the matrix against it), medians
+of 2 runs, decode 16 steps:
 
 | arm | tok/s |
 | --- | --- |
