@@ -29,6 +29,13 @@ void LaunchConv1dStep(const float* x, const float* weight, float* state,
 /// `silu` also applies SiLU to each row as it is written, which is what the KDA chunk does next
 /// anyway (`LaunchSilu` over the same buffer): the value and the expression are the same, so the
 /// buffer is identical and one launch and one 16 KB round trip per projection disappear.
+/// The q/k/v step convolutions in one launch, each with `SiluKernel`'s expression on its result.
+/// Same per-channel window, weights and order as three `LaunchConv1dStep` calls plus three silus.
+void LaunchConv1dStep3Silu(const float* xq, const float* xk, const float* xv,
+                           const float* wq, const float* wk, const float* wv,
+                           float* state, float* outq, float* outk, float* outv,
+                           std::size_t channels, hipStream_t stream);
+
 void LaunchConv1dRows(const float* x, const float* weight, float* state,
                       std::size_t channels, std::size_t rows, std::size_t x_stride,
                       std::size_t slot, float* out, std::size_t y_stride,

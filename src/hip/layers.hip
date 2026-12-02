@@ -37,6 +37,38 @@ __global__ void Conv1dStepKernel(const float* x, const float* weight,
   slice[2 * channels + c] = window[3];
 }
 
+/// The same four-tap window as `Conv1dStepKernel`, for the KDA step's three streams (q, k, v) at
+/// once, with `SiluKernel`'s expression applied to each result. Each stream keeps its own window,
+/// its own weight row and its own state slice, and every sum is the one the single-stream kernel
+/// computes in the same order -- the three are independent, so fusing them is a launch-count change,
+/// not an arithmetic one. It replaces six launches per KDA block (three convs, three silus).
+__global__ void Conv1dStep3SiluKernel(const float* xq, const float* xk, const float* xv,
+                                      const float* wq, const float* wk, const float* wv,
+                                      float* state, float* outq, float* outk, float* outv,
+                                      int channels) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  const float* sources[3] = {xq, xk, xv};
+  const float* weights[3] = {wq, wk, wv};
+  float* outputs[3] = {outq, outk, outv};
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    float* slice = state + (static_cast<std::size_t>(s) * 3 + 0) * channels;
+    const float window[4] = {slice[c], slice[channels + c], slice[2 * channels + c],
+                             sources[s][c]};
+    float sum = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+      sum += weights[s][c * 4 + k] * window[k];
+    }
+    outputs[s][c] = sum / (1.0f + expf(-sum));
+    slice[c] = window[1];
+    slice[channels + c] = window[2];
+    slice[2 * channels + c] = window[3];
+  }
+}
+
 // The same four-tap window as Conv1dStepKernel, walked over a tile of rows: rows are
 // convolved left to right inside the tile, so every row's sum sees the identical window
 // values in the identical order and only the three rows before the tile have to be read
@@ -614,6 +646,15 @@ void LaunchConv1dStep(const float* x, const float* weight, float* state,
   Conv1dStepKernel<<<blocks, kThreads, 0, stream>>>(
       x, weight, state, out, static_cast<int>(channels), static_cast<int>(slot),
       debug);
+}
+
+void LaunchConv1dStep3Silu(const float* xq, const float* xk, const float* xv,
+                           const float* wq, const float* wk, const float* wv,
+                           float* state, float* outq, float* outk, float* outv,
+                           std::size_t channels, hipStream_t stream) {
+  const int blocks = static_cast<int>((channels + kThreads - 1) / kThreads);
+  Conv1dStep3SiluKernel<<<blocks, kThreads, 0, stream>>>(
+      xq, xk, xv, wq, wk, wv, state, outq, outk, outv, static_cast<int>(channels));
 }
 
 void LaunchConv1dRows(const float* x, const float* weight, float* state,

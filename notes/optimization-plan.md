@@ -338,6 +338,40 @@ the small kernels sharing the f_a segment -- the `kda_beta` GEMV is 32 rows x 2 
 pure latency, as is the gate fit. That is the next KDA lever, ahead of anything to do with the
 projections (which the byte map says are already at 210 GB/s).
 
+#### KDA conv+silu: q, k and v in one launch (accepted, 2026-12-02)
+
+The conv/gate window's first 0.69 ms was 210 launches a token (three convs and three silus a block),
+i.e. launch-bound on ~7 MB. `LING3_CONV3` folds the three streams into `Conv1dStep3SiluKernel`: one
+launch a block, 35 a token, each stream keeping its own window, its own weight row and its own state
+slice, and each result getting `SiluKernel`'s expression on the way out. Nothing about the arithmetic
+moves, so the fused form is expected to be exact -- and is:
+
+| measurement | knob off | knob on |
+| --- | --- | --- |
+| conv+silu window | 0.71-0.80 ms/token | **0.32-0.39 ms/token** |
+| total decode step | 34.06 / 33.97 ms | 33.71 / 33.64 ms |
+| logits, 4-token probe | -- | **0 of 157 184 differ**, tokens identical |
+| golden set, knob on and default on | -- | **4/4** |
+
+Interleaved A/B, same binary, median of 3 (`bench_ab.py --depths ... --context 16384`):
+
+| depth | off | on | delta | wins |
+| --- | --- | --- | --- | --- |
+| 0 | 28.60 | **28.95** | **+1.22 %** | 3/3 |
+| 512 | 28.43 | **28.67** | **+0.84 %** | 3/3 |
+| 2048 | 26.91 | **27.26** | **+1.30 %** | 3/3 |
+| 8192 | 22.62 | **22.81** | **+0.84 %** | 3/3 |
+| pp2048, 3 381 rows | 908.56 | 906.19 | -0.26 % | 2/3, i.e. noise: prefill takes the tiled rows path, which is unchanged |
+
+Gate: `ctest -R '^ling3_air'` **12/12** (three vision tests skipped), golden **4/4**, operator suite the
+documented **8** baseline failures with unchanged values. **Accepted, default on** (`LING3_CONV3=0`
+restores the six launches).
+
+Two harness fixes came out of this measurement and are committed with it: `bench_ab.py` pinned
+`LING3_CONTEXT=4096` for every arm, so a depth-8192 arm faulted inside `MlaAppendKernel` (the harness
+fills a depth one decode step per token, so the context has to exceed the depth) -- it now takes
+`--context`; and `bitident.sh` did not unset an empty `LING3_PROMPT_FILE`, the trap the README names.
+
 #### Where the ffn/moe stage's 15.2 ms actually goes (2026-12-01)
 
 The three rejections above only make sense once the stage is measured from the inside, so
@@ -2262,6 +2296,11 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_MLA_STAGE4` | on | `=0` scalar key staging |
 | `LING3_MLA_TIMING` / `LING3_MOE_TIMING` | off | stage event timings |
 | `LING3_ROUTED_TRACE` | off | prints routed-dot fallbacks (type/cols/pairs) |
+| `LING3_ROUTER_GROUPS` | on | `=0` serial router select (the eight group scans on eight threads is +0.6..2.0 %) |
+| `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
+| `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
+| `LING3_SPEC_TIMING` | off | the speculative round's parts (draft / snapshot / verify / head) |
+| `LING3_CONV3` | **on** | `=0` restores the six separate conv1d + silu launches per KDA block (fused form is bit-identical, +0.84..+1.30 %) |
 | `LING3_SPEC_DRAFTS` | off | opt-in MTP speculation; also warms block 42's MLA cache |
 | `LING3_MTP_LEGACY` | off | `=1` leaves block 42's cache unwarmed (the pre-D4 draft) |
 | `LING3_FORCE_EXPERT` | unset | pins every token to one expert (locality probe) |

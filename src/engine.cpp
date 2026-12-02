@@ -283,6 +283,17 @@ struct Engine::Impl {
   std::vector<std::vector<void*>> slot_addresses{1};
   std::size_t active_slot{0};
   hipStream_t queue{nullptr};
+  /// `LING3_KDA_BETA_ASYNC=1`: a second stream, used only for work that has no dependence on
+  /// the main stream's next launches and is joined back with an event. Currently the KDA
+  /// `beta` dot, whose whole cost is a latency chain the main stream would otherwise sit
+  /// through while the q/k/v and f_a projections are still to run.
+  hipStream_t aux{nullptr};
+  hipEvent_t aux_ready{nullptr};
+  hipEvent_t aux_done{nullptr};
+  bool kda_beta_async{false};
+  /// `LING3_CONV3=0` restores the six separate conv1d + silu launches per KDA block; the fused
+  /// form is the default because it is bit-identical and +0.84..+1.30 % on decode.
+  bool conv3{true};
   float* kernel_debug{nullptr};
 
   std::vector<float*> conv_state;
@@ -763,6 +774,24 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (const char* knob = std::getenv("LING3_CONV_SILU")) {
     m.conv_silu = std::atoi(knob) != 0;
   }
+  if (const char* knob = std::getenv("LING3_CONV3")) {
+    m.conv3 = std::atoi(knob) != 0;
+  }
+  // The KDA `beta` dot is 32 rows x 2 560: one warp a row, 80 dependent loads a lane, 24 us a
+  // launch, i.e. 1.03 ms a token of pure latency in front of the delta rule. It reads only this
+  // layer's normalised input, so it can run on the auxiliary stream from the norm onward and
+  // the main stream joins just before the delta rule consumes `beta`. The rows, the dot and its
+  // order are untouched; only the launch moves, and `LING3_DUMP` keeps the serial form because
+  // its dumps read `beta` from the host without a join.
+  if (const char* knob = std::getenv("LING3_KDA_BETA_ASYNC")) {
+    m.kda_beta_async = std::atoi(knob) != 0 && std::getenv("LING3_DUMP") == nullptr;
+  }
+  if (m.kda_beta_async &&
+      (hipStreamCreateWithFlags(&m.aux, hipStreamNonBlocking) != hipSuccess ||
+       hipEventCreateWithFlags(&m.aux_ready, hipEventDisableTiming) != hipSuccess ||
+       hipEventCreateWithFlags(&m.aux_done, hipEventDisableTiming) != hipSuccess)) {
+    return fail("engine: cannot create the auxiliary stream");
+  }
   if (const char* knob = std::getenv("LING3_EMBED_ROWS")) {
     m.embed_rows = std::atoi(knob) != 0;
   }
@@ -1128,6 +1157,17 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
 
     mark(il, 0);
     if (c.IsKda(il)) {
+      if (m.kda_beta_async) {
+        // `beta` depends on nothing but this layer's normalised input, so it runs here -- its
+        // ~24 us chain hides under the q/k/v and f_a projections -- and the delta rule below
+        // joins on `aux_done` before it reads `beta`.
+        hipEventRecord(m.aux_ready, stream);
+        hipStreamWaitEvent(m.aux, m.aux_ready, 0);
+        hip::LaunchGemv(dev(layer.kda_beta), Storage(layer.kda_beta.type), heads, n_embd,
+                        m.h, m.beta_pre, m.aux);
+        hip::LaunchSigmoid(m.beta_pre, m.beta, heads, m.aux);
+        hipEventRecord(m.aux_done, m.aux);
+      }
       if (Storage(layer.kda_q.type) == hip::kQ8_0) {
         // Quantise the activation once and reuse it across all rows; the per-row path was the
         // measured bottleneck (35 % of peak bandwidth on a minimal byte count).
@@ -1184,37 +1224,50 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       mark(il, 3);
       const bool conv_debug =
           il == 0 && std::getenv("LING3_DUMP") != nullptr;
-      hip::LaunchConv1dStep(m.q, static_cast<const float*>(dev(layer.kda_conv_q)),
-                            m.conv_state[il], kda_inner, 0, m.cq, stream,
-                            conv_debug ? m.kernel_debug : nullptr);
-      if (il == 0) {
-        dump_at("/work/p_convq_%u.bin", m.kernel_debug, 32, position);
-      }
-      hip::LaunchSilu(m.cq, m.cq, kda_inner, stream);
-      if (il == 0 && std::getenv("LING3_DUMP") != nullptr) {
-        std::vector<float> host(kda_inner);
-        hipMemcpy(host.data(), m.cq, kda_inner * sizeof(float), hipMemcpyDeviceToHost);
-        FILE* file = std::fopen("/work/ling3_cq0.bin", "wb");
-        if (file != nullptr) {
-          std::fwrite(host.data(), sizeof(float), kda_inner, file);
-          std::fclose(file);
+      // q, k and v through one launch with the silu folded in (six launches a block, 210 a
+      // token, folded to 35). Each stream's four-tap sum and its silu are the ones the separate
+      // kernels compute, in the same order: measured bit-identical (0 of 157 184 logits) and
+      // +1.22 / +0.84 / +1.30 / +0.84 % at depth 0/512/2048/8192, 3/3 wins, prefill neutral.
+      if (m.conv3 && !conv_debug) {
+        hip::LaunchConv1dStep3Silu(m.q, m.k, m.v,
+                                   static_cast<const float*>(dev(layer.kda_conv_q)),
+                                   static_cast<const float*>(dev(layer.kda_conv_k)),
+                                   static_cast<const float*>(dev(layer.kda_conv_v)),
+                                   m.conv_state[il], m.cq, m.ck, m.cv, kda_inner, stream);
+        mark(il, 9);
+      } else {
+        hip::LaunchConv1dStep(m.q, static_cast<const float*>(dev(layer.kda_conv_q)),
+                              m.conv_state[il], kda_inner, 0, m.cq, stream,
+                              conv_debug ? m.kernel_debug : nullptr);
+        if (il == 0) {
+          dump_at("/work/p_convq_%u.bin", m.kernel_debug, 32, position);
         }
+        hip::LaunchSilu(m.cq, m.cq, kda_inner, stream);
+        if (il == 0 && std::getenv("LING3_DUMP") != nullptr) {
+          std::vector<float> host(kda_inner);
+          hipMemcpy(host.data(), m.cq, kda_inner * sizeof(float), hipMemcpyDeviceToHost);
+          FILE* file = std::fopen("/work/ling3_cq0.bin", "wb");
+          if (file != nullptr) {
+            std::fwrite(host.data(), sizeof(float), kda_inner, file);
+            std::fclose(file);
+          }
+        }
+        hip::LaunchConv1dStep(m.k, static_cast<const float*>(dev(layer.kda_conv_k)),
+                              m.conv_state[il], kda_inner, 1, m.ck, stream,
+                              (il == 0 && std::getenv("LING3_DUMP") != nullptr) ? m.kernel_debug : nullptr);
+        if (il == 0) {
+          dump_at("/work/p_convk_%u.bin", m.kernel_debug, 32, position);
+        }
+        hip::LaunchSilu(m.ck, m.ck, kda_inner, stream);
+        hip::LaunchConv1dStep(m.v, static_cast<const float*>(dev(layer.kda_conv_v)),
+                              m.conv_state[il], kda_inner, 2, m.cv, stream,
+                              conv_debug ? m.kernel_debug : nullptr);
+        if (il == 0) {
+          dump_at("/work/p_convv_%u.bin", m.kernel_debug, 32, position);
+        }
+        hip::LaunchSilu(m.cv, m.cv, kda_inner, stream);
+        mark(il, 9);
       }
-      hip::LaunchConv1dStep(m.k, static_cast<const float*>(dev(layer.kda_conv_k)),
-                            m.conv_state[il], kda_inner, 1, m.ck, stream,
-                            (il == 0 && std::getenv("LING3_DUMP") != nullptr) ? m.kernel_debug : nullptr);
-      if (il == 0) {
-        dump_at("/work/p_convk_%u.bin", m.kernel_debug, 32, position);
-      }
-      hip::LaunchSilu(m.ck, m.ck, kda_inner, stream);
-      hip::LaunchConv1dStep(m.v, static_cast<const float*>(dev(layer.kda_conv_v)),
-                            m.conv_state[il], kda_inner, 2, m.cv, stream,
-                            conv_debug ? m.kernel_debug : nullptr);
-      if (il == 0) {
-        dump_at("/work/p_convv_%u.bin", m.kernel_debug, 32, position);
-      }
-      hip::LaunchSilu(m.cv, m.cv, kda_inner, stream);
-      mark(il, 9);
 
       if (Storage(layer.kda_f_a.type) == hip::kQ8_0) {
         if (!quantize_in_norm) {
@@ -1231,10 +1284,12 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                          static_cast<const float*>(dev(layer.kda_a)), m.kda_gate,
                          kda_inner, kda_dim, c.kda_gate_lower_bound, stream);
       mark(il, 10);
-      hip::LaunchGemv(dev(layer.kda_beta), Storage(layer.kda_beta.type), heads,
-                      n_embd, m.h, m.beta_pre, stream);
-      hip::LaunchSigmoid(m.beta_pre, m.beta, heads, stream);
-      mark(il, 11);
+      if (!m.kda_beta_async) {
+        hip::LaunchGemv(dev(layer.kda_beta), Storage(layer.kda_beta.type), heads,
+                        n_embd, m.h, m.beta_pre, stream);
+        hip::LaunchSigmoid(m.beta_pre, m.beta, heads, stream);
+        mark(il, 11);
+      }
 
       hip::LaunchL2Norm(m.cq, m.qn, heads, kda_dim, eps, stream);
       hip::LaunchL2Norm(m.ck, m.kn, heads, kda_dim, eps, stream);
@@ -1283,6 +1338,10 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                     9 * static_cast<std::size_t>(kda_inner),
                     static_cast<std::size_t>(heads) * kda_dim * kda_dim, stream);
         }
+      }
+      if (m.kda_beta_async) {
+        // The delta rule below is `beta`'s only consumer in this layer.
+        hipStreamWaitEvent(stream, m.aux_done, 0);
       }
       float* const delta_debug =
           (il == 0 && std::getenv("LING3_DUMP") != nullptr) ? m.kernel_debug : nullptr;
