@@ -190,6 +190,33 @@ comparison is the one it replaces in the same order.
 locals form, and **-0.84 / -0.57 / -0.57 %** end to end (0/3, 1/3, 1/3 wins). Shared memory alone pays
 for itself only once eight threads write it.
 
+#### D5, measured from the inside: the verification pass is the cost (2026-12-01)
+
+`LING3_SPEC_TIMING=1` reports what a speculative round is made of. At depth ~33, 2 drafted rows,
+`ling3_air_mtp_test`'s loop:
+
+| part of a round | ms |
+| --- | --- |
+| `SnapshotState` + `RestoreState` (rollback copy) | **0.88** |
+| the verification pass (`PrefillChunk`, 2 rows through the trunk) | **95.1-97.5** |
+| the per-row output head | 3.9 |
+| round total | ~100 |
+
+So the rollback copy the plan blamed is **1 %** of a round, not the problem. Two changes made this
+measurable and both are exact: `SnapshotState(live_rows)` now copies only the live prefix of each MLA
+cache (`VerifyDrafts` passes `start_position`), which is what takes the copy from ~75 MB of dead rows
+at short context to 0.88 ms, and `RestoreState` mirrors the captured row count so the two cannot
+disagree (the mtp test's restore assertions and its 16/16 exactness still pass; the loop moved
+2.85 -> 2.83-2.84 s, i.e. the copy was never the cost at these depths).
+
+What is the cost is that a 2-row verification goes through the **prefill** route: 95 ms for two rows
+against ~35 ms for one decode token, 2.7x, because the chunk kernels are shaped for hundreds of rows
+(32-row dense tiles, bucket GEMMs, chunked KDA) and two rows pay their staging without filling them.
+The card's answer is the one to build: a decode-shaped 2-row pass -- two rows sharing each weight read
+(`M=2` GEMVs, a 2-step in-register delta rule, a 2-token MLA, a deduplicated expert gather) -- which
+should cost ~1.05x one decode step. At 40 ms for the pass the round would be ~45 ms for two tokens
+against 70 ms for two plain steps, i.e. the point where speculation starts to pay.
+
 #### Decode MLA: the scores read the cache once, not once per head (accepted, 2026-12-01)
 
 `ScoresKernel` gives a block one head and walks `cache_len` positions with 128 threads, so the MLA

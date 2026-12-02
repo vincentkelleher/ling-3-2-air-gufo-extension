@@ -274,6 +274,8 @@ struct Engine::Impl {
   float* blogits{nullptr};
   float* snapshot{nullptr};
   std::size_t snapshot_floats{0};
+  /// The MLA rows `SnapshotState` copied, so `RestoreState` reads exactly that many.
+  std::uint32_t snapshot_rows{0};
   // Built alongside the actual allocations. This is the serialization order.
   std::vector<std::pair<void*, std::size_t>> serving_ranges;
   std::size_t serving_bytes{0};
@@ -1978,11 +1980,15 @@ bool Engine::ClearServingState() {
   return hipStreamSynchronize(impl_->queue) == hipSuccess;
 }
 
-void Engine::SnapshotState() {
+void Engine::SnapshotState(std::uint32_t live_rows) {
   Impl& m = *impl_;
   if (m.snapshot == nullptr) {
     return;
   }
+  // Only the live prefix of each cache is copied (see the header): the rows above the position
+  // about to be verified are dead until an append reaches them.
+  const std::uint64_t context = m.options.max_context;
+  const std::uint64_t live = live_rows < context ? live_rows : context;
   std::size_t offset = 0;
   const auto copy_in = [&](const float* source, std::size_t count) {
     hipMemcpyAsync(m.snapshot + offset, source, count * sizeof(float),
@@ -1997,13 +2003,15 @@ void Engine::SnapshotState() {
       copy_in(m.conv_state[il], conv);
       copy_in(m.delta_state[il], delta);
     } else {
-      copy_in(m.mla_cache[il], m.options.max_context * (m.config.n_lora_kv + m.config.n_rot));
+      copy_in(m.mla_cache[il],
+              live * (m.config.n_lora_kv + m.config.n_rot));
     }
   }
   // The hidden-state carry the block-42 row pairing reads (see WarmMtpRows); a restore that
   // skipped it would append the next position's row from the wrong hidden state.
   copy_in(m.base_hidden, m.config.n_embd);
   m.snapshot_floats = offset;
+  m.snapshot_rows = static_cast<std::uint32_t>(live);
   hipStreamSynchronize(m.queue);
 }
 
@@ -2012,6 +2020,9 @@ void Engine::RestoreState() {
   if (m.snapshot == nullptr || m.snapshot_floats == 0) {
     return;
   }
+  // Mirrors SnapshotState's own row count, so a snapshot taken with `live_rows` restores exactly
+  // what it captured rather than reading past it.
+  const std::uint64_t live = m.snapshot_rows;
   std::size_t offset = 0;
   const auto copy_out = [&](float* target, std::size_t count) {
     hipMemcpyAsync(target, m.snapshot + offset, count * sizeof(float),
@@ -2026,7 +2037,8 @@ void Engine::RestoreState() {
       copy_out(m.conv_state[il], conv);
       copy_out(m.delta_state[il], delta);
     } else {
-      copy_out(m.mla_cache[il], m.options.max_context * (m.config.n_lora_kv + m.config.n_rot));
+      copy_out(m.mla_cache[il],
+               live * (m.config.n_lora_kv + m.config.n_rot));
     }
   }
   copy_out(m.base_hidden, m.config.n_embd);
@@ -2042,7 +2054,18 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
     if (error != nullptr) *error = "engine: verification batch must be 1..8";
     return false;
   }
-  SnapshotState();
+  // `LING3_SPEC_TIMING=1` reports the three costs a speculative step is made of -- the rollback
+  // copy, the verification pass and the head -- so the D5 work is planned from numbers rather than
+  // from the shape of the code.
+  const bool spec_timing = std::getenv("LING3_SPEC_TIMING") != nullptr;
+  const auto now_ms = [] {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  const double snapshot_begin = now_ms();
+  SnapshotState(start_position);
+  const double pass_begin = now_ms();
   // The full trunk pass, not a stop after the last block's attention: the output
   // head reads the residual after that block's FFN, so the chunk buffer then holds
   // each row's final hidden state. The per-row head is RunOutputHead, the same
@@ -2058,6 +2081,7 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
   if (!verified) {
     return false;
   }
+  const double head_begin = now_ms();
   for (std::size_t row = 0; row < count; ++row) {
     hip::LaunchRmsNorm(m.bx + row * n_embd,
                        static_cast<const float*>(m.Dev(m.weights.output_norm)), m.h, 1,
@@ -2070,6 +2094,14 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
     std::int32_t value = -1;
     hipMemcpy(&value, m.argmax, sizeof(value), hipMemcpyDeviceToHost);
     argmax_per_row[row] = value;
+  }
+  if (spec_timing) {
+    const double end = now_ms();
+    std::fprintf(stderr,
+                 "[spec] rows %zu at %u: snapshot %.2f ms, verify pass %.2f ms, head %.2f ms, "
+                 "total %.2f ms\n",
+                 count, start_position, pass_begin - snapshot_begin, head_begin - pass_begin,
+                 end - head_begin, end - snapshot_begin);
   }
   return true;
 }

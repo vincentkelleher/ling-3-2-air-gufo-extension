@@ -93,7 +93,13 @@ class Engine {
                                   std::int32_t* argmax_per_row, std::string* error);
 
   /// Snapshots / restores the trunk state (KDA conv+delta, MLA caches).
-  void SnapshotState();
+  ///
+  /// `live_rows` caps how much of each MLA cache is copied: only rows `[0, live_rows)` are live
+  /// before a verification pass, and the rest is never read again (attention reads
+  /// `[0, position]`, and the next append overwrites the row it lands on). A speculative step that
+  /// snapshots the whole `max_context` per layer copies ~75 MB of dead rows at depth 0 for nothing.
+  /// `RestoreState` mirrors whatever `SnapshotState` captured, so the two cannot disagree.
+  void SnapshotState(std::uint32_t live_rows = ~0u);
 
   /// Fixed-width host checkpoint of the live recurrent buffers and decode outputs.
   static std::size_t ServingBytes(const Ling3Config& config, std::uint32_t context);
