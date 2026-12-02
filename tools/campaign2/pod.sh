@@ -19,5 +19,6 @@ exec podman run --rm --security-opt label=disable --cgroups=split --ulimit memlo
   -e LING3_CHUNK_SIZE="${LING3_CHUNK_SIZE:-}" \
   -e LING3_PROMPT_FILE="${LING3_PROMPT_FILE:-}" \
   -v gufo-nix:/nix -v /home/ai-box/ling32-work:/work -v /home/ai-box/Models:/models:ro \
+  -v /home/ai-box/ling32-work/nix-cache:/root/.cache/nix \
   -w /work/gufo-src-0381 docker.io/nixos/nix:latest \
   sh -c "exec nix develop --accept-flake-config -c sh /work/campaign/$SCRIPT $ARGS"

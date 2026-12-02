@@ -30,7 +30,13 @@ They are written for **this box's paths** and assume:
 | `bench_compile.sh` | builds the four standalone benches (`gemm_bench`, `expert_gemm_bench`, `mla_bench`, `kda_bench`) so a kernel change cannot silently break them |
 | `opgpu_env.sh`, `ppl.sh`, `mtp.sh`, `imgbench.sh`, `fusebisect.sh` | the operator suite / perplexity / MTP / image-prefill / knob-bisection runs |
 
-Two traps worth knowing, both hit during the campaign: `set -u` scripts must `unset LING3_PROMPT_FILE`
+The container's `${HOME}/.cache/nix` is bind-mounted from `~/ling32-work/nix-cache`. Without it every
+`nix develop` re-unpacks the flake's git inputs from github inside a throw-away container, and when the
+network stalls the run hangs before the first kernel (seen twice, 10+ minutes of no output). With it
+the devshell evaluates in ~13 s and needs no network.
+
+Three traps worth knowing, all hit during the campaign: `set -u` scripts must `unset LING3_PROMPT_FILE`
 when it is empty (the harness then tries to open `""`), and the operator suite has to compile the
 translation units only — `src/hip/gemm_wmma.hip`, `wmma_iu8.hip` and `wmma_f16.hip` are include-only
-headers, so `src/hip/*.hip` does not build.
+headers, so `src/hip/*.hip` does not build; and `bench_ab.py` pinned `LING3_CONTEXT=4096`, which faults a
+depth-8192 arm inside `MlaAppendKernel` -- `--context 16384` is required for that depth.
