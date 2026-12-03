@@ -167,6 +167,30 @@ rows because the cut text tokenises to 425); and depth 32768 is `full`-only beca
 a depth one decode step per token -- that arm is ~22 min per run at 40 ms/token, so it is a deliberate
 45-minute measurement rather than something every arm pays.
 
+#### Campaign-level matrix on the 2026-12-03 build (GPU exclusive, medians of 2)
+
+`tools/campaign2/matrix.sh session3 quick` on `c22c1e6` (the tree with the warp-0 router
+bookkeeping, the four-row F32 router dot and the hoisted Q5_K `down` dot), same fixtures and the
+same wrapper as the baselines above:
+
+| arm | campaign-2 baseline (`4f9a889`) | **2026-12-03 (`c22c1e6`)** | change |
+| --- | --- | --- | --- |
+| pp512 (424 rows) | 874.2 | **888.9** | +1.7 % |
+| pp2048 (3 381 rows) | 910.2 | **913.2** | +0.3 % |
+| pp4096 | 919.8 | **923.6** | +0.4 % |
+| pp8192 | 909.2 | **914.0** | +0.5 % |
+| decode depth 0 | 28.38 | **31.98** | **+12.7 %** |
+| decode depth 512 | 28.02 | **31.59** | **+12.7 %** |
+| decode depth 2048 | 26.14 | **29.73** | **+13.7 %** |
+| decode depth 8192 (context 10 240) | 21.40 | **24.46** | **+14.3 %** |
+| TG128 / TG256 | 28.36 / 28.31 | **31.91 / 31.84** | +12.5 / +12.5 % |
+| MTP loop, 32 tokens | 2.85 s (11.2 tok/s) | **2.14 s (15.0 tok/s)**, 16/16 accepted | -25 % |
+
+Depth 32768 is still owed on this build (`matrix.sh session3 deep`, ~60 min a run); the last
+recorded number is 9.41 on the campaign-2 baseline, and every change since is depth-flat or
+depth-improving, so it is expected above that rather than below. The MTP loop is exact but still
+2.1 s against a plain decode's 1.0 s for the same 32 tokens, so speculation stays opt-in.
+
 #### The routed-expert stage's kernel map, and two levers that lost (2026-12-01)
 
 A decode kernel trace (`rocprofv3`, 8 steps, same tree) counts the launches one token takes, which
