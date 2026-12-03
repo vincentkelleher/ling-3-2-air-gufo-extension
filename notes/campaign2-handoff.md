@@ -16,11 +16,12 @@ see the Campaign 2 records). Open: **D4+P4** and **D5**.
 
 ## Session of 2026-12-01 (second campaign) — latest state
 
-`master` at `b554bea`, pushed, working tree clean. Two accepted levers since the measurement base,
-each measured with an intra-binary interleaved A/B, golden 4/4 and ctest 12/12:
+`master` pushed, working tree clean. Three accepted levers since the measurement base, each
+measured with an intra-binary interleaved A/B, golden 4/4 and ctest 12/12:
 
 | lever | effect on decode | notes |
 | --- | --- | --- |
+| `LING3_ROUTER_WARP` — the router select's bookkeeping on warp 0 instead of thread 0 (default on) | **+2.49 / +2.41 / +2.29 / +1.94 %** at depth 0/512/2048/8192, 3/3 wins; select window 1.79 -> **0.96 ms/token** | bit-identical (0 of 157 184 logits); prefill flat (-0.03 %, 1/2) |
 | `LING3_ROUTER_GROUPS` — the eight router group scans on eight threads (default on) | **+1.58 / +2.00 / +1.30 %** at depth 0/512/2048, 3/3 wins; select window 2.25 -> 1.76 ms/token | bit-identical (0 of 157 184 logits) |
 | `LING3_MLA_SCORES_MH` — the decode MLA scores read the cache once per layer instead of once per head (default 16, on) | **+1.64 %** at depth 2048, **+5.52 %** at depth 8192, 3/3 wins; neutral at depth 0/512 | bit-identical; the stage was L2-bound, not DRAM-bound |
 
@@ -29,11 +30,11 @@ grid (neutral, and decode does not use that kernel), rows per warp in the Q4_K e
 -1.4 %), `v_dot4_i32_i8` in the same dot (neutral), the router's shared-memory-only bookkeeping
 (-0.84 %), and multi-head latent sums (-1.25 %, grid 16 -> 1 block).
 
-**Where the decode step's 34.4 ms is, by measurement** (not by stage model): kda proj 5.57 (210 GB/s,
+**Where the decode step's 33.2 ms is, by measurement** (not by stage model): kda proj 5.57 (210 GB/s,
 89 % of roofline — no headroom), conv/gate 5.50 (144 GB/s; inside it, f_a+gate+beta 2.92 at 133 GB/s is
-the slow part), delta 2.22 (193), norm/out 2.44 (160), ffn/moe 15.27 (router dot 2.01 at ~105, router
-select 1.76 after the fix, routed gather 8.60 at **176 GB/s**, shared/dense 2.41 at 146), MLA 2.70 at
-depth 0 (the cache part now reads once per layer).
+the slow part), delta 2.22 (193), norm/out 2.44 (160), ffn/moe 13.91 (router dot 2.01 at ~105, router
+select 0.96 after the warp bookkeeping, routed gather 8.55 at **176 GB/s**, shared/dense 2.41 at 146),
+MLA 2.70 at depth 0 (the cache part now reads once per layer).
 
 **D5 is now measured from the inside** (`LING3_SPEC_TIMING=1`, depth ~33, 2 drafted rows): a
 speculative round is rollback **0.88 ms**, verification pass **95.1-97.5 ms**, head 3.9 ms. The copy is

@@ -228,6 +228,53 @@ comparison is the one it replaces in the same order.
 locals form, and **-0.84 / -0.57 / -0.57 %** end to end (0/3, 1/3, 1/3 wins). Shared memory alone pays
 for itself only once eight threads write it.
 
+#### Router select: the whole bookkeeping on warp 0 instead of thread 0 (accepted, 2026-12-02)
+
+The eight group scans took the select window from 2.25 to 1.79 ms/token. What was left in that
+1.79 ms was still one thread: eight group top-2s, then eight top-`k` passes over 512 scores, each
+re-testing `chosen[]` and `group_kept[]` per expert. `kWarp` (`RouterKernel`'s fourth template
+argument, `RouterBookkeepingWarp`) hands the same work to warp 0:
+
+- the eight group scores, one group per lane, through the same unchanged `RouterGroupScore` ordered
+  scan;
+- the `top_k` passes as warp-wide maxima: every lane scans the strided experts with the serial
+  form's own `chosen`/`group_kept` test, and the butterfly folds with `RouterPrefers`, so each pass
+  yields exactly the entry the ordered insert would have put at that slot (score descending, lower
+  expert index on ties);
+- the weight sum and the `1/sum` scaling still on lane 0, in slot order -- float addition is not
+  associative, so the summation order is what keeps the weights bit-identical.
+
+Stage window (`LING3_PROFILE=1`, depth 1 024, two reps per arm, warm):
+
+| window (ms/token) | serial | groups | **warp** |
+| --- | --- | --- | --- |
+| router select | 2.25 | 1.79 | **0.96** |
+| routed gather | 8.63 | 8.63 | 8.55 |
+| shared/dense | 2.41 | 2.41 | 2.40 |
+| ffn/moe | 15.27 | 14.83 | **13.91** |
+| step total | -- | 34.15 | **33.22** |
+| tok/s | -- | 26.82 | **27.48** |
+
+Interleaved A/B, same binary, 3 reps, the eight group scans against warp:
+
+| decode depth | groups | **warp** | delta | wins |
+| --- | --- | --- | --- | --- |
+| 0 | 29.75 tok/s | **30.49** | **+2.49 %** | 3/3 |
+| 512 | 29.50 | **30.21** | **+2.41 %** | 3/3 |
+| 2 048 | 27.93 | **28.57** | **+2.29 %** | 3/3 |
+| 8 192 | 23.25 | **23.70** | **+1.94 %** | 3/3 |
+
+pp2048 prefill takes the batched kernel, which this change does not touch: **907.4** against 907.1
+tok/s, delta -0.03 %, 1/2 -- noise, recorded to close the per-change gate.
+
+The change is **exact**: 0 of 157 184 logits differ, tokens identical, golden 4/4 token-identical.
+Gate with it on: `ctest -R '^ling3_air'` **12/12**, golden **4/4**, operator suite at its documented
+six-failure baseline with unchanged values (`delta rule out` 0.0591426, `delta rule state` 0.808262,
+`router expert ids` 1, `router weight` 0.0160517, `moe gather` 0.0722595, `gemm Q8_0` 0.025359).
+
+Default **on**. `LING3_ROUTER_WARP=0` restores the eight group scans, and `LING3_ROUTER_GROUPS=0` on
+top of that the serial form.
+
 #### D5, measured from the inside: the verification pass is the cost (2026-12-01)
 
 `LING3_SPEC_TIMING=1` reports what a speculative round is made of. At depth ~33, 2 drafted rows,
@@ -2331,7 +2378,8 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_MLA_STAGE4` | on | `=0` scalar key staging |
 | `LING3_MLA_TIMING` / `LING3_MOE_TIMING` | off | stage event timings |
 | `LING3_ROUTED_TRACE` | off | prints routed-dot fallbacks (type/cols/pairs) |
-| `LING3_ROUTER_GROUPS` | on | `=0` serial router select (the eight group scans on eight threads is +0.6..2.0 %) |
+| `LING3_ROUTER_WARP` | on | `=0` restores the eight group scans (the warp bookkeeping is +1.9..2.5 % decode over them, bit-identical) |
+| `LING3_ROUTER_GROUPS` | on | `=0` serial router select, consulted only with `LING3_ROUTER_WARP=0` (the eight group scans are +0.6..2.0 % over serial) |
 | `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
 | `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
 | `LING3_SPEC_TIMING` | off | the speculative round's parts (draft / snapshot / verify / head) |

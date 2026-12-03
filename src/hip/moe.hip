@@ -232,6 +232,108 @@ __device__ __forceinline__ void RouterBookkeeping(
   }
 }
 
+/// The ordered insert's selection order written as a comparison: a greater score wins, and an
+/// equal score goes to the lower expert index. That is what the insert produces -- it walks
+/// experts in increasing index and shifts while the entry above is *strictly* smaller, so an expert
+/// tying with one already in the list lands after it -- and stating it as a comparison lets a warp
+/// reduction pick the same entries in the same order without replaying the sequential writes.
+__device__ __forceinline__ bool RouterPrefers(float value, int index, float other_value,
+                                             int other_index) {
+  return other_value > value ||
+         (other_value == value && other_index >= 0 && (index < 0 || other_index < index));
+}
+
+/// The same bookkeeping over a warp instead of one thread. Every comparison is the reference's and
+/// every result is the same value, so the selection, its order and the weight sum's summation
+/// order are unchanged; what changes is that 32 lanes cover the 512-expert scans instead of one
+/// thread walking them through a runtime-indexed array. The group picks and the weight sum stay on
+/// lane 0: both are a fixed handful of iterations whose order *is* the tie-break, and both are
+/// replayed verbatim from the serial form.
+__device__ __forceinline__ void RouterBookkeepingWarp(
+    const float* scores, const float* unbiased, float* group_score,
+    unsigned char* group_kept, int* best_ids, unsigned char* chosen, int n_expert,
+    int n_group, int group_used, int top_k, int* row_ids, float* row_weights, float scale) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int per_group = n_expert / n_group;
+  // One group per lane, the scan inside the group in the reference's order.
+  if (lane < n_group) {
+    group_score[lane] = RouterGroupScore(scores, lane, per_group);
+  }
+  for (int e = lane; e < n_expert; e += 32) {
+    chosen[e] = 0;
+  }
+  __syncwarp();
+  if (lane == 0) {
+    for (int g = 0; g < n_group; ++g) {
+      group_kept[g] = 0;
+    }
+    for (int picked = 0; picked < group_used; ++picked) {
+      int best = -1;
+      float best_value = -1.0f;
+      for (int g = 0; g < n_group; ++g) {
+        if (!group_kept[g] && group_score[g] > best_value) {
+          best_value = group_score[g];
+          best = g;
+        }
+      }
+      if (best < 0) {
+        break;
+      }
+      group_kept[best] = 1;
+    }
+    for (int i = 0; i < top_k; ++i) {
+      best_ids[i] = -1;
+      row_ids[i] = -1;
+    }
+  }
+  __syncwarp();
+  // `top_k` passes, each a warp-wide maximum over the experts not yet taken: the scan is spread
+  // over the lanes (`e / per_group` is this lane's expert's group, the same test as the serial
+  // scan) and the reduction folds with `RouterPrefers`, so each pass yields the entry the ordered
+  // insert would have put at this slot. A pass that finds nothing leaves the remaining slots at -1,
+  // which is what the serial form does when the kept groups hold fewer than `top_k` experts.
+  for (int i = 0; i < top_k; ++i) {
+    float value = -1.0f;
+    int index = -1;
+    for (int e = lane; e < n_expert; e += 32) {
+      if (chosen[e] != 0 || group_kept[e / per_group] == 0) {
+        continue;
+      }
+      const float candidate = scores[e];
+      if (candidate > value) {
+        value = candidate;
+        index = e;
+      }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other_value = __shfl_xor_sync(~0ull, value, offset);
+      const int other_index = __shfl_xor_sync(~0ull, index, offset);
+      if (RouterPrefers(value, index, other_value, other_index)) {
+        value = other_value;
+        index = other_index;
+      }
+    }
+    if (lane == 0 && index >= 0) {
+      chosen[index] = 1;
+      best_ids[i] = index;
+      row_ids[i] = index;
+    }
+    __syncwarp();
+  }
+  if (lane == 0) {
+    // The sum in slot order, as the serial form accumulates it: float addition is not associative,
+    // so this is where the weights would drift if the order changed.
+    float sum = 0.0f;
+    for (int i = 0; i < top_k; ++i) {
+      sum += best_ids[i] >= 0 ? unbiased[best_ids[i]] : 0.0f;
+    }
+    const float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int i = 0; i < top_k; ++i) {
+      row_weights[i] = (best_ids[i] >= 0 ? unbiased[best_ids[i]] : 0.0f) * inverse * scale;
+    }
+  }
+}
+
 /// `kShared` puts the bookkeeping in shared memory instead of thread 0's locals. Both compute the
 /// same comparisons in the same order; the difference is where the dynamically indexed arrays live
 /// (a local array indexed by a runtime value is spilled to scratch). Shared memory *alone* measured
@@ -239,10 +341,13 @@ __device__ __forceinline__ void RouterBookkeeping(
 /// notes/optimization-plan.md), so nothing selects it by itself; it is what `kGroups` needs.
 /// `kGroups` gives the eight group scans to eight threads (one group each, same order inside the
 /// group) instead of leaving all eight to thread 0, and keeps the current k-th best in a register
-/// instead of re-reading a dynamically indexed local. It is the shipped single-row form
-/// (`LING3_ROUTER_GROUPS=0` restores the serial one) and implies the shared-memory bookkeeping,
+/// instead of re-reading a dynamically indexed local. It implies the shared-memory bookkeeping,
 /// because the threads have to publish their group scores somewhere.
-template <bool BATCHED, bool kShared = false, bool kGroups = false>
+/// `kWarp` gives the whole bookkeeping to warp 0 instead of thread 0: the same comparisons in the
+/// same order, with the group scans and the top-k pass spread over 32 lanes through shuffles. This
+/// is the shipped single-row form (`LING3_ROUTER_WARP=0` restores `kGroups`, and
+/// `LING3_ROUTER_GROUPS=0` on top of that the serial form).
+template <bool BATCHED, bool kShared = false, bool kGroups = false, bool kWarp = false>
 __global__ void RouterKernel(const float* logits, const float* bias, int n_expert,
                             int n_group, int group_used, int top_k, float scale,
                             int* ids, float* weights, int rows, int logits_stride) {
@@ -262,6 +367,8 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
   __shared__ unsigned char shared_group_kept[16];
   __shared__ int shared_best_ids[16];
   __shared__ float shared_best_scores[16];
+  // `kWarp`'s marks for the experts already taken, one byte per expert.
+  __shared__ unsigned char shared_chosen[kMaxExperts];
   // One block per row, so a whole chunk is routed in one launch.
   const int row_index = blockIdx.x;
   if (row_index >= rows) {
@@ -289,6 +396,14 @@ __global__ void RouterKernel(const float* logits, const float* bias, int n_exper
           RouterGroupScore(scores, static_cast<int>(threadIdx.x), n_expert / n_group);
     }
     __syncthreads();
+  }
+  if constexpr (kWarp) {
+    if (threadIdx.x < 32u) {
+      RouterBookkeepingWarp(scores, unbiased, shared_group_score, shared_group_kept,
+                            shared_best_ids, shared_chosen, n_expert, n_group, group_used,
+                            top_k, row_ids, row_weights, scale);
+    }
+    return;
   }
   if (threadIdx.x != 0) {
     return;
@@ -347,9 +462,19 @@ void LaunchRouterSelect(const float* logits, const float* bias,
         reinterpret_cast<int*>(ids), weights, static_cast<int>(rows),
         static_cast<int>(logits_stride));
   } else {
-    // Default on: measured +1.58 / +2.00 / +1.30 % decode at depth 0/512/2048 (3/3 runs each),
-    // with the router-select window itself 2.25 -> 1.76 ms/token, golden 4/4 and 0 of 157 184
-    // logits different from the serial form. `LING3_ROUTER_GROUPS=0` restores it.
+    // The warp bookkeeping is the default: it measured +2.49 / +2.41 / +2.29 / +1.94 % decode at
+    // depth 0/512/2048/8192, 3/3 runs each, and is bit-identical (0 of 157 184 logits differ,
+    // tokens identical). `LING3_ROUTER_WARP=0` restores the eight group scans below (+1.58 /
+    // +2.00 / +1.30 % over the serial form), and `LING3_ROUTER_GROUPS=0` on top of that the
+    // serial form.
+    const char* warp_env = std::getenv("LING3_ROUTER_WARP");
+    if (warp_env == nullptr || warp_env[0] != '0') {
+      RouterKernel<false, false, false, true><<<1, kThreads, 0, stream>>>(
+          logits, bias, static_cast<int>(n_expert), static_cast<int>(n_group),
+          static_cast<int>(group_used), static_cast<int>(top_k), scale,
+          reinterpret_cast<int*>(ids), weights, 1, static_cast<int>(logits_stride));
+      return;
+    }
     const char* groups_env = std::getenv("LING3_ROUTER_GROUPS");
     if (groups_env == nullptr || groups_env[0] != '0') {
       RouterKernel<false, false, true><<<1, kThreads, 0, stream>>>(
