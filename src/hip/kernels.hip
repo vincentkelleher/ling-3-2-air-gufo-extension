@@ -673,15 +673,55 @@ __device__ __forceinline__ float DotRowQ5KPreRint(const std::uint8_t* row,
   return WarpSum(sum);
 }
 
+/// The same Q5_K dot with the 256-term loop cut into the eight 32-value sub-blocks that
+/// its scales are constant over. `Q5Value` re-derives the sub-block's scale and minimum,
+/// the nibble/high-bit selection and the two half conversions on every one of the 256
+/// elements; here they are hoisted to the sub-block and the element loop keeps only the
+/// code extract and the identical `(d*sc*quant - dmin*m) * (q*scale)` term, accumulated
+/// into the same `inner` in the same order. The values and the association are unchanged,
+/// so the result is bit-identical to `DotRowQ5KPreRint`: 0 of 157 184 logits differ.
+__device__ __forceinline__ float DotRowQ5KPreSub(const std::uint8_t* row,
+                                                const std::int8_t* q,
+                                                const float* scales, int cols) {
+  const auto* blocks = reinterpret_cast<const BlockQ5K*>(row);
+  const int count = cols / 256;
+  float sum = 0.0f;
+  for (int b = threadIdx.x & 31; b < count; b += 32) {
+    const float scale = scales[b];
+    const std::int8_t* block_act = q + static_cast<std::size_t>(b) * 256;
+    float inner = 0.0f;
+    for (int sub = 0; sub < 8; ++sub) {
+      float sc = 0.0f;
+      float mn = 0.0f;
+      Q4ScaleMin(sub, blocks[b].scales, sc, mn);
+      const float d = HalfToFloat(blocks[b].d);
+      const float dmin = HalfToFloat(blocks[b].dmin);
+      const std::uint8_t* qs = blocks[b].qs + (sub >> 1) * 32;
+      const int shift = (sub & 1) != 0 ? 4 : 0;
+      const std::int8_t* act = block_act + sub * 32;
+      for (int j = 0; j < 32; ++j) {
+        const int quant4 = (qs[j] >> shift) & 0x0F;
+        const float quant = static_cast<float>(quant4) +
+                            (((blocks[b].qh[j] >> sub) & 1U) ? 16.0f : 0.0f);
+        inner += (d * sc * quant - dmin * mn) * (static_cast<float>(act[j]) * scale);
+      }
+    }
+    sum += inner;
+  }
+  return WarpSum(sum);
+}
+
 /// One warp per (expert, row) with the prepared Q5_K dot. Every selected expert's `down`
 /// matrix is 768 wide -- three 256-value blocks -- so a block-per-lane loop leaves 29 of 32
 /// lanes idle; hoisting the activation's quantisation out of the loop is what is left that is
 /// bit-identical (spreading the items across lanes would reorder the 256-term sum).
+/// `grouped` selects `DotRowQ5KPreSub`'s sub-block-hoisted form of the same sums;
+/// `LING3_Q5K_GROUPS` reads it per launch, so one binary can measure either.
 __global__ void __launch_bounds__(kThreads, kExpertDotMinBlocks)
 GemvExpertsQ5KPreRintKernel(const std::uint8_t* weights, const std::int32_t* ids,
                             const std::int8_t* q, const float* scales, float* y,
                             int rows_per_expert, int cols, int row_bytes, int experts,
-                            int out_stride) {
+                            int out_stride, int grouped) {
   const int lane = threadIdx.x & 31;
   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (warp >= experts * rows_per_expert) {
@@ -694,9 +734,15 @@ GemvExpertsQ5KPreRintKernel(const std::uint8_t* weights, const std::int32_t* ids
       weights + (static_cast<std::size_t>(expert) * rows_per_expert + row_in_expert) *
                     row_bytes;
   const std::size_t blocks_per_slot = static_cast<std::size_t>(cols) / 256;
-  const float sum = DotRowQ5KPreRint(
-      row, q + static_cast<std::size_t>(expert_slot) * cols,
-      scales + static_cast<std::size_t>(expert_slot) * blocks_per_slot, cols);
+  const float sum = (grouped != 0)
+                        ? DotRowQ5KPreSub(
+                              row, q + static_cast<std::size_t>(expert_slot) * cols,
+                              scales + static_cast<std::size_t>(expert_slot) * blocks_per_slot,
+                              cols)
+                        : DotRowQ5KPreRint(
+                              row, q + static_cast<std::size_t>(expert_slot) * cols,
+                              scales + static_cast<std::size_t>(expert_slot) * blocks_per_slot,
+                              cols);
   if (lane == 0) {
     y[static_cast<std::size_t>(expert_slot) * out_stride + row_in_expert] = sum;
   }
@@ -2748,10 +2794,12 @@ void LaunchGemvExpertsPreSlotsWide(const void* weights, StorageType type,
     const int row_bytes = static_cast<int>(RowBytes(type, cols));
     const int total_rows = static_cast<int>(experts * rows_per_expert);
     const int blocks = (total_rows + kThreads / 32 - 1) / (kThreads / 32);
+    const char* groups_env = std::getenv("LING3_Q5K_GROUPS");
+    const int grouped = (groups_env != nullptr && groups_env[0] == '0') ? 0 : 1;
     GemvExpertsQ5KPreRintKernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const std::uint8_t*>(weights), ids, q_rint, scales_rint, y,
         static_cast<int>(rows_per_expert), static_cast<int>(cols), row_bytes,
-        static_cast<int>(experts), static_cast<int>(out_stride));
+        static_cast<int>(experts), static_cast<int>(out_stride), grouped);
     return;
   }
   if (type != kQ4K) {

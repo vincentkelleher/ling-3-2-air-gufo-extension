@@ -346,6 +346,57 @@ threads) / **3.734** (256), and the token stream diverges at the second token of
 (6 137 -> 12 241). Removed, with the numbers kept here rather than a knob left in the tree that can
 silently break golden.
 
+#### The routed Q5_K `down` dot: the 256-term loop's own hoists (accepted, 2026-12-03)
+
+With the router's select and dot fixed, the routed gather was 8.55-8.63 ms/token at 176 GB/s, and
+a kernel trace (6 steps, `rocprofv3 --kernel-trace`) split it by kernel. Two things stood out: the
+gate/up dots (`GemvExpertsQ4KPreWideKernel`, 69 launches) cost 3.12 ms and the Q4_K `down`
+(`GemvExpertsQ4KPreSlotWideKernel`, 27 launches) 1.27 -- and then, in a different league:
+
+| kernel | launches/token | ms/token |
+| --- | --- | --- |
+| `GemvExpertsQ5KPreRintKernel` (the two layers whose routed `down` is Q5_K) | 2 | **2.19** |
+| `GemvExpertsQ6KPreWideKernel<true>` (Q6_K `down`) | 11 | 0.67 |
+| the rest of the window's dots | — | 0.66-3.12 |
+
+2.19 ms -- 23 % of the routed window, 6.5 % of the step -- for 2 of ~44 `down` launches.
+`DotRowQ5KPreRint` is the one expert dot still shaped block-per-lane (the 768-value row is three
+256-value blocks, so 3 of 32 lanes work) and it calls `Q5Value` on every one of the 256 elements,
+which re-derives the sub-block's 6-bit scale and minimum (`Q4ScaleMin`), the nibble and high-bit
+selection and two half-to-float conversions **per element**.
+
+`LING3_Q5K_GROUPS` selects `DotRowQ5KPreSub`: the same 256-term loop cut into the eight 32-value
+sub-blocks the scales are constant over, with `sc`, `mn`, `d`, `dmin`, the `qs` nibble and the `qh`
+bit hoisted. The element still accumulates the identical
+`(d*sc*quant - dmin*mn) * (float(act) * scale)` term into the same `inner`, in the same order, so it
+is exact rather than approximately equal:
+
+| measurement | off | **on** |
+| --- | --- | --- |
+| the Q5_K dot's own time (trace, 6 steps) | 2.189 ms/token | **0.664 ms/token** (3.3x) |
+| the same trace's total kernel time | 59.37 ms/step | **57.77 ms/step** |
+| logits, 4-token probe | — | **0 of 157 184 differ**, tokens identical |
+| routed gather window (`LING3_PROFILE`) | 8.55-8.63 ms | **7.58 ms** (200 GB/s) |
+
+Interleaved A/B, same binary, median of 3 (`--context 16384`):
+
+| decode depth | off | **on** | delta | wins |
+| --- | --- | --- | --- | --- |
+| 0 | 30.36 | **31.89** | **+5.04 %** | 3/3 |
+| 512 | 30.09 | **31.61** | **+5.05 %** | 3/3 |
+| 2 048 | 28.43 | **29.77** | **+4.71 %** | 3/3 |
+| 8 192 | 23.59 | **24.47** | **+3.73 %** | 3/3 |
+
+pp2048 prefill is flat -- 913.88 against 914.88, +0.11 %, 1/2, noise -- because the chunked pass
+takes the tiled WMMA path for every bucket. Gate: `ctest -R '^ling3_air'` **12/12** (three vision
+tests skipped), golden **4/4** token-identical, operator suite at its documented six-failure baseline
+with unchanged values.
+
+Default **on**; `LING3_Q5K_GROUPS=0` restores the block-per-lane loop. **The routed stage is now at
+200 GB/s** (1 516 MB over 7.58 ms), i.e. inside the 190-218 GB/s band the analysis attributed to the
+prefill class, up from 176. What is left in the window is the shared expert and dense FFN:
+**2.42 ms/token for 351 MB = 146 GB/s**.
+
 #### D5, measured from the inside: the verification pass is the cost (2026-12-01)
 
 `LING3_SPEC_TIMING=1` reports what a speculative round is made of. At depth ~33, 2 drafted rows,
@@ -2451,6 +2502,7 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_ROUTED_TRACE` | off | prints routed-dot fallbacks (type/cols/pairs) |
 | `LING3_ROUTER_WARP` | on | `=0` restores the eight group scans (the warp bookkeeping is +1.9..2.5 % decode over them, bit-identical) |
 | `LING3_ROUTER_GROUPS` | on | `=0` serial router select, consulted only with `LING3_ROUTER_WARP=0` (the eight group scans are +0.6..2.0 % over serial) |
+| `LING3_Q5K_GROUPS` | on | `=0` restores the block-per-lane routed Q5_K `down` dot (the hoisted sub-block loop is bit-identical and 3.3x on that kernel, +3.7..+5.1 % decode) |
 | `LING3_GEMV_F32ROWS` | 4 | rows a warp in the F32 GEMV (router gate dot and the F32 absorb matrices); `=0` restores a row a warp, `=2`/`=8` the other measured widths (bit-identical, +1.5..+2.1 %) |
 | `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
 | `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
