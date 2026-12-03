@@ -275,6 +275,77 @@ six-failure baseline with unchanged values (`delta rule out` 0.0591426, `delta r
 Default **on**. `LING3_ROUTER_WARP=0` restores the eight group scans, and `LING3_ROUTER_GROUPS=0` on
 top of that the serial form.
 
+#### The router's own F32 dot: four rows a warp (accepted, 2026-12-03)
+
+The two levers above left one fat piece in the MoE window, the one the stage map named next: the
+router's own gate dot. It is 512 rows x 2 560 F32 a layer -- 5.2 MB, 210 MB a token -- and it
+measured 1.98-2.01 ms, i.e. **~105 GB/s** against the 237 GB/s probe. `GemvKernel<kF32>` hands a row
+to a warp, so 512 rows are 64 blocks of eight warps (1.6 blocks a CU) and every lane walks an
+80-deep chain of *dependent* scalar loads: one load, one multiply-add, the same dependency for the
+whole row. That is the defect the KDA `beta` dot has, at 40x the bytes.
+
+`LING3_GEMV_F32ROWS` puts ROWS rows on one warp (`GemvF32RowWarpKernel<ROWS, 8>`). Each lane keeps
+accumulating elements `lane, lane+32, lane+64, ...` in that order and the reduction is still
+`WarpSum`, so a row's rounding is `DotRow<kF32>`'s exactly; what changes is that a warp now holds
+ROWS independent chains and eight lines of each operand in flight.
+
+Stage window (`LING3_PROFILE=1`, depth 1 024, two reps an arm; the rest of the window is flat, so
+only the dot moves):
+
+| rows a warp | 0 (warp a row) | 2 | **4** | 8 |
+| --- | --- | --- | --- | --- |
+| norm + router dot, ms/token | 1.98-2.00 | 1.65 | **1.42** | 1.69 |
+| achieved GB/s | 105 | 127 | **148** | 124 |
+
+Interleaved A/B, same binary, median of 3:
+
+| decode depth | A (a row a warp) | B (2 rows) | delta | wins |
+| --- | --- | --- | --- | --- |
+| 0 | 30.19 | **30.64** | **+1.49 %** | 3/3 |
+| 512 | 29.88 | **30.35** | **+1.57 %** | 3/3 |
+| 2 048 | 28.29 | **28.72** | **+1.52 %** | 3/3 |
+| 8 192 | 23.48 | **23.77** | **+1.24 %** | 3/3 |
+
+| decode depth | A (4 rows) | B (8 rows) | delta | wins |
+| --- | --- | --- | --- | --- |
+| 0 | 30.36 | 30.01 | -1.17 % | 0/2 |
+| 512 | 30.09 | 29.73 | -1.23 % | 0/2 |
+| 2 048 | 28.45 | 28.13 | -1.11 % | 0/2 |
+
+and four rows against the shipped single-row form is the kept measurement (the absolute rates move
+between passes -- this box drifts ~1.5 % over an hour -- which is why every table here is its own
+interleaved A/B and only the paired delta is read):
+
+| decode depth | 0 | 512 | 2 048 | 8 192 |
+| --- | --- | --- | --- | --- |
+| one row a warp, tok/s | 30.23 | 29.90 | 28.30 | 23.48 |
+| **four rows a warp, tok/s** | **30.82** | **30.53** | **28.83** | **23.84** |
+| delta | **+1.95 %** | **+2.11 %** | **+1.87 %** | **+1.53 %** |
+| wins | 3/3 | 3/3 | 3/3 | 3/3 |
+
+Eight rows loses to four by ~1.2 % at every depth, i.e. the scoreboard stops paying once a warp
+carries more rows than the 1.6 blocks a CU it already had can overlap.
+
+The change is **exact**: 0 of 157 184 logits differ and the token stream is identical to the
+single-row form. pp2048 prefill does not launch this dot (the batched router and the MLA absorb
+kernels are different kernels): 913.50 against 912.40 tok/s, -0.12 %, 0/2 -- noise, recorded.
+Gate with four rows on: `ctest -R '^ling3_air'` **12/12** (three vision tests skipped), golden
+**4/4** token-identical, operator suite at its documented six-failure baseline with unchanged
+values (`delta rule out` 0.0591426, `delta rule state` 0.808262, `router expert ids` 1,
+`router weight` 0.0160517, `moe gather` 0.0722595, `gemm Q8_0` 0.025359).
+
+Default **four rows**; `LING3_GEMV_F32ROWS=0` restores the warp-a-row form, `=2`/`=8` the other
+measured widths.
+
+**Rejected in the same pass:** a block-per-row float4 dot (`GemvF32RowBlockKernel`, 128 or 256
+threads on the row, four accumulators a thread, warp-tree reduction then a fixed block tree). It is
+the fastest form measured -- the same window falls to **1.34 ms** (128 threads) and **1.16 ms** (256),
+157 and 181 GB/s -- and it **cannot ship**: its row is reduced by a block tree instead of the warp
+tree, so the router's scores all move. 157 184 of 157 184 logits differ, worst abs **3.786** (128
+threads) / **3.734** (256), and the token stream diverges at the second token of a four-token probe
+(6 137 -> 12 241). Removed, with the numbers kept here rather than a knob left in the tree that can
+silently break golden.
+
 #### D5, measured from the inside: the verification pass is the cost (2026-12-01)
 
 `LING3_SPEC_TIMING=1` reports what a speculative round is made of. At depth ~33, 2 drafted rows,
@@ -2380,6 +2451,7 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_ROUTED_TRACE` | off | prints routed-dot fallbacks (type/cols/pairs) |
 | `LING3_ROUTER_WARP` | on | `=0` restores the eight group scans (the warp bookkeeping is +1.9..2.5 % decode over them, bit-identical) |
 | `LING3_ROUTER_GROUPS` | on | `=0` serial router select, consulted only with `LING3_ROUTER_WARP=0` (the eight group scans are +0.6..2.0 % over serial) |
+| `LING3_GEMV_F32ROWS` | 4 | rows a warp in the F32 GEMV (router gate dot and the F32 absorb matrices); `=0` restores a row a warp, `=2`/`=8` the other measured widths (bit-identical, +1.5..+2.1 %) |
 | `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
 | `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
 | `LING3_SPEC_TIMING` | off | the speculative round's parts (draft / snapshot / verify / head) |

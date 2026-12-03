@@ -936,6 +936,49 @@ __global__ void GemvAddKernel(const std::uint8_t* weights, const float* x,
   }
 }
 
+/// Warp-per-row F32 dot with ROWS rows to the warp. Each lane still accumulates
+/// elements lane, lane+32, lane+64 ... in that exact order, so the per-row
+/// rounding is identical to DotRow<kF32>; what changes is that one warp keeps
+/// ROWS independent chains and UNROLL lines of both operands in flight. The
+/// single-row form is limited by the 80-deep dependent FMA chain per lane, which
+/// is why that shape measures 105 GB/s while the same kernel class reaches
+/// 190-218 GB/s elsewhere.
+template <int ROWS, int UNROLL>
+__global__ void GemvF32RowWarpKernel(const float* weights, const float* x,
+                                     float* y, int rows, int cols) {
+  const int wave = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  for (int r = 0; r < ROWS; ++r) {
+    const int row = wave * ROWS + r;
+    if (row >= rows) {
+      return;
+    }
+    const float* w = weights + static_cast<std::size_t>(row) * cols;
+    float sum = 0.0f;
+    int i = lane;
+    for (; i + 32 * (UNROLL - 1) < cols; i += 32 * UNROLL) {
+      float wv[UNROLL];
+      float xv[UNROLL];
+#pragma unroll
+      for (int u = 0; u < UNROLL; ++u) {
+        wv[u] = w[i + 32 * u];
+        xv[u] = x[i + 32 * u];
+      }
+#pragma unroll
+      for (int u = 0; u < UNROLL; ++u) {
+        sum += wv[u] * xv[u];
+      }
+    }
+    for (; i < cols; i += 32) {
+      sum += w[i] * x[i];
+    }
+    const float total = WarpSum(sum);
+    if (lane == 0) {
+      y[row] = total;
+    }
+  }
+}
+
 /// One warp per (expert, row). The row pointer comes from the device-side id
 /// list, so every selected expert is covered by a single launch. Each warp owns
 /// its own row, so lane 0 writes DotRow's warp-reduced result directly -- a
@@ -2549,10 +2592,34 @@ void LaunchGemv(const void* weights, StorageType type, std::size_t rows,
   const int blocks = (warps * 32 + kThreads - 1) / kThreads;
   const auto* data = static_cast<const std::uint8_t*>(weights);
   switch (type) {
-    case kF32:
+    case kF32: {
+      // Rows-per-warp F32 dot, on by default with four rows to the warp and
+      // eight lines of each operand in flight. LING3_GEMV_F32ROWS=2|8 picks the
+      // other measured widths and `=0` restores the warp-per-row form below.
+      // Every width keeps the per-row accumulation order and the WarpSum tree
+      // of `GemvKernel<kF32>`, which is why the logits are bit-identical.
+      const char* rows_env = std::getenv("LING3_GEMV_F32ROWS");
+      const int per_warp = rows_env == nullptr ? 4 : std::atoi(rows_env);
+      if (per_warp >= 2 && rows >= 8) {
+        const auto* float_rows = reinterpret_cast<const float*>(data);
+        const int waves = (static_cast<int>(rows) + per_warp - 1) / per_warp;
+        const int grid = (waves * 32 + 63) / 64;
+        if (per_warp >= 8) {
+          GemvF32RowWarpKernel<8, 8><<<grid, 64, 0, stream>>>(
+              float_rows, x, y, static_cast<int>(rows), static_cast<int>(cols));
+        } else if (per_warp >= 4) {
+          GemvF32RowWarpKernel<4, 8><<<grid, 64, 0, stream>>>(
+              float_rows, x, y, static_cast<int>(rows), static_cast<int>(cols));
+        } else {
+          GemvF32RowWarpKernel<2, 8><<<grid, 64, 0, stream>>>(
+              float_rows, x, y, static_cast<int>(rows), static_cast<int>(cols));
+        }
+        break;
+      }
       GemvKernel<kF32><<<blocks, kThreads, 0, stream>>>(
           data, x, y, static_cast<int>(rows), static_cast<int>(cols), row_bytes);
       break;
+    }
     case kQ8_0:
       GemvKernel<kQ8_0><<<blocks, kThreads, 0, stream>>>(
           data, x, y, static_cast<int>(rows), static_cast<int>(cols), row_bytes);
