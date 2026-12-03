@@ -335,7 +335,11 @@ values (`delta rule out` 0.0591426, `delta rule state` 0.808262, `router expert 
 `router weight` 0.0160517, `moe gather` 0.0722595, `gemm Q8_0` 0.025359).
 
 Default **four rows**; `LING3_GEMV_F32ROWS=0` restores the warp-a-row form, `=2`/`=8` the other
-measured widths.
+measured widths. Kernel resources (`tools/campaign2/kmd.py` on the built binary):
+`GemvF32RowWarpKernel<4,8>` **31 VGPR, 18 SGPR, 0 B scratch, 0 B LDS** against the warp-a-row
+`GemvKernel<kF32>`'s 10 VGPR -- the eight in-flight operand lines cost 21 registers and no spill,
+which is the occupancy argument for four rows (eight rows: 30 VGPR, so it is not a spill that
+rejects it, it is the scoreboard).
 
 **Rejected in the same pass:** a block-per-row float4 dot (`GemvF32RowBlockKernel`, 128 or 256
 threads on the row, four accumulators a thread, warp-tree reduction then a fixed block tree). It is
@@ -392,7 +396,10 @@ takes the tiled WMMA path for every bucket. Gate: `ctest -R '^ling3_air'` **12/1
 tests skipped), golden **4/4** token-identical, operator suite at its documented six-failure baseline
 with unchanged values.
 
-Default **on**; `LING3_Q5K_GROUPS=0` restores the block-per-lane loop. **The routed stage is now at
+Default **on**; `LING3_Q5K_GROUPS=0` restores the block-per-lane loop. The grouped kernel reads
+**159 VGPR, 0 B scratch, 0 B LDS** (`kmd.py`): the sub-block hoists are the reason it fits -- the
+block-per-lane form re-derived them per element -- and the launch bounds keep two 256-thread
+blocks a CU with no spill, so the 3.3x is arithmetic, not occupancy. **The routed stage is now at
 200 GB/s** (1 516 MB over 7.58 ms), i.e. inside the 190-218 GB/s band the analysis attributed to the
 prefill class, up from 176. What is left in the window is the shared expert and dense FFN:
 **2.42 ms/token for 351 MB = 146 GB/s**.
@@ -2401,6 +2408,10 @@ and never run GPU work concurrently — serialise the GPU windows.
 | folding `expf` into `Conv1dStepKernel` | -0.6 % decode | `expf` serialises the store |
 | `__builtin_amdgcn_sdot4` | absent in this toolchain | use inline asm, proven on gfx1151 |
 | HIP graph capture of the decode step | 1.758 → 1.735 µs/launch (`tools/launch_dispatch_probe.hip`), ≤0.09 ms/token | the 5.6 ms residual is device dispatch, not host submission; the host already runs ahead (`LING3_STEP_TIMING`) |
+| decode MLA absorb read as float4 (`LING3_MLA_ABSORB=1`) | the two absorb kernels 0.500/0.643 → 0.507/0.749 ms/token; end to end **-0.25..-0.33 %** (0/3 at all four depths) | **lost, reverted.** The 128- and 512-deep dots per output are latency chains, not load-instruction bound: four floats a load halves the instruction count and changes nothing |
+| the same absorb with four blocks per head (`LING3_MLA_ABSORB=2`) | kernels 0.497/0.636 → 0.552/0.752 ms/token; end to end **-0.41/-0.51 %** (0/3) | **lost, reverted.** 16 blocks of 512 threads already keep 16 warps on 16 CUs; spreading 256 warps over 40 CUs drops the warps per CU and loses more than the idle CUs cost |
+| the router's F32 dot with a whole block on the row | window 1.98 → **1.16-1.34 ms**, but 157 184/157 184 logits differ (worst abs 3.73-3.79) and the tokens diverge at the second step | **cannot ship**: a block-tree row reduction moves every router score; golden cannot survive it |
+| routed Q5_K `down` with eight rows a warp (probe only) | the 32-lane item map of the hoisted loop already keeps the warp's scoreboard full | not carried past the probe; the hoisted sub-block loop (kept) is the cheaper 3.3× |
 
 ---
 
