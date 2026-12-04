@@ -140,6 +140,14 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
    path's delta kernel per row for that reason (which costs ~1 ms: the verification measures
    45.0-46.1 ms against 44.1-44.9 without it) and the per-layer deltas fall to 1e-10..1e-07.
 
+   The last stage upstream of the residual was the epilogue, and the dumps named it too: with the
+   delta exact, the normed-and-gated output still differed by 0.21 because the token path folds the
+   output-gate norm, the sigmoid multiply and the quantisation into
+   `LaunchRmsNormMulSigmoidQuant32` while the chunk path ran a norm and a multiply launch. A narrow
+   batch now runs the fused kernel per row, and **layer 0 is bit-identical end to end**: normalised
+   hidden, conv q/v, L2-normalised q, gate, `beta`, delta output and epilogue all report 0 differing
+   of their lengths. The verification stays at 45.9 ms and the loop at 1.91 s with 0 failures.
+
    What is left after that is 72 of 86 entries, all small (1e-10 to 1e-04 in a sum of squares of
    ~2e4, with one layer at 1.8e-04 relative) and layer 42 -- i.e. ULP-level accumulation through
    the residual rather than one stage. `LING3_MLA_BATCH=0` does not change that count, so the MLA

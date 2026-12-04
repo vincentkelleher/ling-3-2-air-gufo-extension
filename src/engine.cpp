@@ -1442,6 +1442,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                                              static_cast<const float*>(dev(layer.kda_o_norm)),
                                              m.gate_pre, m.qn, m.act_values,
                                              m.act_scales32, heads, kda_dim, eps, stream);
+          if (il == 0) {
+            dump_token_stage("epi", m.qn, kda_inner, position);
+          }
           mark(il, 12);
           m.DenseQ8Gemv(layer.kda_out, n_embd, kda_inner, m.act_values, m.act_scales32,
                         m.attn_out, stream);
@@ -2750,10 +2753,38 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       if (narrow_dump) {
         dump_row("delta", m.kchg_out, kda_inner);
       }
-      hip::LaunchRmsNorm(m.kchg_out, static_cast<const float*>(dev(layer.kda_o_norm)),
-                         m.bgated, static_cast<std::size_t>(M) * heads, kda_dim, eps, stream);
-      hip::LaunchMulSigmoid(m.bgated, m.kchg_ga, static_cast<std::size_t>(M) * kda_inner,
-                            stream);
+      if (M <= 2 && m.verify_pair) {
+        // The token path folds the output-gate norm, the sigmoid multiply and the activation
+        // quantisation into one kernel (`LaunchRmsNormMulSigmoidQuant32`); the batched form here
+        // is a norm launch and a multiply launch. The two are not bit-identical (2026-12-04: the
+        // epilogue's output differs by 0.21 with every input to it matching), so a narrow batch
+        // runs the token path's kernel per row. The out projection below re-quantises the same
+        // floats, which is the value the fused kernel would have produced.
+        for (int row = 0; row < M; ++row) {
+          const std::size_t offset = static_cast<std::size_t>(row) * kda_inner;
+          hip::LaunchRmsNormMulSigmoidQuant32(
+              m.kchg_out + offset, static_cast<const float*>(dev(layer.kda_o_norm)),
+              m.kchg_ga + offset, m.bgated + offset, m.act_values, m.act_scales32, heads,
+              kda_dim, eps, stream);
+        }
+      } else {
+        hip::LaunchRmsNorm(m.kchg_out, static_cast<const float*>(dev(layer.kda_o_norm)),
+                           m.bgated, static_cast<std::size_t>(M) * heads, kda_dim, eps,
+                           stream);
+      }
+      if (narrow_dump) {
+        dump_row("epi_norm", m.bgated, kda_inner);
+      }
+      if (narrow_dump) {
+        dump_row("epi_gate", m.kchg_ga, kda_inner);
+      }
+      if (!(M <= 2 && m.verify_pair)) {
+        hip::LaunchMulSigmoid(m.bgated, m.kchg_ga, static_cast<std::size_t>(M) * kda_inner,
+                              stream);
+      }
+      if (narrow_dump) {
+        dump_row("epi", m.bgated, kda_inner);
+      }
     }
 
     // Batched MLA attention (`LING3_MLA_BATCH=1`): one launch per stage for the whole chunk
