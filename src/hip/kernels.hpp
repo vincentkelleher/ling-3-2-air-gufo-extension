@@ -276,6 +276,14 @@ void LaunchGemvPreparedEpi(const void* weights, std::size_t rows, std::size_t co
                            const signed char* values, const float* scales, float* y,
                            const float* aux, int epi, hipStream_t stream);
 
+/// Two rows against one weight read (the D5 verification pass's shared-weight dot): the same
+/// per-row arithmetic as `LaunchGemvPrepared` on a Q8_0 matrix, so each output is
+/// bit-identical to its single-row launch, with the matrix read once for both rows.
+void LaunchGemvPreparedPair(const void* weights, std::size_t rows, std::size_t cols,
+                            const signed char* values0, const float* scales0,
+                            const signed char* values1, const float* scales1, float* y0,
+                            float* y1, hipStream_t stream);
+
 /// y = x * rsqrt(mean(x^2) + eps) * weight, one block per row, and the 32-value (Q8_0)
 /// activation quantisation of the same row in the same launch: `y`, `values` and `scales`
 /// are all bit-identical to `LaunchRmsNorm` followed by `LaunchQuantizeActivations32`.

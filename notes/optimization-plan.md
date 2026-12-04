@@ -78,9 +78,13 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
 **What is still open**, in the order a next session should take it:
 
 1. **D5's M=2 verification** (card in section 5): a round is draft 2.9 + snapshot 0.9 + verify
-   69.5 ms, i.e. 2.05 plain decode steps, so a decode-shaped 2-row pass at ~40 ms is what makes
-   speculation pay. The shared-weight GEMV family is the first piece (the 358-launch prepared-dot
-   path and the expert dots), then the 2-step KDA delta and the 2-token MLA.
+   59.4 + head 3.7 ms against 62.4 ms of two plain steps, so it loses on the verify alone. The
+   shared-weight Q8_0 dot is **built and benched**: `LaunchGemvPreparedPair` is bit-identical to
+   two single launches and 1.09-1.21x on the model's real shapes (not 2x -- the dot is issue-bound
+   too). Pairing all three weight-bound stages projects the verify at **36.7 ms and the round at
+   44 ms for two tokens, ~1.4x plain decode**; pairing the dense dots alone is ~1.05x. The refactor
+   is the next step: a 2-row layer pass whose projection phases call the pair kernels (dense,
+   expert gather, F32 router dot) and whose state phases (conv, delta, MLA, epilogues) stay per row.
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
    not yet reported per prompt class, and the knob default must follow that measurement.
@@ -537,6 +541,45 @@ roofline**: the projections read 1 170 + 390 + 390 MB and nothing in the arithme
 reordered to read less without changing the golden tokens, which the campaign's rules do not
 allow. The only measured slack is ~0.75 ms of launch/dependency latency around the `o_norm`
 pair, and the HIP-graph lever that would remove it was measured at <=0.2 % (section 9).
+
+#### D5's shared-weight dot, measured before the refactor (2026-12-03)
+
+The card's first piece is the shared-weight GEMV: two rows against one weight read. It exists now
+as `LaunchGemvPreparedPair` (Q8_0, the trunk's dense type) and `tools/pair_gemv_bench.hip`
+measures it on the model's real shapes against two single-row launches, with the L2 flushed before
+every timed launch (the matrices are 2-16 MB, so without a flush the bench measures L2).
+
+| shape | two single launches | one pair launch | ratio | exact |
+| --- | --- | --- | --- | --- |
+| kda q/k/v/f_a/g_a, 4096 x 2 560 | 0.0704 ms (316 GB/s) | 0.0601 ms (185 GB/s) | **1.17x** | 0 mismatches |
+| kda out, 2 560 x 4 096 | 0.0704 ms (316 GB/s) | 0.0594 ms (188 GB/s) | **1.19x** | 0 mismatches |
+| shexp gate/up, 768 x 2 560 | 0.0189 ms (221 GB/s) | 0.0164 ms (127 GB/s) | **1.15x** | 0 mismatches |
+| shexp down, 2 560 x 768 | 0.0191 ms (219 GB/s) | 0.0176 ms (119 GB/s) | **1.09x** | 0 mismatches |
+| mla kv_a, 576 x 2 560 | 0.0161 ms (195 GB/s) | 0.0141 ms (111 GB/s) | **1.14x** | 0 mismatches |
+| dense ffn gate/up, 6 144 x 2 560 | 0.1030 ms (325 GB/s) | 0.0865 ms (193 GB/s) | **1.19x** | 0 mismatches |
+| dense ffn down, 2 560 x 6 144 | 0.1060 ms (315 GB/s) | 0.0876 ms (191 GB/s) | **1.21x** | 0 mismatches |
+
+The pair is **bit-identical to two single-row launches on every shape** (the same lane map, the same
+per-block integer sum, the same `d * scale * total` fold, the same shuffle tree), so the arithmetic
+is not the question. The ratio is 1.1-1.2x, not the 2x a pure bandwidth bound would give: the
+prepared Q8_0 dot issues 32 byte loads for the codes, 32 per row for the activations and 32 integer
+multiply-adds per 34-byte block, so sharing the weight read doubles the remaining work and lands
+the pair at 185-193 GB/s where one row alone sustains 316 GB/s at these clocks.
+
+**What that does to the verify pass** (depth 0, per-row stage times from the current trace and
+window map): a pair of rows costs `2 x 29.7 = 59.4 ms` sequentially today, and pairing the three
+weight-bound stages -- dense Q8_0 dots 13.6 ms, routed gather 7.58, F32 router dot 1.41 --
+turns that into `2 x 7.11 + 22.6 / 1.18 + head = 36.7 ms`, i.e. a round of
+`draft 2.9 + snapshot 0.9 + verify 36.7 + head 3.7 = 44 ms` for two tokens against 62.4 ms of two
+plain steps: **~1.4x, which pays**. So the M=2 refactor is justified, but only with all three
+stages paired; pairing the dense dots alone would land at ~1.05x and the experts alone at ~1.15x.
+
+**Re-measured and rejected in the same pass:** `LING3_DOT4_DENSE=1`, the SoA repack with the four-
+integer-product dot. On the 2026-11-30 tree it was judged "the prepared dot is already at ~300 GB/s"
+from a prefill measurement; in decode it is **-7.4 %** at depths 0 and 512 (0/3 wins each), with
+the window showing why: `kda_out`'s output window doubles (2.54 -> 4.87 ms) while the q/k/v
+projections gain 2.3 % (5.58 -> 5.45). The 34-byte layout's misaligned codes are not the decode
+bottleneck, and the repacked form loses on the 4 096-wide row. Stays off.
 
 #### D5, measured from the inside: the verification pass is the cost (2026-12-01)
 
