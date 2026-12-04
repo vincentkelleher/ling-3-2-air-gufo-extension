@@ -2613,14 +2613,40 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         hip::LaunchSilu(m.kchg_k, m.kchg_k, rows * kda_inner, stream);
         hip::LaunchSilu(m.kchg_v, m.kchg_v, rows * kda_inner, stream);
       }
+      // `LING3_DUMP=1` writes the narrow pass's per-row intermediates under a `c_` prefix, so a
+      // chunk row can be diffed against the token path's own dump for the same position instead of
+      // being reasoned about (see the D5 state note).
+      const bool narrow_dump = std::getenv("LING3_DUMP") != nullptr && M <= 2;
+      auto dump_row = [&](const char* name, const float* device, std::size_t count) {
+        hipStreamSynchronize(stream);
+        std::vector<float> host(count);
+        hipMemcpy(host.data(), device, count * sizeof(float), hipMemcpyDeviceToHost);
+        char path[96];
+        std::snprintf(path, sizeof(path), "/work/c_%s_%u.bin", name, start_position);
+        if (FILE* file = std::fopen(path, "wb")) {
+          std::fwrite(host.data(), sizeof(float), count, file);
+          std::fclose(file);
+        }
+      };
+      if (narrow_dump) {
+        dump_row("convq", m.kchg_q, kda_inner);
+        dump_row("convv", m.kchg_v, kda_inner);
+      }
       hip::LaunchL2NormRows(m.kchg_q, m.kchg_q, heads, kda_dim, rows, kda_inner, eps,
                             stream);
       hip::LaunchL2NormRows(m.kchg_k, m.kchg_k, heads, kda_dim, rows, kda_inner, eps,
                             stream);
+      if (narrow_dump) {
+        dump_row("qn", m.kchg_q, kda_inner);
+      }
       hip::LaunchKdaGateRows(m.kchg_gate, static_cast<const float*>(dev(layer.kda_dt)),
                              static_cast<const float*>(dev(layer.kda_a)), m.kchg_gate, rows,
                              kda_inner, kda_dim, c.kda_gate_lower_bound, stream);
       hip::LaunchSigmoid(m.kchg_beta, m.kchg_beta, rows * heads, stream);
+      if (narrow_dump) {
+        dump_row("gate", m.kchg_gate, kda_inner);
+        dump_row("beta", m.kchg_beta, heads);
+      }
       // Chunked delta rule (sub-chunks of 16 rows, UT transform, matmuls over the state)
       // by default: 11x on the stage standalone (`tools/kda_bench.hip`), pp2048 170 ->
       // 219 tok/s, golden 4/4, decode unchanged. LING3_KDA_CHUNKWISE=0 restores the
@@ -2643,6 +2669,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // Same maths as the per-row loop, but two launches for the whole chunk: the output-gate
       // normalisation is per head, so it is a (rows x heads) batch, and the sigmoid gate is
       // elementwise over all rows. The copy into `bgated` goes away with it.
+      if (narrow_dump) {
+        dump_row("delta", m.kchg_out, kda_inner);
+      }
       hip::LaunchRmsNorm(m.kchg_out, static_cast<const float*>(dev(layer.kda_o_norm)),
                          m.bgated, static_cast<std::size_t>(M) * heads, kda_dim, eps, stream);
       hip::LaunchMulSigmoid(m.bgated, m.kchg_ga, static_cast<std::size_t>(M) * kda_inner,

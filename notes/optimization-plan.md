@@ -108,7 +108,16 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
    with `LING3_DUMP=1` once with `LING3_VERIFY_SEQ=1` and once `=0`, then diff
    `/work/p_qproj_<pos>.bin`, `p_convq_*`, `p_qn_*`, `p_ck_*`, `p_gate_*`, `p_beta_*`, `p_delta_*`,
    `p_state_*` for the same position -- the token path writes all of them, and the first file that
-   differs names the stage. After that: exact rejection sampling for temperature > 0 and the adaptive
+   differs names the stage. The chunk side of that dump is in the pass now (`/work/c_convq_<pos>.bin`,
+   `c_convv`, `c_qn`, `c_gate`, `c_beta`, `c_delta`, written when `LING3_DUMP=1` and the batch is two
+   rows or fewer).
+
+   **Trap that stops the dump comparison working as written:** `LING3_DUMP=1` deliberately takes the
+   six-launch conv path for layer 0 (`conv_debug`) instead of `LaunchConv1dStep3Silu`, and the mtp
+   test's loop then diverges (rc=1) before the state check runs, so neither side's dumps are usable
+   from that run. Dump the conv output *after* the fused launch instead of bypassing it, or compare
+   the stages downstream of the conv (`c_qn`, `c_gate`, `c_beta`, `c_delta`) against a token-path run
+   taken without the knob. After that: exact rejection sampling for temperature > 0 and the adaptive
    on/off switch (the adaptive-speculation card).
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
