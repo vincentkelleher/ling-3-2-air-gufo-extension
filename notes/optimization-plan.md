@@ -50,6 +50,53 @@ hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
   src/hip/ops.hip src/hip/vision.hip -o /work/campaign/opgpu
 ```
 
+### Handoff — the 2026-12-03 session (read this first)
+
+**Where the build is.** `master` at `0f35dad`, tree = `/work/ext-hip-0381` (Gufo 0.38.1, same
+compiler as `runtime/gufo`). Decode **31.89-32.02 tok/s at depth 0**, 31.73 at 512, 29.85 at 2048,
+24.54 at 8192; pp2048 **913.2**, pp4096 923.6; TG128/256 31.91/31.84; MTP loop 2.14 s for 32
+tokens (exact, still 2x a plain decode, so still opt-in). Against the campaign-2 opening baseline
+that is **+12.7..+14.3 % decode** and +0.3..+1.7 % prefill (`matrix.sh session3 quick`).
+
+**What this session kept**, each with its own A/B table and gate:
+
+| change | effect | commit |
+| --- | --- | --- |
+| router select's bookkeeping on warp 0 | select 2.25 -> 0.97 ms, +1.9..2.5 % | `31bf913` |
+| KDA `beta` dot on the auxiliary stream | +2.2..2.4 % | `984534d` |
+| four rows a warp in the F32 GEMV (router dot) | 105 -> 148 GB/s, +1.5..+2.1 % | `cff5f06` |
+| hoisted sub-block loop in the Q5_K `down` dot | 2.19 -> 0.66 ms, +3.7..+5.1 % | `ea18ccd` |
+| shared expert's silu*mul + residual folded into its dots | window 2.42 -> 2.29 ms, +0.30..+0.41 % | `0f35dad` |
+
+The routed-expert stage went **176 -> 200 GB/s** (1 516 MB over 7.58 ms), inside the 190-218 GB/s
+band the analysis gave the prefill class -- the second campaign's headline target.
+
+**What is measured and left off** (numbers in section 9): the decode MLA absorb read as float4
+and split four ways per head (both lose), the F32 router dot with a whole block on the row (fastest
+form measured, cannot ship -- it moves every router score), eight rows a warp in the F32 dot.
+
+**What is still open**, in the order a next session should take it:
+
+1. **D5's M=2 verification** (card in section 5): a round is draft 2.9 + snapshot 0.9 + verify
+   69.5 ms, i.e. 2.05 plain decode steps, so a decode-shaped 2-row pass at ~40 ms is what makes
+   speculation pay. The shared-weight GEMV family is the first piece (the 358-launch prepared-dot
+   path and the expert dots), then the 2-step KDA delta and the 2-token MLA.
+2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
+   rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
+   not yet reported per prompt class, and the knob default must follow that measurement.
+3. **Depth 32768** on this build (`matrix.sh session4 deep`, ~60 min a run) -- the one campaign
+   arm still recorded from the old build (9.41).
+4. **Re-deploy**: `runtime/ext` still holds the campaign-2 module (`ba47f0cb...`), which is now
+   ~11 % behind this tree on decode. The final deploy step replaces it and re-records the matrix
+   against the module's own sha256.
+5. Optional prefill work: pp2048 is 913.2 with the card's >901 target met; the dense and routed
+   GEMMs are within 1.5-2x of their own bounds and every recorded prefill lever that lost is in
+   section 9.
+
+**Trap that bit twice this session**: an empty `LING3_PROMPT_FILE` exported into the container
+makes `ling3_air.forward` fail (it tries to open `""`), which reads as a real regression. `gate.sh`
+and `bitident.sh` unset it; hand-written probe scripts must too.
+
 ### Measurement base: active bytes per token, and the stage profile beside them (2026-12-01, GPU exclusive)
 
 The analysis' numbers were checked against what the engine actually reads. `LING3_BYTES=1` makes
