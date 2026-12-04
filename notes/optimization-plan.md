@@ -112,6 +112,31 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
    `c_convv`, `c_qn`, `c_gate`, `c_beta`, `c_delta`, written when `LING3_DUMP=1` and the batch is two
    rows or fewer).
 
+   **The dumps answered it.** With the chunk pass dumping layer 0's stages and the token path
+   dumping the same stages (`LING3_CHUNK_DUMP=1`, one `LING3_VERIFY_STATE_CHECK` run produces both,
+   at the engine's live position), position 57, row 0:
+
+   | stage | entries differing | worst abs |
+   | --- | --- | --- |
+   | conv q / conv v | **0 of 4 096** | 0 |
+   | L2-normalised q | **0 of 4 096** | 0 |
+   | KDA gate | **0 of 4 096** | 0 |
+   | **beta** | **32 of 32** | **3.1e-05** |
+   | delta output | 4 027 of 4 096 | 1.4e-07 |
+
+   So the conv, the L2 norms and the gate are bit-identical and **`beta` is where the drift is
+   born**: the token path computes it with the F32 GEMV on the original matrix, the chunk path got it
+   from the fp16 cast copy (`LING3_GEMM_F16`) that prefill uses for throughput -- a precision
+   difference between prefill and decode, not a bug in either. Narrow batches in `Gemm` now take the
+   token path's F32 GEMV per row, which moved layer 0's delta from 2.6e-05 to **1.9e-07** and left
+   the drift ULP-level rather than structural (layer 1's cache 0.45 on a 22 820 sum of squares,
+   ~2e-05 relative). The verification also got slightly faster with it, 45.2-46.3 -> 44.1-44.9 ms,
+   because the F32 GEMV is cheaper than the tile for two rows.
+
+   What is left is ULP-level and accumulates through the residual; the next suspects, in the order
+   the dumps would settle them, are the fused `LaunchRmsNormQuant32` against the chunk path's
+   separate norm + `LaunchQuantizeGemmActivations32`, and the residual/epilogue adds.
+
    **Trap that stops the dump comparison working as written:** `LING3_DUMP=1` deliberately takes the
    six-launch conv path for layer 0 (`conv_debug`) instead of `LaunchConv1dStep3Silu`, and the mtp
    test's loop then diverges (rc=1) before the state check runs, so neither side's dumps are usable

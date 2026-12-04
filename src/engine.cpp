@@ -1067,6 +1067,24 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     WarmMtpRows(1, position, m.bffnh, m.bffout);
   }
   std::vector<float> host_row;
+  // `LING3_CHUNK_DUMP=1`: the token path's side of the KDA state comparison (layer 0 only), named
+  // `t_<stage>_<position>` so a chunked verification's `c_*` dumps can be diffed against it.
+  const bool chunk_dump = std::getenv("LING3_CHUNK_DUMP") != nullptr;
+  auto dump_token_stage = [&](const char* name, const float* device, std::size_t count,
+                              std::uint32_t position) {
+    if (!chunk_dump) {
+      return;
+    }
+    hipStreamSynchronize(stream);
+    std::vector<float> host(count);
+    hipMemcpy(host.data(), device, count * sizeof(float), hipMemcpyDeviceToHost);
+    char path[96];
+    std::snprintf(path, sizeof(path), "/work/t_%s_%u.bin", name, position);
+    if (FILE* file = std::fopen(path, "wb")) {
+      std::fwrite(host.data(), sizeof(float), count, file);
+      std::fclose(file);
+    }
+  };
   auto dump_raw = [&](const char* path, const float* device, std::size_t count) {
     if (std::getenv("LING3_DUMP") == nullptr) {
       return;
@@ -1331,9 +1349,20 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         hip::LaunchSigmoid(m.beta_pre, m.beta, heads, stream);
         mark(il, 11);
       }
+      if (il == 0) {
+        dump_token_stage("gate", m.kda_gate, kda_inner, position);
+        dump_token_stage("beta", m.beta, heads, position);
+      }
 
+      if (il == 0) {
+        dump_token_stage("convq", m.cq, kda_inner, position);
+        dump_token_stage("convv", m.cv, kda_inner, position);
+      }
       hip::LaunchL2Norm(m.cq, m.qn, heads, kda_dim, eps, stream);
       hip::LaunchL2Norm(m.ck, m.kn, heads, kda_dim, eps, stream);
+      if (il == 0) {
+        dump_token_stage("qn", m.qn, kda_inner, position);
+      }
       if (il == 0) {
         dump_at("/work/p_ck_%u.bin", m.ck, kda_inner, position);
         dump_at("/work/p_cv_%u.bin", m.cv, kda_inner, position);
@@ -1395,6 +1424,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                                  delta_debug);
       }
       if (il == 0) {
+        dump_token_stage("delta", m.cq, kda_inner, position);
         dump_at("/work/p_kernel_%u.bin", m.kernel_debug, 8 * kda_dim, position);
       }
       if (il == 0) {
@@ -2476,6 +2506,18 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       }
       return;
     }
+    // F32 matrices on a narrow batch: the token path's own GEMV, per row, not the fp16 cast copy
+    // (`LING3_GEMM_F16`) that the chunk path uses for its throughput. The two are not the same
+    // arithmetic -- the fp16 tile rounds its operands -- and that difference is exactly what the
+    // verification's state comparison found first: `beta` 3.1e-05 off at layer 0, then the delta
+    // state, then every later layer.
+    if (batch >= 1 && batch <= 2 && type == hip::kF32 && cols <= m.pair_capacity) {
+      for (std::size_t i = 0; i < batch; ++i) {
+        hip::LaunchGemv(matrix, type, rows, cols, x + i * x_stride, y + i * y_stride,
+                        chunk_stream);
+      }
+      return;
+    }
     if (m.gemm_f16) {
       const Impl::HalfF32* cast = m.FindHalf(matrix, rows, cols);
       if (cast != nullptr &&
@@ -2613,10 +2655,11 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         hip::LaunchSilu(m.kchg_k, m.kchg_k, rows * kda_inner, stream);
         hip::LaunchSilu(m.kchg_v, m.kchg_v, rows * kda_inner, stream);
       }
-      // `LING3_DUMP=1` writes the narrow pass's per-row intermediates under a `c_` prefix, so a
-      // chunk row can be diffed against the token path's own dump for the same position instead of
-      // being reasoned about (see the D5 state note).
-      const bool narrow_dump = std::getenv("LING3_DUMP") != nullptr && M <= 2;
+      // `LING3_CHUNK_DUMP=1` writes the narrow pass's per-row intermediates under a `c_` prefix and
+      // the token path's own under a `t_` prefix (`LING3_DUMP` cannot be used for this: it forces
+      // the six-launch conv for layer 0, which perturbs the run it is meant to observe). One
+      // `LING3_VERIFY_STATE_CHECK` run then produces both sides for the same position and rows.
+      const bool narrow_dump = std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2 && il == 0;
       auto dump_row = [&](const char* name, const float* device, std::size_t count) {
         hipStreamSynchronize(stream);
         std::vector<float> host(count);

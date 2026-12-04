@@ -227,6 +227,8 @@ int main(int argc, char** argv) {
     }
   }
   const std::uint32_t start = static_cast<std::uint32_t>(prompt.size());
+  /// Where the engine actually is after the speculative loop; the state check compares there.
+  std::uint32_t live_position = start;
   const std::int32_t last_prompt = static_cast<std::int32_t>(prompt.back());
   const std::uint32_t last_position = static_cast<std::uint32_t>(prompt.size() - 1);
   // The checkpoint every probe returns to, and the re-warm that makes it usable: the
@@ -544,6 +546,7 @@ int main(int argc, char** argv) {
       current = engine->Argmax();
     }
     speculative.resize(static_cast<std::size_t>(steps));
+    live_position = position;
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::size_t divergence = local_reference.size();
@@ -795,6 +798,7 @@ int main(int argc, char** argv) {
       }
       current = engine->Argmax();
     }
+    live_position = position;
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::size_t token_mismatches = 0;
@@ -816,7 +820,10 @@ int main(int argc, char** argv) {
   // differs names the stage whose state the chunked pass leaves differently -- the question behind
   // the re-feed the speculative callers still pay for.
   if (std::getenv("LING3_VERIFY_STATE_CHECK") != nullptr) {
-    const std::uint32_t position = start;
+    // The comparison has to run at the position the engine is actually at: `SnapshotState`
+    // captures only the live prefix, so a snapshot taken at `start` while the caches hold the
+    // loop's 32 later rows restores a state that no longer belongs to `start`.
+    const std::uint32_t position = live_position;
     const std::int32_t first = engine->Argmax();
     const std::int32_t pair[2] = {first, first};
     std::int32_t rows[2] = {0, 0};
