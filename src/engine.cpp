@@ -1772,6 +1772,10 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         report_buf("x after shared", m.x, n_embd);
       }
     }
+    if (il == 0) {
+      dump_token_stage("attn", m.attn_out, n_embd, position);
+      dump_token_stage("res", m.x, n_embd, position);
+    }
     dump_lp("/work/x_%u_%u.bin", m.x, n_embd, il, position);
     if (il == 0) {
       dump_raw("/work/d0_xout.bin", m.x, n_embd);
@@ -2998,6 +3002,20 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     }
     // One add for the whole chunk: both buffers are contiguous, so the per-token loop was
     // 32 launches of a 2 560-element axpy where one launch does all of them.
+    if (il == 0 && std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2) {
+      hipStreamSynchronize(stream);
+      for (const auto& item : {std::pair<const char*, const float*>{"attn", m.battn},
+                               std::pair<const char*, const float*>{"preaxpy", m.bx}}) {
+        std::vector<float> host(n_embd);
+        hipMemcpy(host.data(), item.second, n_embd * sizeof(float), hipMemcpyDeviceToHost);
+        char path[96];
+        std::snprintf(path, sizeof(path), "/work/c_%s_%u.bin", item.first, start_position);
+        if (FILE* file = std::fopen(path, "wb")) {
+          std::fwrite(host.data(), sizeof(float), host.size(), file);
+          std::fclose(file);
+        }
+      }
+    }
     hip::LaunchAxpy(m.bx, m.battn, 1.0f, static_cast<std::size_t>(M) * n_embd, stream);
     if (stop_after_block >= 0 && static_cast<std::int32_t>(il) == stop_after_block) {
       hipStreamSynchronize(stream);
