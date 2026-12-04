@@ -79,12 +79,14 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
 
 1. **D5's remaining pieces.** The verification pass is now the chunked path with the pair dots
    (**45 ms**, round **52.9 ms** for two tokens, **1.18x** plain decode, every arm exact). The
-   blocking item is the **chunked pass's final state**: dropping the callers' re-feeds (with
-   `LING3_VERIFY_WARM=1`) makes the loop **0.90 s / 35.6 tok/s** but diverges 9 of 32 tokens, so the
-   state after a chunked pass is not the state after two token steps. Localise it with
-   `LING3_STATE_DIGEST` (per-layer conv/delta/MLA rows after a 2-row pass against after two
-   `ForwardToken` calls), fix it, then turn the re-feeds off. After that: exact rejection sampling
-   for temperature > 0 and the adaptive on/off switch (the adaptive-speculation card).
+   blocking item is the **chunked pass's final state**, now localised: `LING3_VERIFY_STATE_CHECK=1`
+   shows the sequential verification matches the token path in layers 0-41 exactly (only the MTP
+   block's cache differs, by design) while the chunked one differs in **all 43** layers, layer 0 by
+   2.6e-05 and depth-growing to 693. Either make the chunkwise KDA/MLA state bit-exact, or pair only
+   the stateless projection phase and keep the token path's own state updates per row -- then the
+   callers' re-feeds can go and the loop's **0.90 s / 35.6 tok/s** becomes usable instead of
+   diverging 9 of 32 tokens. After that: exact rejection sampling for temperature > 0 and the
+   adaptive on/off switch (the adaptive-speculation card).
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
    not yet reported per prompt class, and the knob default must follow that measurement.
