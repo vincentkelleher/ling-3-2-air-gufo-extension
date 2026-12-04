@@ -841,9 +841,10 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < verified.size() && i < stepped.size(); ++i) {
       const double delta = std::fabs(verified[i] - stepped[i]);
       if (delta != 0.0) {
-        if (differing < 4) {
-          std::printf("     state layer %zu: verify %.6f vs steps %.6f (delta %.3g)\n", i,
-                      verified[i], stepped[i], delta);
+        if (differing < 6) {
+          const char* part = (i % 2 == 0) ? "conv/cache" : "delta";
+          std::printf("     state layer %zu %s: verify %.6f vs steps %.6f (delta %.3g)\n",
+                      i / 2, part, verified[i], stepped[i], delta);
         }
         ++differing;
         if (delta > worst) {
@@ -855,8 +856,8 @@ int main(int argc, char** argv) {
     // Informational: the sequential pass matches every layer except block 42 (the MTP cache, which
     // the verification deliberately leaves to the caller or to LING3_VERIFY_WARM), while the chunked
     // pass differs in all of them -- the finding this knob exists to report, recorded in the notes.
-    std::printf("     state: %zu of %zu layers differ (worst layer %zu, delta %.3g)\n",
-                differing, verified.size(), worst_layer, worst);
+    std::printf("     state: %zu of %zu entries differ (worst layer %zu, delta %.3g)\n",
+                differing, verified.size(), worst_layer / 2, worst);
   }
 
   std::printf("mtp: %d failures\n", Failures);

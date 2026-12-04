@@ -2031,7 +2031,9 @@ void Engine::DebugZeroScratch() {
 std::vector<double> Engine::DebugStateDigest() {
   Impl& m = *impl_;
   std::vector<double> digest;
-  digest.reserve(m.config.n_layer_total);
+  // Two entries per layer, so a diff can name the stage: a KDA layer reports its convolution
+  // window's state and then its delta-rule state, an MLA layer its cache and then 0.
+  digest.reserve(2 * m.config.n_layer_total);
   const auto accumulate = [](const float* device, std::size_t count) {
     std::vector<float> host(count);
     hipMemcpy(host.data(), device, count * sizeof(float), hipMemcpyDeviceToHost);
@@ -2046,11 +2048,12 @@ std::vector<double> Engine::DebugStateDigest() {
       const std::size_t conv = 9 * m.config.KdaInner();
       const std::size_t delta = static_cast<std::size_t>(m.config.n_head) *
                                 m.config.n_kda_head_dim * m.config.n_kda_head_dim;
-      digest.push_back(accumulate(m.conv_state[il], conv) +
-                       accumulate(m.delta_state[il], delta));
+      digest.push_back(accumulate(m.conv_state[il], conv));
+      digest.push_back(accumulate(m.delta_state[il], delta));
     } else {
       digest.push_back(accumulate(m.mla_cache[il],
                                   m.options.max_context * (m.config.n_lora_kv + m.config.n_rot)));
+      digest.push_back(0.0);
     }
   }
   return digest;

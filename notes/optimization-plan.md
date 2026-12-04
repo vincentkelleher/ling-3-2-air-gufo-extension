@@ -632,10 +632,20 @@ before the prefill, after every pass and after every step).
 `LING3_VERIFY_STATE_CHECK=1` in the mtp test localises it (`DebugStateDigest` per layer after a
 two-row verification against after two `ForwardToken` calls at the same positions):
 
-| arm | layers whose state differs | detail |
+`DebugStateDigest` now reports two entries per layer -- a KDA layer's convolution window and then
+its delta-rule state, an MLA layer's cache and then 0 -- so a diff can name the stage:
+
+| arm | entries differing | detail |
 | --- | --- | --- |
-| sequential verify (`LING3_VERIFY_SEQ=1`) | **1 of 43** | layer 42 only -- the MTP block's cache, which the verification leaves to the caller by design (`LING3_VERIFY_WARM` fills it). Layers 0-41 are **bit-identical**, i.e. the token-path verification is state-exact. |
-| chunked verify (default) | **43 of 43** | layer 0's sum of squares differs by 2.6e-05 and the delta grows with depth (layer 2 by 3.2, worst layer 33 by 693), i.e. the chunkwise KDA/MLA state is close but not bit-identical to the row-sequential state |
+| sequential verify (`LING3_VERIFY_SEQ=1`) | **1 of 86** | layer 42's cache only -- the MTP block, which the verification leaves to the caller by design (`LING3_VERIFY_WARM` fills it). Layers 0-41 are **bit-identical** in both parts, i.e. the token-path verification is state-exact. |
+| chunked verify (default) | **77 of 86** | layer 0's **convolution state matches** and its **delta state differs by 2.6e-05**; the drift then reaches every later layer (a layer's cache by 0.27, growing to 693 by layer 33) because the residual it feeds is what those states are updated from |
+
+Swapping the delta-rule kernel for the token path's own per row inside the chunked pass (the obvious
+minimal hybrid) did **not** remove layer 0's delta difference (2.62e-05 against 2.63e-05), so the
+drift enters earlier: the chunk pass's batched conv/norm/gate pipeline produces per-row inputs that
+are not bit-identical to the token path's. The hybrid therefore has to take the token path's whole
+pre-state pipeline (conv3+silu, the two L2 norms, the gate) per row, which is the paired-token-path
+refactor rather than a one-line swap.
 
 That is the whole of it: the chunked pass's per-row logits are exact, its final state is not, and a
 caller that skips its re-feed inherits the drift (9 of 32 loop tokens, above). The two ways forward
