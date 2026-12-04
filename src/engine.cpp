@@ -177,6 +177,15 @@ struct Engine::Impl {
   /// Scales for the 32-value (Q8_0) activation quantisation used by the prepared projection.
   float* act_scales32{nullptr};
   int* act_sums{nullptr};
+  /// Two rows' prepared 32-value activations, for the narrow (speculative verification) GEMM
+  /// path that reads a matrix once for both drafted rows.
+  signed char* pair_values0{nullptr};
+  signed char* pair_values1{nullptr};
+  float* pair_scales0{nullptr};
+  float* pair_scales1{nullptr};
+  std::size_t pair_capacity{0};
+  /// `LING3_VERIFY_PAIR=0` sends narrow chunks back to the tiled GEMM.
+  bool verify_pair{true};
   float* expert_gate{nullptr};
   float* expert_up{nullptr};
   float* expert_down{nullptr};
@@ -617,6 +626,7 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   const std::size_t act_cols = std::max({static_cast<std::size_t>(config.n_embd),
                                          static_cast<std::size_t>(config.KdaInner()),
                                          static_cast<std::size_t>(config.n_ff)});
+  m.pair_capacity = act_cols;
   // Grouped MoE keeps one slot per (chunk row, selected expert).
   const std::size_t grouped_pairs =
       static_cast<std::size_t>(Impl::kMaxChunk) * config.n_expert_used;
@@ -652,6 +662,10 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
       hipMalloc(reinterpret_cast<void**>(&m.act_scales), (act_cols / 256) * sizeof(float)) == hipSuccess &&
       hipMalloc(reinterpret_cast<void**>(&m.act_scales32), (act_cols / 32) * sizeof(float)) == hipSuccess &&
       hipMalloc(reinterpret_cast<void**>(&m.act_sums), (act_cols / 256) * 8 * sizeof(int)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.pair_values0), act_cols * sizeof(signed char)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.pair_values1), act_cols * sizeof(signed char)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.pair_scales0), (act_cols / 32) * sizeof(float)) == hipSuccess &&
+      hipMalloc(reinterpret_cast<void**>(&m.pair_scales1), (act_cols / 32) * sizeof(float)) == hipSuccess &&
       alloc(&m.expert_gate, 8 * (config.n_ff > config.n_ff_exp ? config.n_ff : config.n_ff_exp)) &&
       alloc(&m.expert_up, 8 * (config.n_ff > config.n_ff_exp ? config.n_ff : config.n_ff_exp)) &&
       alloc(&m.expert_down, 8 * n_embd) && alloc(&m.logits, config.n_vocab) && alloc(&m.base_hidden, n_embd) &&
@@ -784,6 +798,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   }
   if (const char* knob = std::getenv("LING3_SHEXP_FUSE")) {
     m.shexp_fuse = std::atoi(knob) != 0;
+  }
+  if (const char* knob = std::getenv("LING3_VERIFY_PAIR")) {
+    m.verify_pair = std::atoi(knob) != 0;
   }
   // The KDA `beta` dot is 32 rows x 2 560: one warp a row, 80 dependent loads a lane, 24 us a
   // launch, i.e. 1.03 ms a token of pure latency in front of the delta rule. It reads only this
@@ -2185,17 +2202,16 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
   const double snapshot_begin = now_ms();
   SnapshotState(start_position);
   const double pass_begin = now_ms();
-  // Verify by decoding the drafted rows one at a time through the token path instead of through one
-  // chunked pass. It is the same arithmetic the chunk pass reproduces (that is what makes the chunk
-  // pass's logits identical), but the token path is the shape these rows are actually shaped like:
-  // measured 96.5 ms for two rows through `PrefillChunk` against 69.7 ms through two `ForwardToken`
-  // calls, because the chunk kernels are built for hundreds of rows. The state after the run is the
-  // state after that many plain steps, so a full acceptance needs no re-feed and a rollback is the
-  // same snapshot restore; the whole mtp loop measured 2.83 -> 2.35 s for 32 tokens (11.3 -> 13.6
-  // tok/s) with 0 failures and every logit delta still exactly 0.
-  // `LING3_VERIFY_SEQ=0` restores the chunked pass.
+  // Verify through the chunked pass by default: its state update is already batched (the delta
+  // rule and the MLA append run once for the whole drafted batch), and with the narrow-batch
+  // prepared/pair dots (`LING3_VERIFY_PAIR`, see `PrefillChunk`'s `Gemm`) it measures 45-47 ms for
+  // two rows against 62.5 ms for two token steps. Before those dots it was 97 ms, which is why the
+  // token path was the default from 2026-12-01 until 2026-12-04. `LING3_VERIFY_SEQ=1` restores the
+  // sequential form for A/B; both forms are exact (the mtp test asserts a token and logit delta of
+  // exactly 0 against two plain ForwardToken calls).
   const char* seq_env = std::getenv("LING3_VERIFY_SEQ");
-  if (seq_env == nullptr || seq_env[0] != '0') {
+  const bool verify_seq = seq_env != nullptr && seq_env[0] != '0';
+  if (verify_seq) {
     const bool warm_seq = m.mtp_warm;
     m.mtp_warm = false;
     for (std::size_t row = 0; row < count; ++row) {
@@ -2377,6 +2393,36 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                   std::size_t x_stride, float* y, std::size_t y_stride,
                   hipStream_t chunk_stream,
                   hip::PreparedActivations prepared = {}) {
+    // A one- or two-row batch is a decode step's shape, not a chunk's: the 128-row tile stages a
+    // full B fragment for two rows and measured 0.175 ms a matrix in the speculative verification
+    // pass against the prepared dot's 0.036-0.060, i.e. 66 of that pass's 94 ms. `LING3_VERIFY_PAIR`
+    // (default on, `=0` restores the tile for narrow batches) runs the prepared dot instead, with
+    // the two rows sharing one weight read through `LaunchGemvPreparedPair`. The arithmetic is the
+    // prepared dot's, which P2/P3 proved the tile reproduces bit for bit, so the rows are unchanged
+    // -- and the pair kernel is bit-identical to two single-row launches on every shape
+    // (`tools/pair_gemv_bench.hip`).
+    if (m.verify_pair && batch >= 1 && batch <= 8 && type == hip::kQ8_0 && cols % 32 == 0 &&
+        cols <= m.pair_capacity) {
+      const auto* source = static_cast<const std::uint8_t*>(matrix);
+      // Rows are paired; an odd last row runs as a single dot. The two scratch buffers are reused
+      // pair by pair, which the stream's ordering makes safe (a pair's quantiser cannot overwrite
+      // the previous pair's activation before that pair's dot has read it).
+      for (std::size_t i = 0; i < batch; i += 2) {
+        hip::LaunchQuantizeActivations32(x + i * x_stride, cols, m.pair_values0,
+                                         m.pair_scales0, chunk_stream);
+        if (i + 1 < batch) {
+          hip::LaunchQuantizeActivations32(x + (i + 1) * x_stride, cols, m.pair_values1,
+                                           m.pair_scales1, chunk_stream);
+          hip::LaunchGemvPreparedPair(source, rows, cols, m.pair_values0, m.pair_scales0,
+                                      m.pair_values1, m.pair_scales1, y + i * y_stride,
+                                      y + (i + 1) * y_stride, chunk_stream);
+        } else {
+          hip::LaunchGemvPrepared(source, type, rows, cols, m.pair_values0, m.pair_scales0,
+                                  y + i * y_stride, chunk_stream);
+        }
+      }
+      return;
+    }
     if (m.gemm_f16) {
       const Impl::HalfF32* cast = m.FindHalf(matrix, rows, cols);
       if (cast != nullptr &&

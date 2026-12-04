@@ -2325,13 +2325,28 @@ __global__ void __launch_bounds__(kThreads) GemvPreparedPairKernel(
   float sum0 = 0.0f;
   float sum1 = 0.0f;
   for (int b = threadIdx.x & 31; b < cols / 32; b += 32) {
+    // Both rows' 32 activations are 32-byte aligned, so they are two 128-bit loads each instead
+    // of 32 byte loads: the pair's cost is issue-bound, and the activation side is half of it.
+    const auto* act0 = reinterpret_cast<const uint4*>(values0 + static_cast<std::size_t>(b) * 32);
+    const auto* act1 = reinterpret_cast<const uint4*>(values1 + static_cast<std::size_t>(b) * 32);
+    const std::uint32_t words0[8] = {act0[0].x, act0[0].y, act0[0].z, act0[0].w,
+                                     act0[1].x, act0[1].y, act0[1].z, act0[1].w};
+    const std::uint32_t words1[8] = {act1[0].x, act1[0].y, act1[0].z, act1[0].w,
+                                     act1[1].x, act1[1].y, act1[1].z, act1[1].w};
+    // The codes are 32 contiguous bytes at a 34-byte stride, so they cannot be four-byte loaded in
+    // place. Assembling them from the aligned words that cover them (nine loads, a shift-and-or per
+    // word) and taking four codes an instruction measured *slower* than these byte loads: the bytes
+    // are L1-resident and the divergent shift costs more than the loads it saves. The activation
+    // loads above are where the pair's issue cost actually was.
     int total0 = 0;
     int total1 = 0;
     const std::int8_t* qs = blocks[b].qs;
     for (int j = 0; j < 32; ++j) {
       const int code = static_cast<int>(qs[j]);
-      total0 += code * static_cast<int>(values0[b * 32 + j]);
-      total1 += code * static_cast<int>(values1[b * 32 + j]);
+      const int a0 = static_cast<int>(words0[j / 4] << (24 - 8 * (j % 4))) >> 24;
+      const int a1 = static_cast<int>(words1[j / 4] << (24 - 8 * (j % 4))) >> 24;
+      total0 += code * a0;
+      total1 += code * a1;
     }
     const float d = HalfToFloat(blocks[b].d);
     sum0 += d * scales0[b] * static_cast<float>(total0);

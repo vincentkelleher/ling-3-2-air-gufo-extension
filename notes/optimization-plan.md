@@ -77,14 +77,15 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
 
 **What is still open**, in the order a next session should take it:
 
-1. **D5's M=2 verification** (card in section 5): a round is draft 2.9 + snapshot 0.9 + verify
-   59.4 + head 3.7 ms against 62.4 ms of two plain steps, so it loses on the verify alone. The
-   shared-weight Q8_0 dot is **built and benched**: `LaunchGemvPreparedPair` is bit-identical to
-   two single launches and 1.09-1.21x on the model's real shapes (not 2x -- the dot is issue-bound
-   too). Pairing all three weight-bound stages projects the verify at **36.7 ms and the round at
-   44 ms for two tokens, ~1.4x plain decode**; pairing the dense dots alone is ~1.05x. The refactor
-   is the next step: a 2-row layer pass whose projection phases call the pair kernels (dense,
-   expert gather, F32 router dot) and whose state phases (conv, delta, MLA, epilogues) stay per row.
+1. **D5's remaining pieces.** The verification pass is now the chunked path with the pair dots
+   (**45 ms**, round **52.9 ms** for two tokens, **1.18x** plain decode, exact). Next: (a) the
+   callers' redundant re-feeds -- `tests/mtp_test.cpp`'s `SpeculativeStep` and the runner re-run both
+   accepted tokens through `ForwardToken`, so the mtp loop reads 1.91 s instead of ~0.85 s; the fix
+   is an engine entry point that appends the MTP block's cache rows for the verified positions from
+   the pass's own hidden states (`WarmMtpRows` has the batched form); (b) the two-row routed gather's
+   deduplicated bucket form at 13.4-15.7 ms and the ~20 ms of pair dots, which is where the rest of
+   the 45 ms is; (c) exact rejection sampling for temperature > 0 and the adaptive on/off switch,
+   which belong to the adaptive-speculation card.
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
    not yet reported per prompt class, and the knob default must follow that measurement.
@@ -561,10 +562,17 @@ every timed launch (the matrices are 2-16 MB, so without a flush the bench measu
 
 The pair is **bit-identical to two single-row launches on every shape** (the same lane map, the same
 per-block integer sum, the same `d * scale * total` fold, the same shuffle tree), so the arithmetic
-is not the question. The ratio is 1.1-1.2x, not the 2x a pure bandwidth bound would give: the
-prepared Q8_0 dot issues 32 byte loads for the codes, 32 per row for the activations and 32 integer
-multiply-adds per 34-byte block, so sharing the weight read doubles the remaining work and lands
-the pair at 185-193 GB/s where one row alone sustains 316 GB/s at these clocks.
+is not the question. The first form measured 1.1-1.2x, not the 2x a pure bandwidth bound would
+give: the prepared Q8_0 dot issues 32 byte loads for the codes, 32 per row for the activations and
+32 integer multiply-adds per 34-byte block, so sharing the weight read doubles the remaining work
+and landed the pair at 185-193 GB/s where one row alone sustains 316 GB/s at these clocks.
+
+Loading each row's 32 activations as two 128-bit words instead of 32 byte loads took the pair to
+**1.24-1.30x** at 199-204 GB/s with the same bit equality. **Two further forms lost:** assembling the
+34-byte stride's codes into aligned words (nine loads plus a shift-and-or per word, then
+`v_dot4_i32_i8`) measured *slower* (1.14-1.26x), because the byte loads are L1-resident and the
+divergent shift costs more than it saves; and reading only the codes through the SoA repack is the
+`LING3_DOT4_DENSE` path measured below.
 
 **What that does to the verify pass** (depth 0, per-row stage times from the current trace and
 window map): a pair of rows costs `2 x 29.7 = 59.4 ms` sequentially today, and pairing the three
@@ -580,6 +588,39 @@ from a prefill measurement; in decode it is **-7.4 %** at depths 0 and 512 (0/3 
 the window showing why: `kda_out`'s output window doubles (2.54 -> 4.87 ms) while the q/k/v
 projections gain 2.3 % (5.58 -> 5.45). The 34-byte layout's misaligned codes are not the decode
 bottleneck, and the repacked form loses on the 4 096-wide row. Stays off.
+
+#### D5: the verification pass through the chunked path with the pair dots (accepted, 2026-12-04)
+
+The chunked verification pass was 97 ms for two rows because every dense projection went through the
+128-row WMMA tile: 379 launches a pass at 0.175 ms each, 66 of the pass's 94 ms, staging a full B
+fragment for two rows. `LING3_VERIFY_PAIR` (default on, `=0` restores the tile) routes batches of up
+to eight rows through the prepared dot instead -- rows paired through `LaunchGemvPreparedPair`, the
+odd last row as a single -- so the two drafted rows share each weight read. The prepared dot is the
+per-row arithmetic the tile reproduces bit for bit (P2/P3), so this changes the time and not the
+answer; the mtp test's exactness assertions hold in every arm below (0 failures, token and logit
+delta exactly 0 against two plain `ForwardToken` calls).
+
+| two-row verification | verify pass | head | round | mtp loop, 32 tokens |
+| --- | --- | --- | --- | --- |
+| sequential token path (`LING3_VERIFY_SEQ=1`) | 62.5 ms | 3.9 | 67.2 ms | 2.13 s (16.8 tok/s) |
+| chunked, tiled GEMM (`LING3_VERIFY_PAIR=0`) | 96.6-97.6 ms | 3.9 | 101.5 ms | 2.74 s |
+| **chunked, pair dots (default)** | **45.2-46.1 ms** | 3.9 | **52.9 ms** | **1.91 s** |
+
+So the engine's speculative round is now **52.9 ms for two tokens = 26.5 ms/token against 31.2 ms
+for a plain step, i.e. 1.18x** -- the first configuration on this box where speculation is ahead
+rather than behind. The round is `draft 2.8 + snapshot 0.9 + verify 45.2 + head 3.9`.
+
+What is still in the 45 ms, measured or bounded: the routed gather for the two-row chunk is 13.4-15.7
+ms (`LING3_MOE_TIMING`; the bucket form reads an expert's weights once for both rows, so this is
+~7/row against 12.4 for one row), the dense pair dots are ~20 ms (360 launches at 0.055 ms), the
+delta rule is one batched launch a layer (~2.4 ms), and the rest is norms, the absorb, the F32
+router dot and the pass's copies/bucket builds.
+
+**Not yet done, and now the largest pieces:** the callers still re-feed both accepted tokens through
+`ForwardToken` after a round (`tests/mtp_test.cpp`'s `SpeculativeStep` and the runner), which is why
+the *loop* number above is 1.91 s rather than ~0.85 s; removing it needs the MTP block's cache rows
+for the accepted positions to be appended from the verification pass's own hidden states
+(`WarmMtpRows` already has the batched form), i.e. a small engine entry point rather than a pass.
 
 #### D5, measured from the inside: the verification pass is the cost (2026-12-01)
 
