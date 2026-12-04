@@ -133,9 +133,20 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
    ~2e-05 relative). The verification also got slightly faster with it, 45.2-46.3 -> 44.1-44.9 ms,
    because the F32 GEMV is cheaper than the tile for two rows.
 
-   What is left is ULP-level and accumulates through the residual; the next suspects, in the order
-   the dumps would settle them, are the fused `LaunchRmsNormQuant32` against the chunk path's
-   separate norm + `LaunchQuantizeGemmActivations32`, and the residual/epilogue adds.
+   With `beta` fixed the dumps go to zero one stage at a time: the normalised hidden (0 of 2 560),
+   conv q/v, the L2-normalised q and the gate (0 of 4 096) and **beta itself (0 of 32)** all match,
+   and the only remaining difference is the delta rule's own output (3 653 of 4 096 by 3.7e-09) --
+   i.e. the chunkwise delta rule is not bit-identical either. A narrow batch now runs the token
+   path's delta kernel per row for that reason (which costs ~1 ms: the verification measures
+   45.0-46.1 ms against 44.1-44.9 without it) and the per-layer deltas fall to 1e-10..1e-07.
+
+   What is left after that is 72 of 86 entries, all small (1e-10 to 1e-04 in a sum of squares of
+   ~2e4, with one layer at 1.8e-04 relative) and layer 42 -- i.e. ULP-level accumulation through
+   the residual rather than one stage. `LING3_MLA_BATCH=0` does not change that count, so the MLA
+   batching is not the remaining source; the next suspects, in the order the dumps would settle
+   them, are the fused `LaunchRmsNormQuant32` against the chunk path's separate norm +
+   `LaunchQuantizeGemmActivations32` at each layer's *attention* norm, and the residual/epilogue
+   adds.
 
    **Trap that stops the dump comparison working as written:** `LING3_DUMP=1` deliberately takes the
    six-launch conv path for layer 0 (`conv_debug`) instead of `LaunchConv1dStep3Silu`, and the mtp

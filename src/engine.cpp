@@ -1210,6 +1210,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                          n_embd, eps, stream);
     }
     dump_lp("/work/anorm_%u_%u.bin", m.h, n_embd, il, position);
+    if (il == 0) {
+      dump_token_stage("hn", m.h, n_embd, position);
+    }
     if (il >= 30) {
       report_buf("post-norm h", m.h, n_embd);
     }
@@ -2597,6 +2600,17 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     const bool kda = c.IsKda(il);
     hip::LaunchRmsNorm(m.bx, static_cast<const float*>(dev(layer.attn_norm)), m.bh, M,
                        n_embd, eps, stream);
+    if (il == 0 && std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2) {
+      hipStreamSynchronize(stream);
+      std::vector<float> host(n_embd);
+      hipMemcpy(host.data(), m.bh, n_embd * sizeof(float), hipMemcpyDeviceToHost);
+      char path[96];
+      std::snprintf(path, sizeof(path), "/work/c_hn_%u.bin", start_position);
+      if (FILE* file = std::fopen(path, "wb")) {
+        std::fwrite(host.data(), sizeof(float), host.size(), file);
+        std::fclose(file);
+      }
+    }
     // One quantisation for every projection of this norm (Q/K/V here, the KDA f_a/beta/g_a
     // or the MLA gate below); `m.bh` is not written again until the next layer's norm.
     const hip::PreparedActivations attn_prep =
@@ -2698,7 +2712,28 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       const bool kda_chunkwise =
           kda_dim == 128 &&
           !(kda_chunkwise_env != nullptr && kda_chunkwise_env[0] == '0');
-      if (kda_chunkwise) {
+      // One or two rows (the speculative verification): the chunkwise delta rule is not
+      // bit-identical to the row-sequential one (2026-12-04: with every input to it matching to
+      // the bit, its output still differs by 3.7e-09), and the state this pass leaves behind is
+      // what the caller keeps. So a narrow batch runs the token path's own delta kernel per row.
+      const bool narrow_delta = M <= 2 && m.verify_pair;
+      if (narrow_delta) {
+        for (int row = 0; row < M; ++row) {
+          const std::size_t offset = static_cast<std::size_t>(row) * kda_inner;
+          const std::size_t beta_offset = static_cast<std::size_t>(row) * heads;
+          if (m.delta_wide) {
+            hip::LaunchDeltaRuleStepWide(m.kchg_q + offset, m.kchg_k + offset,
+                                         m.kchg_v + offset, m.kchg_gate + offset,
+                                         m.kchg_beta + beta_offset, m.delta_state[il],
+                                         m.kchg_out + offset, heads, kda_dim, stream);
+          } else {
+            hip::LaunchDeltaRuleStep(m.kchg_q + offset, m.kchg_k + offset,
+                                     m.kchg_v + offset, m.kchg_gate + offset,
+                                     m.kchg_beta + beta_offset, m.delta_state[il],
+                                     m.kchg_out + offset, heads, kda_dim, stream, nullptr);
+          }
+        }
+      } else if (kda_chunkwise) {
         hip::LaunchDeltaRuleChunkwise(m.kchg_q, m.kchg_k, m.kchg_v, m.kchg_gate,
                                       m.kchg_beta, m.delta_state[il], m.kchg_out, heads,
                                       kda_dim, static_cast<std::size_t>(M), kda_inner,
