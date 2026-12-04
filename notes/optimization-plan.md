@@ -428,6 +428,69 @@ blocks a CU with no spill, so the 3.3x is arithmetic, not occupancy. **The route
 prefill class, up from 176. What is left in the window is the shared expert and dense FFN:
 **2.42 ms/token for 351 MB = 146 GB/s**.
 
+#### The shared expert's epilogues, folded into its dots (accepted, 2026-12-03)
+
+With the routed stage at 200 GB/s, the shared expert and dense FFN were the window's worst rate:
+**2.42 ms/token for 351 MB = 146 GB/s**, while the individual dots inside it are fine. The
+kernel trace says where it went: the gate and up dots (768 rows x 2 560) run 0.0108 ms each
+(**193 GB/s**) and the down dot (2 560 x 768) the same, so the dots account for ~1.3 ms and the
+**three elementwise launches that follow them** -- `SiluMulIntoKernel` over 768, the 768-value
+activation quantisation, `AxpyKernel` over 2 560 -- for ~1.1 ms, i.e. 120 launches a token at
+~7 us each doing almost no arithmetic.
+
+`LING3_SHEXP_FUSE` (default on) folds two of the three into the dot's write
+(`GemvPreparedQ8EpiKernel`: `epi` 2 writes `silu(aux[row]) * sum` for the up dot, `epi` 1 writes
+`aux[row] + sum` for the down dot), so four launches a layer become two. Both epilogues are the
+folded kernels' own expressions (`v / (1.0f + expf(-v)) * sum` and `x + sum`), which is why the
+result is bit-identical rather than close:
+
+| measurement | off | **on** |
+| --- | --- | --- |
+| shared/dense window | 2.42 ms/token | **2.29 ms/token** |
+| logits, 4-token probe | -- | **0 of 157 184 differ**, tokens identical |
+
+Interleaved A/B, same binary, median of 3 (`--context 16384`):
+
+| decode depth | off | **on** | delta | wins |
+| --- | --- | --- | --- | --- |
+| 0 | 31.89 | **32.02** | **+0.41 %** | 3/3 |
+| 512 | 31.60 | **31.73** | **+0.41 %** | 3/3 |
+| 2 048 | 29.76 | **29.85** | **+0.30 %** | 3/3 |
+| 8 192 | 24.46 | **24.54** | **+0.33 %** | 3/3 |
+
+Gate: `ctest -R '^ling3_air'` **12/12**, golden **4/4** token-identical, operator suite at its
+documented 8-failure baseline with unchanged values. `LING3_SHEXP_FUSE=0` restores the separate
+launches.
+
+**The head is not a lever**: the prepared Q6_K block-per-lane dot is only 10 of 32 lanes busy,
+which looks like the Q5_K defect, but `tools/bytes_per_token.py` gives the head **427.6 MB** a
+token against the trace's **1.845 ms** -- **232 GB/s, 98 % of the box's probe**. Not pursued.
+
+#### The KDA window's last fat is launch latency, not bytes (2026-12-03)
+
+`LING3_PROFILE=1` now splits the KDA output window (new mark 12 between the `o_norm` epilogue and
+the output projection). Depth 0, 16 steps, medians of two passes:
+
+| KDA part | ms/token | bytes/token | achieved |
+| --- | --- | --- | --- |
+| q/k/v projections | 5.57 | 1 170 MB | **210 GB/s (89 % of probe)** |
+| conv+silu (fused) | 0.33 | ~7 MB | launch-bound |
+| `f_a` + gate fit | 1.99 | 390 MB | **~218 GB/s** |
+| `beta` (serial under the profile; on the aux stream it is hidden) | 0.74 | 11 MB | latency chain |
+| two L2 norms + `g_a` | 2.06 | 390 MB | **190 GB/s** |
+| `o_norm` + gate multiply + quantise | 0.25 | 16 KB | **launch latency (~7 us x 35)** |
+| output projection (`kda_out`, 2 560 x 4 096) | 2.29 | 385 MB | 218 GB/s in the trace; the window carries ~0.5 ms of dependency stall after the 16 KB norm |
+| delta rule | 2.28 | 440 MB | 193 GB/s |
+
+The kernel-level trace settles the output projection: its 44 launches a step at 320 blocks run
+**0.0511 ms** each, exactly the 512-block `q/k/v` dots' 0.0510 ms for the same 11.14 MB a layer, so
+the dot is at 218 GB/s and the window's extra ~0.5 ms is the 35 times it waits for a 16 KB norm
+kernel to land. In other words **the "5.60 + 5.44 ms" the analysis asked to cut is already at the
+roofline**: the projections read 1 170 + 390 + 390 MB and nothing in the arithmetic can be
+reordered to read less without changing the golden tokens, which the campaign's rules do not
+allow. The only measured slack is ~0.75 ms of launch/dependency latency around the `o_norm`
+pair, and the HIP-graph lever that would remove it was measured at <=0.2 % (section 9).
+
 #### D5, measured from the inside: the verification pass is the cost (2026-12-01)
 
 `LING3_SPEC_TIMING=1` reports what a speculative round is made of. At depth ~33, 2 drafted rows,
@@ -2434,6 +2497,7 @@ and never run GPU work concurrently — serialise the GPU windows.
 | HIP graph capture of the decode step | 1.758 → 1.735 µs/launch (`tools/launch_dispatch_probe.hip`), ≤0.09 ms/token | the 5.6 ms residual is device dispatch, not host submission; the host already runs ahead (`LING3_STEP_TIMING`) |
 | decode MLA absorb read as float4 (`LING3_MLA_ABSORB=1`) | the two absorb kernels 0.500/0.643 → 0.507/0.749 ms/token; end to end **-0.25..-0.33 %** (0/3 at all four depths) | **lost, reverted.** The 128- and 512-deep dots per output are latency chains, not load-instruction bound: four floats a load halves the instruction count and changes nothing |
 | the same absorb with four blocks per head (`LING3_MLA_ABSORB=2`) | kernels 0.497/0.636 → 0.552/0.752 ms/token; end to end **-0.41/-0.51 %** (0/3) | **lost, reverted.** 16 blocks of 512 threads already keep 16 warps on 16 CUs; spreading 256 warps over 40 CUs drops the warps per CU and loses more than the idle CUs cost |
+| hoisting the prepared Q6_K dense/head dot's 10-of-32-lane map | the head already runs at **232 GB/s** (427.6 MB over 1.845 ms, `bytes_per_token.py` + a kernel trace) | not pursued: the lane map is not what limits it |
 | the router's F32 dot with a whole block on the row | window 1.98 → **1.16-1.34 ms**, but 157 184/157 184 logits differ (worst abs 3.73-3.79) and the tokens diverge at the second step | **cannot ship**: a block-tree row reduction moves every router score; golden cannot survive it |
 | routed Q5_K `down` with eight rows a warp (probe only) | the 32-lane item map of the hoisted loop already keeps the warp's scoreboard full | not carried past the probe; the hoisted sub-block loop (kept) is the cheaper 3.3× |
 
@@ -2542,6 +2606,7 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
 | `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
 | `LING3_SPEC_TIMING` | off | the speculative round's parts (draft / snapshot / verify / head) |
+| `LING3_SHEXP_FUSE` | on | `=0` restores the shared expert's separate silu*mul and residual Axpy launches (the folded epilogues are bit-identical, +0.30..+0.41 %) |
 | `LING3_CONV3` | **on** | `=0` restores the six separate conv1d + silu launches per KDA block (fused form is bit-identical, +0.84..+1.30 %) |
 | `LING3_SPEC_DRAFTS` | off | opt-in MTP speculation; also warms block 42's MLA cache |
 | `LING3_MTP_LEGACY` | off | `=1` leaves block 42's cache unwarmed (the pre-D4 draft) |

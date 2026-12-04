@@ -296,6 +296,9 @@ struct Engine::Impl {
   /// `LING3_CONV3=0` restores the six separate conv1d + silu launches per KDA block; the fused
   /// form is the default because it is bit-identical and +0.84..+1.30 % on decode.
   bool conv3{true};
+  /// `LING3_SHEXP_FUSE=0` restores the shared expert's separate silu*mul and residual Axpy
+  /// launches; the folded epilogues are bit-identical.
+  bool shexp_fuse{true};
   float* kernel_debug{nullptr};
 
   std::vector<float*> conv_state;
@@ -779,6 +782,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   if (const char* knob = std::getenv("LING3_CONV3")) {
     m.conv3 = std::atoi(knob) != 0;
   }
+  if (const char* knob = std::getenv("LING3_SHEXP_FUSE")) {
+    m.shexp_fuse = std::atoi(knob) != 0;
+  }
   // The KDA `beta` dot is 32 rows x 2 560: one warp a row, 80 dependent loads a lane, 24 us a
   // launch, i.e. 1.03 ms a token of pure latency in front of the delta rule. It reads only this
   // layer's normalised input, so it can run on the auxiliary stream from the norm onward and
@@ -1110,9 +1116,10 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   const bool profile = std::getenv("LING3_PROFILE") != nullptr;
   // Slots per layer: 0/1/2 bracket the attention, FFN and residue windows, 3/4/5 the KDA
   // sub-stages, 6/7 the routed gather, 8 the router's own dot (so 1 -> 8 is norm + router dot and
-  // 8 -> 6 the select). Room to spare on purpose: adding a mark is a measurement change, not a
-  // layout change.
-  constexpr int kProfileSlots = 12;
+  // 8 -> 6 the select), 12 splits the KDA output window into its norm epilogue and the output
+  // projection. Room to spare on purpose: adding a mark is a measurement change, not a layout
+  // change.
+  constexpr int kProfileSlots = 13;
   std::vector<hipEvent_t> profile_events;
   if (profile) {
     profile_events.resize(static_cast<std::size_t>(c.n_layer) * kProfileSlots, nullptr);
@@ -1377,6 +1384,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                                              static_cast<const float*>(dev(layer.kda_o_norm)),
                                              m.gate_pre, m.qn, m.act_values,
                                              m.act_scales32, heads, kda_dim, eps, stream);
+          mark(il, 12);
           m.DenseQ8Gemv(layer.kda_out, n_embd, kda_inner, m.act_values, m.act_scales32,
                         m.attn_out, stream);
         } else {
@@ -1384,12 +1392,14 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                                              static_cast<const float*>(dev(layer.kda_o_norm)),
                                              m.gate_pre, m.qn, m.act_values,
                                              m.act_scales32, heads, kda_dim, eps, stream);
+          mark(il, 12);
           hip::LaunchGemv(dev(layer.kda_out), Storage(layer.kda_out.type), n_embd,
                           kda_inner, m.qn, m.attn_out, stream);
         }
       } else {
       hip::LaunchRmsNorm(m.cq, static_cast<const float*>(dev(layer.kda_o_norm)), m.qn,
                          heads, kda_dim, eps, stream);
+      mark(il, 12);
       if (il == 0) {
         dump_raw("/work/d_onorm.bin", m.qn, kda_inner);
       }
@@ -1658,16 +1668,35 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
           ffn_prepared_matches(Storage(layer.gate_shexp.type),
                                Storage(layer.up_shexp.type),
                                Storage(layer.down_shexp.type))) {
-        m.DenseQ8Gemv(layer.gate_shexp, c.n_ff_shexp, n_embd, m.act_values,
-                      m.act_scales32, m.expert_gate, stream);
-        m.DenseQ8Gemv(layer.up_shexp, c.n_ff_shexp, n_embd, m.act_values,
-                      m.act_scales32, m.expert_up, stream);
-        hip::LaunchSiluMulInto(m.expert_gate, m.expert_up, c.n_ff_shexp, stream);
-        hip::LaunchQuantizeActivations32(m.expert_gate, c.n_ff_shexp, m.act_values,
-                                         m.act_scales32, stream);
-        m.DenseQ8Gemv(layer.down_shexp, n_embd, c.n_ff_shexp, m.act_values,
-                      m.act_scales32, m.expert_down, stream);
-        hip::LaunchAxpy(m.x, m.expert_down, 1.0f, n_embd, stream);
+        if (m.shexp_fuse) {
+          // The gate and up dots are two GEMVs over the same prepared activation, and the two
+          // elementwise kernels that follow them are 768 and 2 560 elements -- launch latency
+          // with almost no work in them. `epi` 2 writes silu(gate row) * up row straight out of
+          // the up dot, and `epi` 1 adds the down dot into the residual, so four launches a
+          // layer become two. Both epilogues are the same expressions the folded kernels use.
+          hip::LaunchGemvPreparedEpi(dev(layer.gate_shexp), c.n_ff_shexp, n_embd,
+                                     m.act_values, m.act_scales32, m.expert_gate, nullptr,
+                                     /*epi=*/0, stream);
+          hip::LaunchGemvPreparedEpi(dev(layer.up_shexp), c.n_ff_shexp, n_embd,
+                                     m.act_values, m.act_scales32, m.expert_gate,
+                                     m.expert_gate, /*epi=*/2, stream);
+          hip::LaunchQuantizeActivations32(m.expert_gate, c.n_ff_shexp, m.act_values,
+                                           m.act_scales32, stream);
+          hip::LaunchGemvPreparedEpi(dev(layer.down_shexp), n_embd, c.n_ff_shexp,
+                                     m.act_values, m.act_scales32, m.x, m.x,
+                                     /*epi=*/1, stream);
+        } else {
+          m.DenseQ8Gemv(layer.gate_shexp, c.n_ff_shexp, n_embd, m.act_values,
+                        m.act_scales32, m.expert_gate, stream);
+          m.DenseQ8Gemv(layer.up_shexp, c.n_ff_shexp, n_embd, m.act_values,
+                        m.act_scales32, m.expert_up, stream);
+          hip::LaunchSiluMulInto(m.expert_gate, m.expert_up, c.n_ff_shexp, stream);
+          hip::LaunchQuantizeActivations32(m.expert_gate, c.n_ff_shexp, m.act_values,
+                                           m.act_scales32, stream);
+          m.DenseQ8Gemv(layer.down_shexp, n_embd, c.n_ff_shexp, m.act_values,
+                        m.act_scales32, m.expert_down, stream);
+          hip::LaunchAxpy(m.x, m.expert_down, 1.0f, n_embd, stream);
+        }
       } else {
         hip::LaunchFfn(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
                        dev(layer.up_shexp), Storage(layer.up_shexp.type),
@@ -1774,6 +1803,8 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     double conv_ms = 0.0;
     double delta_ms = 0.0;
     double out_ms = 0.0;
+    double out_epi_ms = 0.0;
+    double out_proj_ms = 0.0;
     for (std::uint32_t il = 0; il < c.n_layer; ++il) {
       hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots],
                           profile_events[il * kProfileSlots + 1]);
@@ -1828,6 +1859,13 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         hipEventElapsedTime(&elapsed, profile_events[il * kProfileSlots + 5],
                             profile_events[il * kProfileSlots + 1]);
         out_ms += elapsed;
+        float tail = 0.0f;
+        hipEventElapsedTime(&tail, profile_events[il * kProfileSlots + 5],
+                            profile_events[il * kProfileSlots + 12]);
+        out_epi_ms += tail;
+        hipEventElapsedTime(&tail, profile_events[il * kProfileSlots + 12],
+                            profile_events[il * kProfileSlots + 1]);
+        out_proj_ms += tail;
       }
     }
     static long tokens_profiled = 0;
@@ -1845,6 +1883,8 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     static double conv_total = 0.0;
     static double delta_total = 0.0;
     static double out_total = 0.0;
+    static double out_epi_total = 0.0;
+    static double out_proj_total = 0.0;
     ++tokens_profiled;
     attention_total += attention_ms;
     rest_total += rest_ms;
@@ -1860,6 +1900,8 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     conv_total += conv_ms;
     delta_total += delta_ms;
     out_total += out_ms;
+    out_epi_total += out_epi_ms;
+    out_proj_total += out_proj_ms;
     if (tokens_profiled % 8 == 0) {
       std::fprintf(stderr,
                    "profile: %ld tokens, attention %.2f (kda proj %.2f, conv/gate %.2f, "
@@ -1872,10 +1914,11 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                    (attention_total + ffn_total + rest_total) / tokens_profiled);
       std::fprintf(stderr,
                    "profile-kda: %ld tokens, conv+silu %.2f, f_a+gate %.2f, beta %.2f, "
-                   "norms+g_a %.2f ms/token\n",
+                   "norms+g_a %.2f, out norm %.2f, out proj %.2f ms/token\n",
                    tokens_profiled, conv_silu_total / tokens_profiled,
                    gate_proj_total / tokens_profiled, beta_total / tokens_profiled,
-                   norm_g_a_total / tokens_profiled);
+                   norm_g_a_total / tokens_profiled, out_epi_total / tokens_profiled,
+                   out_proj_total / tokens_profiled);
       std::fprintf(stderr,
                    "profile-moe: %ld tokens, norm+router dot %.2f, router select %.2f, "
                    "routed gather %.2f, shared/dense %.2f ms/token\n",

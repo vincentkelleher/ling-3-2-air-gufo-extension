@@ -2262,6 +2262,50 @@ __global__ void RepackQ8_0SoaKernel(const std::uint8_t* weights, int blocks,
   }
 }
 
+/// `GemvPreparedKernel<kQ8_0>` with the shared expert's epilogue folded in, so the 768- and
+/// 2 560-element elementwise kernels it would otherwise need are not separate launches:
+///
+///   epi 0  y[row] = sum                       (the plain dot)
+///   epi 1  y[row] = aux[row] + sum            (`AxpyKernel(y, aux, 1.0f)`: the residual add)
+///   epi 2  y[row] = silu(aux[row]) * sum      (`SiluMulIntoKernel`: the gate's silu times this
+///                                              dot's product)
+///
+/// Both epilogues add or multiply the two same operands the separate kernels do, in the same
+/// float expressions (`a + b` and `v / (1 + expf(-v)) * s`), so the results are bit-identical.
+/// `aux` may alias `y` (the up dot reads the gate row it overwrites).
+__global__ void __launch_bounds__(kThreads) GemvPreparedQ8EpiKernel(
+    const std::uint8_t* weights, const signed char* values, const float* scales,
+    float* y, int rows, int cols, int row_bytes, const float* aux, int epi) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (warp >= rows) {
+    return;
+  }
+  const std::uint8_t* row =
+      weights + static_cast<std::size_t>(warp) * row_bytes;
+  const auto* blocks = reinterpret_cast<const BlockQ8_0*>(row);
+  float sum = 0.0f;
+  for (int b = threadIdx.x & 31; b < cols / 32; b += 32) {
+    int total = 0;
+    for (int j = 0; j < 32; ++j) {
+      total += static_cast<int>(blocks[b].qs[j]) * static_cast<int>(values[b * 32 + j]);
+    }
+    sum += HalfToFloat(blocks[b].d) * scales[b] * static_cast<float>(total);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down(sum, offset);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    if (epi == 1) {
+      y[warp] = aux[warp] + sum;
+    } else if (epi == 2) {
+      const float v = aux[warp];
+      y[warp] = (v / (1.0f + expf(-v))) * sum;
+    } else {
+      y[warp] = sum;
+    }
+  }
+}
+
 /// The Q8_0 prepared dot over the repacked layout. Identical arithmetic to
 /// `GemvPreparedKernel<kQ8_0>` -- the per-block integer product sums are exact, so the
 /// instruction that computes them cannot change the result -- with four independent
@@ -3705,6 +3749,17 @@ void LaunchGemvPrepared(const void* weights, StorageType type, std::size_t rows,
         data, values, scales, y, static_cast<int>(rows), static_cast<int>(cols),
         row_bytes);
   }
+}
+
+void LaunchGemvPreparedEpi(const void* weights, std::size_t rows, std::size_t cols,
+                           const signed char* values, const float* scales, float* y,
+                           const float* aux, int epi, hipStream_t stream) {
+  const int row_bytes = static_cast<int>(RowBytes(kQ8_0, cols));
+  const int warps = static_cast<int>(rows);
+  const int blocks = (warps * 32 + kThreads - 1) / kThreads;
+  GemvPreparedQ8EpiKernel<<<blocks, kThreads, 0, stream>>>(
+      static_cast<const std::uint8_t*>(weights), values, scales, y, warps,
+      static_cast<int>(cols), row_bytes, aux, epi);
 }
 
 void LaunchGemvPreparedDot4(const std::uint16_t* scales, const std::int8_t* codes,

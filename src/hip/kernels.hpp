@@ -268,6 +268,14 @@ void LaunchGemvPrepared(const void* weights, StorageType type, std::size_t rows,
                         std::size_t cols, const signed char* values,
                         const float* scales, float* y, hipStream_t stream);
 
+/// `LaunchGemvPrepared` for a Q8_0 matrix with the elementwise epilogue folded into the
+/// write: `epi` 0 is the plain dot, 1 writes `aux + sum` (the residual Axpy) and 2 writes
+/// `silu(aux) * sum` (the shared expert's gate). Bit-identical to the dot followed by the
+/// separate kernel; `aux` may alias `y`.
+void LaunchGemvPreparedEpi(const void* weights, std::size_t rows, std::size_t cols,
+                           const signed char* values, const float* scales, float* y,
+                           const float* aux, int epi, hipStream_t stream);
+
 /// y = x * rsqrt(mean(x^2) + eps) * weight, one block per row, and the 32-value (Q8_0)
 /// activation quantisation of the same row in the same launch: `y`, `values` and `scales`
 /// are all bit-identical to `LaunchRmsNorm` followed by `LaunchQuantizeActivations32`.
