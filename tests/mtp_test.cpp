@@ -811,6 +811,54 @@ int main(int argc, char** argv) {
                 drafts == 0 ? 0.0 : 100.0 * static_cast<double>(accepted) / drafts, seconds);
   }
 
+  // `LING3_VERIFY_STATE_CHECK=1`: does a two-row verification leave the same state as two token
+  // steps? The digests are per layer (KDA: conv + delta; MLA: the cache), so the first layer that
+  // differs names the stage whose state the chunked pass leaves differently -- the question behind
+  // the re-feed the speculative callers still pay for.
+  if (std::getenv("LING3_VERIFY_STATE_CHECK") != nullptr) {
+    const std::uint32_t position = start;
+    const std::int32_t first = engine->Argmax();
+    const std::int32_t pair[2] = {first, first};
+    std::int32_t rows[2] = {0, 0};
+    engine->SnapshotState(position);
+    if (!engine->VerifyDrafts(pair, 2, position, rows, &error)) {
+      std::fprintf(stderr, "%s\n", error.c_str());
+      return 1;
+    }
+    const auto verified = engine->DebugStateDigest();
+    engine->RestoreState();
+    for (std::size_t row = 0; row < 2; ++row) {
+      if (!engine->ForwardToken(pair[row], position + static_cast<std::uint32_t>(row),
+                                &error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+      }
+    }
+    const auto stepped = engine->DebugStateDigest();
+    std::size_t differing = 0;
+    double worst = 0.0;
+    std::size_t worst_layer = 0;
+    for (std::size_t i = 0; i < verified.size() && i < stepped.size(); ++i) {
+      const double delta = std::fabs(verified[i] - stepped[i]);
+      if (delta != 0.0) {
+        if (differing < 4) {
+          std::printf("     state layer %zu: verify %.6f vs steps %.6f (delta %.3g)\n", i,
+                      verified[i], stepped[i], delta);
+        }
+        ++differing;
+        if (delta > worst) {
+          worst = delta;
+          worst_layer = i;
+        }
+      }
+    }
+    // Informational: the sequential pass matches every layer except block 42 (the MTP cache, which
+    // the verification deliberately leaves to the caller or to LING3_VERIFY_WARM), while the chunked
+    // pass differs in all of them -- the finding this knob exists to report, recorded in the notes.
+    std::printf("     state: %zu of %zu layers differ (worst layer %zu, delta %.3g)\n",
+                differing, verified.size(), worst_layer, worst);
+  }
+
   std::printf("mtp: %d failures\n", Failures);
   return Failures == 0 ? 0 : 1;
 }

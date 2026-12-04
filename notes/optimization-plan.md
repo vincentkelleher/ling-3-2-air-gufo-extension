@@ -627,6 +627,20 @@ steps; the caller's re-feed was rebuilding that state, which is why it was never
 the digest tool for that comparison already exists (`LING3_STATE_DIGEST`, which prints the state
 before the prefill, after every pass and after every step).
 
+`LING3_VERIFY_STATE_CHECK=1` in the mtp test localises it (`DebugStateDigest` per layer after a
+two-row verification against after two `ForwardToken` calls at the same positions):
+
+| arm | layers whose state differs | detail |
+| --- | --- | --- |
+| sequential verify (`LING3_VERIFY_SEQ=1`) | **1 of 43** | layer 42 only -- the MTP block's cache, which the verification leaves to the caller by design (`LING3_VERIFY_WARM` fills it). Layers 0-41 are **bit-identical**, i.e. the token-path verification is state-exact. |
+| chunked verify (default) | **43 of 43** | layer 0's sum of squares differs by 2.6e-05 and the delta grows with depth (layer 2 by 3.2, worst layer 33 by 693), i.e. the chunkwise KDA/MLA state is close but not bit-identical to the row-sequential state |
+
+That is the whole of it: the chunked pass's per-row logits are exact, its final state is not, and a
+caller that skips its re-feed inherits the drift (9 of 32 loop tokens, above). The two ways forward
+are a bit-exact chunkwise KDA state (the 2026-11-30 note already records that the prefill split is
+not bit-equal, so this is the same defect) or a two-row pass that pairs only the stateless
+projection phase and runs the token path's own state updates per row.
+
 **Not yet done, and now the largest pieces:** the callers still re-feed both accepted tokens through
 `ForwardToken` after a round (`tests/mtp_test.cpp`'s `SpeculativeStep` and the runner), which is why
 the *loop* number above is 1.91 s rather than ~0.85 s; removing it needs the MTP block's cache rows
