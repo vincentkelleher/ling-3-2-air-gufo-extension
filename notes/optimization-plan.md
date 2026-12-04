@@ -79,14 +79,28 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
 
 1. **D5's remaining pieces.** The verification pass is now the chunked path with the pair dots
    (**45 ms**, round **52.9 ms** for two tokens, **1.18x** plain decode, every arm exact). The
-   blocking item is the **chunked pass's final state**, now localised: `LING3_VERIFY_STATE_CHECK=1`
-   shows the sequential verification matches the token path in layers 0-41 exactly (only the MTP
-   block's cache differs, by design) while the chunked one differs in **all 43** layers, layer 0 by
-   2.6e-05 and depth-growing to 693. Either make the chunkwise KDA/MLA state bit-exact, or pair only
-   the stateless projection phase and keep the token path's own state updates per row -- then the
-   callers' re-feeds can go and the loop's **0.90 s / 35.6 tok/s** becomes usable instead of
-   diverging 9 of 32 tokens. After that: exact rejection sampling for temperature > 0 and the
-   adaptive on/off switch (the adaptive-speculation card).
+   blocking item is the **chunked pass's final state**, now localised to the stage:
+   `LING3_VERIFY_STATE_CHECK=1` (two entries a layer: conv/cache then delta) shows the sequential
+   verification matches the token path in layers 0-41 in **both** parts (only the MTP block's cache
+   differs, by design), while the chunked one differs in **77 of 86** entries -- layer 0's
+   *convolution* state matches and its *delta* state differs by 2.6e-05, and the drift then reaches
+   every later layer (0.27 by layer 1, 693 by layer 33) because the residual those states are
+   updated from is what moves. Swapping just the delta kernel for the token path's per row did
+   **not** remove it (2.62e-05 against 2.63e-05), so the drift enters in the batched
+   **conv/norm/gate** pipeline that feeds the delta.
+
+   **The plan that follows from that.** Keep the chunk path's batched MoE (13.4-15.7 ms for two
+   rows, the deduplicated bucket form) and its now-paired projections, and replace only the KDA
+   pre-state pipeline and its epilogue with the token path's own kernels run per row
+   (`LaunchConv1dStep3Silu`, the two `LaunchL2Norm`s, `LaunchKdaGate`, the existing `beta` row, the
+   delta, and `LaunchRmsNormMulSigmoidQuant32` + the `kda_out` dot per row). That costs ~2 ms over
+   the batched form (2 × the token path's ~3.2 ms state phase against ~4.5 ms batched) and should
+   make the state exact, which is what lets the callers' re-feeds go: the round would be
+   `draft 2.9 + snapshot 0.9 + verify ~48 + head 3.9 = 56 ms` for two tokens, **~1.1x plain decode
+   with the re-feed gone** (against 0.52x today, where the re-feed costs two more trunk steps).
+   Verify the state with `LING3_VERIFY_STATE_CHECK=1` (expect 1 of 86 entries, layer 42) before
+   touching the callers. After that: exact rejection sampling for temperature > 0 and the adaptive
+   on/off switch (the adaptive-speculation card).
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
    not yet reported per prompt class, and the knob default must follow that measurement.
