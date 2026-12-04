@@ -93,13 +93,22 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
    rows, the deduplicated bucket form) and its now-paired projections, and replace only the KDA
    pre-state pipeline and its epilogue with the token path's own kernels run per row
    (`LaunchConv1dStep3Silu`, the two `LaunchL2Norm`s, `LaunchKdaGate`, the existing `beta` row, the
-   delta, and `LaunchRmsNormMulSigmoidQuant32` + the `kda_out` dot per row). That costs ~2 ms over
-   the batched form (2 × the token path's ~3.2 ms state phase against ~4.5 ms batched) and should
-   make the state exact, which is what lets the callers' re-feeds go: the round would be
-   `draft 2.9 + snapshot 0.9 + verify ~48 + head 3.9 = 56 ms` for two tokens, **~1.1x plain decode
-   with the re-feed gone** (against 0.52x today, where the re-feed costs two more trunk steps).
-   Verify the state with `LING3_VERIFY_STATE_CHECK=1` (expect 1 of 86 entries, layer 42) before
-   touching the callers. After that: exact rejection sampling for temperature > 0 and the adaptive
+   delta, and the epilogue). That costs ~2 ms over the batched form (2 × the token path's ~3.2 ms
+   state phase against ~4.5 ms batched) and should make the state exact, which is what lets the
+   callers' re-feeds go: the round would be `draft 2.9 + snapshot 0.9 + verify ~48 + head 3.9 =
+   56 ms` for two tokens, **~1.1x plain decode with the re-feed gone** (against 0.52x today, where
+   the re-feed costs two more trunk steps). Verify with `LING3_VERIFY_STATE_CHECK=1` (expect 1 of 86
+   entries, layer 42) before touching the callers.
+
+   Two things a first attempt at that established, so they are not repeated: the *MLA* batching is
+   not the cause (`LING3_MLA_BATCH=0`, i.e. the per-row attention inside the chunk pass, leaves the
+   drift at 77 of 86 entries), and a hand-written per-row KDA pipeline in the chunk pass made it
+   *worse* (layer 0's delta 1.3 instead of 3e-05), so that swap has a bug rather than a rounding
+   difference. **Diagnose it with the existing dumps instead of by inspection**: run the mtp test
+   with `LING3_DUMP=1` once with `LING3_VERIFY_SEQ=1` and once `=0`, then diff
+   `/work/p_qproj_<pos>.bin`, `p_convq_*`, `p_qn_*`, `p_ck_*`, `p_gate_*`, `p_beta_*`, `p_delta_*`,
+   `p_state_*` for the same position -- the token path writes all of them, and the first file that
+   differs names the stage. After that: exact rejection sampling for temperature > 0 and the adaptive
    on/off switch (the adaptive-speculation card).
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
