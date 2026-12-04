@@ -78,14 +78,13 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
 **What is still open**, in the order a next session should take it:
 
 1. **D5's remaining pieces.** The verification pass is now the chunked path with the pair dots
-   (**45 ms**, round **52.9 ms** for two tokens, **1.18x** plain decode, exact). Next: (a) the
-   callers' redundant re-feeds -- `tests/mtp_test.cpp`'s `SpeculativeStep` and the runner re-run both
-   accepted tokens through `ForwardToken`, so the mtp loop reads 1.91 s instead of ~0.85 s; the fix
-   is an engine entry point that appends the MTP block's cache rows for the verified positions from
-   the pass's own hidden states (`WarmMtpRows` has the batched form); (b) the two-row routed gather's
-   deduplicated bucket form at 13.4-15.7 ms and the ~20 ms of pair dots, which is where the rest of
-   the 45 ms is; (c) exact rejection sampling for temperature > 0 and the adaptive on/off switch,
-   which belong to the adaptive-speculation card.
+   (**45 ms**, round **52.9 ms** for two tokens, **1.18x** plain decode, every arm exact). The
+   blocking item is the **chunked pass's final state**: dropping the callers' re-feeds (with
+   `LING3_VERIFY_WARM=1`) makes the loop **0.90 s / 35.6 tok/s** but diverges 9 of 32 tokens, so the
+   state after a chunked pass is not the state after two token steps. Localise it with
+   `LING3_STATE_DIGEST` (per-layer conv/delta/MLA rows after a 2-row pass against after two
+   `ForwardToken` calls), fix it, then turn the re-feeds off. After that: exact rejection sampling
+   for temperature > 0 and the adaptive on/off switch (the adaptive-speculation card).
 2. **Adaptive speculation in the runner** (its own card): temperatures above 0 need exact
    rejection sampling; `usage.draft_tokens`/`_accepted` and per-step verify/rollback costs are
    not yet reported per prompt class, and the knob default must follow that measurement.
@@ -615,6 +614,18 @@ ms (`LING3_MOE_TIMING`; the bucket form reads an expert's weights once for both 
 ~7/row against 12.4 for one row), the dense pair dots are ~20 ms (360 launches at 0.055 ms), the
 delta rule is one batched launch a layer (~2.4 ms), and the rest is norms, the absorb, the F32
 router dot and the pass's copies/bucket builds.
+
+**The re-feed is a state rebuild, not a redundancy (2026-12-04).** Removing the callers' two
+re-feeds was implemented and measured: with `LING3_VERIFY_WARM=1` (the pass builds block 42's rows
+for the verified positions from its own hidden states and leaves the carry at the last row) and the
+re-feeds dropped, the loop drops to **0.90 s for 32 tokens (35.6 tok/s) with 16/16 accepted** -- but
+**9 of 32 tokens then differ from plain greedy** (logits 2.51e6 mismatches, max delta 29.7) while
+the sequential arm with the same change stays exact (15/16 accepted, 0 failures). So the chunked
+pass reproduces every row's logits exactly and leaves a *different final state* than two token
+steps; the caller's re-feed was rebuilding that state, which is why it was never just double work.
+`LING3_VERIFY_WARM` is therefore **off by default** and the re-feed stays until the state is fixed;
+the digest tool for that comparison already exists (`LING3_STATE_DIGEST`, which prints the state
+before the prefill, after every pass and after every step).
 
 **Not yet done, and now the largest pieces:** the callers still re-feed both accepted tokens through
 `ForwardToken` after a round (`tests/mtp_test.cpp`'s `SpeculativeStep` and the runner), which is why

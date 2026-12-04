@@ -75,6 +75,10 @@ bool SpeculativeStep(Model& engine, std::uint32_t position, std::int32_t current
     return false;
   }
   *accepted = rows[0] == *draft;
+  // The two re-feeds stay: the chunked pass reproduces each row's logits exactly but its *final
+  // state* is not the token path's (see notes/optimization-plan.md, 2026-12-04: dropping them
+  // diverges 9 of 32 loop tokens), so the caller has to rebuild the state it means to keep.
+  // `LING3_VERIFY_WARM=1` is the enabler for the no-re-feed form, waiting on that fix.
   engine.RestoreState();
   if (!engine.ForwardToken(current, position, error)) return false;
   if (*accepted && !engine.ForwardToken(*draft, position + 1, error)) return false;

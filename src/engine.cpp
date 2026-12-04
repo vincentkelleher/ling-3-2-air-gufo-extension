@@ -186,6 +186,11 @@ struct Engine::Impl {
   std::size_t pair_capacity{0};
   /// `LING3_VERIFY_PAIR=0` sends narrow chunks back to the tiled GEMM.
   bool verify_pair{true};
+  /// `LING3_VERIFY_WARM=1` builds the MTP block's cache rows (and the carry) for the verified
+  /// positions from the pass's own hidden states, which is what a caller needs to skip its
+  /// re-feed. Off by default until the chunked pass's final state matches the token path's: with
+  /// the re-feed removed it diverges 9 of 32 loop tokens (2026-12-04).
+  bool verify_warm{false};
   float* expert_gate{nullptr};
   float* expert_up{nullptr};
   float* expert_down{nullptr};
@@ -801,6 +806,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   }
   if (const char* knob = std::getenv("LING3_VERIFY_PAIR")) {
     m.verify_pair = std::atoi(knob) != 0;
+  }
+  if (const char* knob = std::getenv("LING3_VERIFY_WARM")) {
+    m.verify_warm = std::atoi(knob) != 0;
   }
   // The KDA `beta` dot is 32 rows x 2 560: one warp a row, 80 dependent loads a lane, 24 us a
   // launch, i.e. 1.03 ms a token of pure latency in front of the delta rule. It reads only this
@@ -2245,10 +2253,46 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
   // left alone: the accepted tokens append their own rows through ForwardToken.
   const bool warm = m.mtp_warm;
   m.mtp_warm = false;
+  // The MTP block's cache rows for the verified positions, built from the pass's own hidden states
+  // instead of from the caller's re-feed of both accepted tokens (`LING3_VERIFY_WARM=0` keeps the
+  // re-feed). The rows are appended *before* the head, so a rejection's snapshot restore takes them
+  // back with the rest of the state; the pairing is `ForwardFromEmbedded`'s (row p pairs the token
+  // at p with the normalised hidden of p - 1), which is why row 0's hnorm half is taken from the
+  // carry before the pass overwrites it.
+  const bool verify_warm = m.verify_warm && warm;
+  std::size_t mtp_stride = 2 * n_embd;
+  auto stage_hnorm = [&](const float* normalized, std::size_t row) {
+    hip::LaunchRmsNormRows(normalized, n_embd,
+                           static_cast<const float*>(m.Dev(m.weights.layers[m.config.n_layer]
+                                                              .nextn_hnorm)),
+                           m.mtp_zip + row * mtp_stride + n_embd, mtp_stride, 1, n_embd,
+                           m.config.rms_eps, m.queue);
+  };
+  if (verify_warm) {
+    for (std::size_t row = 0; row < count; ++row) {
+      hip::LaunchEmbeddingRow(
+          m.Dev(m.weights.token_embd), RawType(m.weights.token_embd.type),
+          m.config.n_vocab, n_embd, tokens[row], m.mtp_zip + row * mtp_stride, m.queue);
+    }
+    // Row 0's `hnorm` input is the carry's normalised hidden for the position before the batch.
+    stage_hnorm(m.base_hidden, 0);
+  }
   const bool verified = PrefillChunk(tokens, count, start_position, -1, error);
   m.mtp_warm = warm;
   if (!verified) {
     return false;
+  }
+  if (verify_warm) {
+    // Rows 1.. pair with the previous verified row's normalised hidden, which the pass left in
+    // `m.bx` (final hidden) -- normalise it with `output_norm`, exactly what the token path stores
+    // in the carry, then with `nextn.hnorm`.
+    for (std::size_t row = 1; row < count; ++row) {
+      hip::LaunchRmsNorm(m.bx + (row - 1) * n_embd,
+                         static_cast<const float*>(m.Dev(m.weights.output_norm)), m.h, 1,
+                         n_embd, m.config.rms_eps, m.queue);
+      stage_hnorm(m.h, row);
+    }
+    WarmMtpRows(count, start_position, m.bffnh, m.bffout);
   }
   const double head_begin = now_ms();
   for (std::size_t row = 0; row < count; ++row) {
@@ -2263,6 +2307,12 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
     std::int32_t value = -1;
     hipMemcpy(&value, m.argmax, sizeof(value), hipMemcpyDeviceToHost);
     argmax_per_row[row] = value;
+  }
+  if (verify_warm) {
+    // The carry: `m.h` still holds the last row's `output_norm`ed hidden from the head loop, which
+    // is what the token path stores there, so the next position's MTP pairing reads it.
+    hipMemcpyAsync(m.base_hidden, m.h, n_embd * sizeof(float), hipMemcpyDeviceToDevice,
+                   m.queue);
   }
   if (spec_timing) {
     const double end = now_ms();
