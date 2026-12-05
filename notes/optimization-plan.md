@@ -265,6 +265,80 @@ gufo-runtime container held 54 GB of the 124 GB GTT, and a zero-copy weight regi
 so it failed with `cannot register a weight shard: invalid argument`; it was stopped for these windows
 (its full `podman run` line is in `~/ling32-work/campaign/RESTART-ls-qwen4.txt`).
 
+#### Speculation in the serving runner: exact at temperature 0 and above, and adaptive (2026-12-05)
+
+The runner's speculative step used to verify by *feeding* the trunk once and comparing its argmax to
+the draft, then feeding the draft when it matched -- correct, and exactly as expensive as plain decode,
+so it could never be faster. It now uses the verified pair pass (above): draft with block 42, verify
+`{current, draft}` in one chunked pass, keep the pass's state when the draft is accepted (no re-feed),
+and replay `current` only when it is not.
+
+**Greedy.** Byte-identical by construction: every published token is the trunk's own argmax. Checked
+live, not only in the mtp test: `tools/check_http_restore.py` with `LING3_SPEC_DRAFTS=1` passes all
+three of its checks (restored continuation, SSE + disconnect, two slots on one engine).
+
+**Temperature above zero.** A draft can only be accepted against a *distribution*, so the pass now
+also copies each verified row's logits (`Engine::VerifyDraftsLogits`) and the runner applies the
+standard rule: draw `d ~ q` from the draft head's own unconstrained distribution, accept with
+probability `min(1, p(d)/q(d))`, and on rejection draw from the residual `(p - q)+`. `p` is the
+request's own `SamplerState` applied to the verified row, so the filters, penalties and grammar are
+the host's, not a second implementation.
+
+The residual must subtract the *whole* of `q`: the one-token form (`(p - q)+` with only the rejected
+token's probability) leaves the rest of `q`'s mass in the residual and biases the output. Measured by
+`tests/sampling_test.cpp`, 400 000 draws against a 64-token target row:
+
+| residual form | total variation from `p` | worst token |
+| --- | --- | --- |
+| rejected token's probability only | **0.178** | 7.2 % off |
+| the whole `q` | **0.0017** | 1.44 sigma |
+
+That test is the sampler's distributional check and it runs in ctest; it also pins the acceptance rule
+itself (`p >= q` always accepts, `p = q/2` accepts half, `q = 0` never).
+
+**Adaptive on/off** (`LING3_SPEC_ADAPTIVE`, on): the switch prices a plain step (one per slot, timed)
+and each round, and speculates only while `round_ms / (1 + acceptance) < plain_ms`. Both terms are
+measured, so a class of text whose drafts do not land disengages by itself; the only speculation it
+spends without evidence is the single bootstrap round it needs to price a round.
+`LING3_SPEC_ADAPTIVE=0` pins it on for an A/B.
+
+**Measured on the live server** (`tools/campaign2/spec_suite.py`: 8 prompt classes, 128 tokens each,
+3 interleaved A/B/A/B/A/B server restarts, 1 session, greedy):
+
+| class | A tok/s (plain) | B tok/s (spec + adaptive) | delta | accepted |
+| --- | --- | --- | --- | --- |
+| coding | 30.52 | 30.19 | -1.1 % | 83 % |
+| english prose | 30.36 | 30.22 | -0.4 % | 90 % |
+| french prose | 29.78 | 29.27 | -1.7 % | 0-92 % | 
+| mathematics | 29.90 | **30.51** | **+2.0 %** | 96 % |
+| json | 28.85 | 28.44 | -1.4 % | 80 % |
+| tool-call | 29.35 | 28.98 | -1.3 % | 80 % |
+| long context | 27.07 | **27.25** | **+0.7 %** | 94 % |
+| repetitive | 30.41 | 29.98 | -1.4 % | 67 % |
+| **median** | **29.84** | **29.62** | **-0.7 %** | |
+
+Served content is identical on all eight classes. At temperature 1 (3 interleaved reps, same prompts)
+the median is 29.43 vs 29.39 tok/s, **-0.1 %**, with per-class deltas from -1.8 % (long context) to
+**+5.4 %** (json) and acceptance 77-97 %; token equality does not apply there, the distributional test
+above is the exactness evidence.
+
+So the switch is honest and the mechanism is correct, but **speculation is not a win on this box**:
+the engine-level loop at 100 % acceptance is 35.2 tok/s against plain decode's 31.9 (**1.10x**), while
+real text at 67-96 % acceptance lands at 0.92-1.06x, because a rejected round costs the pass *and* a
+replayed step. **The knob therefore stays opt-in** (`LING3_SPEC_DRAFTS`, off by default) with the
+adaptive switch on top, per the card's rule that the default follows the measurement.
+
+**Where the remaining half is, measured.** A two-row verification is `draft 2.85 + snapshot 0.89 +
+verify 45.8 + head 4.05 = 53.6 ms`, against 62.8 ms for two plain steps: the pass is 1.37x better per
+row but the round still has to beat two steps plus the rejection penalty. Inside the pass
+(`LING3_MOE_TIMING`/`LING3_MLA_TIMING`): routed experts 14.4-15.5 ms, MLA 2.5 ms, the rest dense
+projections, norms and the delta rule. The pass reads ~4.4 GB (2.7 GB dense + ~1.7 GB of expert
+weights after bucketing) in 45.8 ms, i.e. **96 GB/s against the pair dot's own 185 GB/s** -- it is not
+bandwidth-bound. The pair dot's 185 GB/s (against 316 GB/s for one row) is the lever: it does twice
+the integer work per weight byte, which is exactly the case `v_dot4_i32_i8` exists for, and the repack
+it needs is already there (`LING3_DOT4_DENSE` measured bit-identical, only slower for *one* row). That
+is the next experiment, not a knob that is already shipped.
+
 ### Measurement base: active bytes per token, and the stage profile beside them (2026-12-01, GPU exclusive)
 
 The analysis' numbers were checked against what the engine actually reads. `LING3_BYTES=1` makes
@@ -2939,6 +3013,8 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_SPEC_REFEEED` | off | `=1` restores the pre-2026-12-05 caller shape: restore and re-feed every accepted token after a round (+2 trunk steps a round) |
 | `LING3_CHUNK_DUMP` | off | `=1` writes a narrow chunk pass's per-row stages as `/work/c_<stage>_<il>_<pos>.bin` and the token path's as `t_<stage>_<il>_<pos>.bin` (layer 0) |
 | `LING3_CHUNK_DUMP_LAYER` | unset | adds this layer to both dump sets, so the first layer whose residual drifts can be split into its attention and FFN halves |
+| `LING3_SPEC_ADAPTIVE` | on | `=0` pins speculation on (the A/B shape); on, the runner prices a plain step and each round and speculates only while the round's cost per token is below it |
+| `LING3_SPEC_PROBE_PROMPT` | 0 | the mtp test's long probe prompt (0 factual, 1 code, 2 French prose); `ling3_air_mtp_test <gguf> 64` is the D5 64-token probe |
 | `LING3_SPEC_TIMING` | off | the speculative round's parts (draft / snapshot / verify / head) |
 | `LING3_SHEXP_FUSE` | on | `=0` restores the shared expert's separate silu*mul and residual Axpy launches (the folded epilogues are bit-identical, +0.30..+0.41 %) |
 | `LING3_CONV3` | **on** | `=0` restores the six separate conv1d + silu launches per KDA block (fused form is bit-identical, +0.84..+1.30 %) |

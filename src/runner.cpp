@@ -8,6 +8,7 @@
 #include "src/cache/component_resources.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include "src/engine.hpp"
 #include "src/preprocess.hpp"
 #include "src/sampling_policy.hpp"
+#include "src/speculative_policy.hpp"
 #include "src/text/chat_prompt.hpp"
 #include "src/vision.hpp"
 
@@ -292,6 +294,12 @@ struct Ling3RunnerState::Impl {
   bool hidden_valid{false};
   std::size_t spec_drafts{0};
   std::size_t spec_accepted{0};
+  /// The adaptive switch's evidence: an EWMA of a plain step's cost and of a speculative round's,
+  /// both in milliseconds, plus the round count that says how much the second one is trusted.
+  double plain_step_ms{0.0};
+  double spec_round_ms{0.0};
+  double acceptance{0.0};
+  std::size_t spec_rounds{0};
 };
 
 Ling3RunnerState::Ling3RunnerState(Engine& engine, Ling3Config config)
@@ -319,6 +327,61 @@ void Ling3RunnerState::set_hidden_valid(bool value) { impl_->hidden_valid = valu
 void Ling3RunnerState::NoteSpeculation(bool accepted) {
   ++impl_->spec_drafts;
   if (accepted) ++impl_->spec_accepted;
+}
+
+bool Ling3RunnerState::SpeculationAllowed() {
+  // `LING3_SPEC_ADAPTIVE=0` pins the switch on (the pre-adaptive shape: speculate wherever the
+  // position and budget allow), which is what an A/B of the switch itself needs.
+  static const bool adaptive = [] {
+    const char* value = std::getenv("LING3_SPEC_ADAPTIVE");
+    return value == nullptr || std::atoi(value) != 0;
+  }();
+  if (!adaptive) {
+    return true;
+  }
+  // Price a step before speculating: the first decode step of a request runs plainly and is
+  // timed, and a round is judged against it. Until then (and until a round has been measured)
+  // speculation is not yet known to pay, so it waits -- one plain step per request.
+  if (impl_->plain_step_ms <= 0.0) {
+    return false;
+  }
+  if (impl_->spec_rounds == 0) {
+    // Bootstrap: the switch cannot price a round it has never run, so it runs one. That is the
+    // only speculation this rule can spend without evidence, and it is what `NoteSpecRound` turns
+    // into the evidence afterwards.
+    return true;
+  }
+  // Cost per token of a round is `round / (1 + acceptance)`: an accepted round publishes two
+  // tokens, a rejected one publishes one (plus a replayed step). Both terms are measured, so a
+  // class of text whose drafts do not land disengages on its own.
+  return impl_->spec_round_ms / (1.0 + impl_->acceptance) < impl_->plain_step_ms * 0.99;
+}
+
+void Ling3RunnerState::NotePlainStep(double milliseconds) {
+  if (!(milliseconds > 0.0)) {
+    return;
+  }
+  impl_->plain_step_ms = impl_->plain_step_ms <= 0.0
+                             ? milliseconds
+                             : 0.75 * impl_->plain_step_ms + 0.25 * milliseconds;
+}
+
+void Ling3RunnerState::NoteSpecRound(double milliseconds, bool accepted) {
+  if (!(milliseconds > 0.0)) {
+    return;
+  }
+  ++impl_->spec_rounds;
+  impl_->spec_round_ms = impl_->spec_round_ms <= 0.0
+                             ? milliseconds
+                             : 0.75 * impl_->spec_round_ms + 0.25 * milliseconds;
+  const double draw = accepted ? 1.0 : 0.0;
+  impl_->acceptance = impl_->spec_rounds == 1 ? draw : 0.75 * impl_->acceptance + 0.25 * draw;
+  if (Trace()) {
+    std::fprintf(stderr,
+                 "[runner] spec round %.2f ms (plain %.2f ms, acceptance %.0f %%)%s\n",
+                 impl_->spec_round_ms, impl_->plain_step_ms, 100.0 * impl_->acceptance,
+                 accepted ? "" : " (rejected)");
+  }
 }
 
 void Ling3RunnerState::ReportSpeculation() {
@@ -892,23 +955,31 @@ void Ling3Runner::Advance(TextRunnerState& state, TextRunnerToken token) const {
 TextDecodeStep Ling3Runner::DecodeStep(TextRunnerState& state, std::size_t max_tokens,
                                        sampling::SamplerState& sampler) const {
   auto& runner_state = static_cast<Ling3RunnerState&>(state);
-  // Exact only where the output is the unmodified argmax: the draft is only ever compared
-  // against the trunk's own token, so the gate cannot change served output.
-  //
   // A speculative step advances the state twice, so it is refused at the last position the
-  // context can hold: the second feed would append rows past the caches' allocation.
-  const bool speculate =
+  // context can hold: the second feed would append rows past the caches' allocation. The
+  // adaptive switch (`LING3_SPEC_ADAPTIVE`, on) then decides from measurement: it needs one
+  // plain step of this request to price a step, and afterwards it speculates only while the
+  // speculative round costs less per token than that plain step.
+  const bool can_speculate =
       SpecDraftsEnabled() && max_tokens >= 2 && runner_state.hidden_valid() &&
-      runner_state.position() + 2 <= impl_->max_context &&
-      sampler.config().can_use_unmodified_argmax();
-  if (!speculate) {
-    return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      runner_state.position() + 2 <= impl_->max_context;
+  if (!can_speculate || !runner_state.SpeculationAllowed()) {
+    const auto plain_begin = std::chrono::steady_clock::now();
+    TextDecodeStep step = TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    const double plain_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - plain_begin)
+                                .count();
+    if (can_speculate) {
+      runner_state.NotePlainStep(plain_ms);
+    }
+    return step;
   }
 
+  const auto round_begin = std::chrono::steady_clock::now();
   auto lock = runner_state.LockEngine();
   Engine& engine = runner_state.engine();
   const auto position = static_cast<std::uint32_t>(runner_state.position());
-  const std::int32_t current = engine.Argmax();
+  const std::size_t vocab = engine.VocabSize();
   TextDecodeStep step;
   // The plain step stops on the turn terminators in `SelectNext`, which returns a stop
   // selection *without* advancing: the terminating control token is neither published nor
@@ -918,19 +989,54 @@ TextDecodeStep Ling3Runner::DecodeStep(TextRunnerState& state, std::size_t max_t
     return runner_state.stop_at_eos() && impl_->tokenizer != nullptr &&
            (token == impl_->tokenizer->Eos() || token == kEndOfText);
   };
+  // The token this step publishes first. A greedy request keeps the device argmax; a sampled one
+  // draws it here, through the same `SelectStepToken` `SelectNext` uses, so the distribution is the
+  // host's and the copy of the logit row happens only when the sampler needs it.
+  std::vector<float> current_row;
+  const std::int32_t current = static_cast<std::int32_t>(SelectStepToken(
+      sampler, static_cast<sampling::TokenId>(engine.Argmax()), [&] {
+        current_row.resize(vocab);
+        engine.ReadLogits(current_row.data());
+        return std::span<const float>(current_row);
+      }));
+  // A greedy step is the argmax path: the draft is the head's argmax and acceptance is equality
+  // with the trunk's, which keeps the served stream byte-identical to plain decode. Anything else
+  // uses the rejection rule.
+  const bool greedy = TakesArgmax(sampler, static_cast<sampling::TokenId>(current)) &&
+                      sampler.config().can_use_unmodified_argmax();
   if (stops(current)) {
     step.stop = true;
     return step;
   }
   std::string error;
-  // The draft reads the trunk's state but must not leave anything behind for the step it
-  // is part of: it writes block 42's cache row for `position` and the shared scratch, and
-  // the trunk feed below re-appends that same row from the same pairing, so no checkpoint
-  // is taken (`ForwardMtp` writes no state the token path does not rewrite).
+  // The draft reads the trunk's state but must not leave anything behind: block 42's cache row and
+  // the scratch it writes belong to a state the verification pass rebuilds. One checkpoint covers
+  // the draft's restore and, later, a rejected round's rollback (`VerifyDrafts` takes its own copy
+  // of the same state before it runs, and the engine has one snapshot buffer, so the order here is
+  // the mtp test's).
+  engine.SnapshotState();
   if (!engine.ForwardMtp(current, position, &error)) {
+    engine.RestoreState();
     throw std::runtime_error(error);
   }
-  const std::int32_t draft = engine.Argmax();
+  std::int32_t draft = engine.Argmax();
+  std::vector<float> draft_row;
+  double draft_prob = 1.0;
+  sampling::SamplingDistribution draft_distribution;
+  if (!greedy) {
+    // The draft head's own distribution, unconstrained (the target p carries the grammar), drawn
+    // with the request's RNG: the proposal and its probability have to come from the same
+    // distribution or the acceptance ratio means nothing. The whole distribution is kept for a
+    // rejection's residual draw, which subtracts all of q and not just the rejected token.
+    draft_row.resize(vocab);
+    engine.ReadLogits(draft_row.data());
+    sampling::SamplerState draft_sampler = sampler.WithoutConstraint();
+    draft_distribution = draft_sampler.Distribution(std::span<const float>(draft_row));
+    const sampling::TokenId drawn = draft_distribution.Sample(sampler.mutable_rng_state());
+    draft = static_cast<std::int32_t>(drawn);
+    draft_prob = draft_distribution.probability(drawn);
+  }
+  engine.RestoreState();
   const auto emit = [&](std::int32_t token) {
     if (Trace()) {
       std::fprintf(stderr, "[runner] emit pos=%zu token=%d\n", runner_state.position(),
@@ -940,30 +1046,97 @@ TextDecodeStep Ling3Runner::DecodeStep(TextRunnerState& state, std::size_t max_t
     selection.token = token;
     const TextRunnerToken single = token;
     selection.piece = Decode(std::span<const TextRunnerToken>(&single, 1));
-    step.selections.push_back(std::move(selection));
+    step.selections.push_back(selection);
   };
-  // The verification is the trunk feed itself: `current` goes through the token path —
-  // exactly the pass plain decode would run — and the argmax it produces is the trunk's own
-  // next token. The draft is accepted when it matches, and only then is the second
-  // selection published and fed. Every published token is therefore the token path's own
-  // argmax, which is why the served stream is byte-identical to plain decode by
-  // construction rather than by numerical agreement.
-  emit(current);
-  AdvanceLocked(runner_state, current);
-  const std::int32_t verified = engine.Argmax();
-  const bool accepted = verified == draft;
+  // One chunked pass verifies the pair {current, draft}: row 0 is the trunk's token at
+  // `position + 1`, row 1 its token at `position + 2`, and the pass leaves the state two token
+  // steps would (`LING3_VERIFY_WARM` builds block 42's rows and the carry from the pass's own
+  // hidden states). A sampled step also needs the two verified logit rows: the acceptance ratio
+  // and the residual draw are statements about distributions.
+  const std::int32_t pair[2] = {current, draft};
+  std::int32_t rows[2] = {0, 0};
+  std::vector<float> row_logits;
+  bool verified = false;
+  if (greedy) {
+    verified = engine.VerifyDrafts(pair, 2, position, rows, &error);
+  } else {
+    row_logits.resize(2 * vocab);
+    verified = engine.VerifyDraftsLogits(pair, 2, position, rows, row_logits.data(), vocab,
+                                         &error);
+  }
+  if (!verified) {
+    engine.RestoreState();
+    throw std::runtime_error(error);
+  }
+  bool accepted = false;
+  std::int32_t replaced = 0;
+  if (greedy) {
+    accepted = rows[0] == draft;
+  } else {
+    // p is the request's own distribution at `position + 1`; `current` is the token this step
+    // always publishes, so the tentative state accepts it first. The uniform and the residual draw
+    // come from the request's sampler, and `CopyDrawStateFrom` publishes the residual draw without
+    // accepting history the host has not accepted yet.
+    sampling::SamplerState tentative = sampler;
+    tentative.Accept(static_cast<sampling::TokenId>(current));
+    // `current` is published and accepted by the host below, so `tentative` is the state the next
+    // position's distribution is built from.
+    const std::span<const float> target(row_logits.data(), vocab);
+    const sampling::SamplingDistribution p = tentative.Distribution(target);
+    accepted = AcceptDraft(sampler.Uniform(), draft_prob,
+                           p.probability(static_cast<sampling::TokenId>(draft)));
+    if (!accepted) {
+      replaced = static_cast<std::int32_t>(
+          SampleRejectionResidual(tentative, target, draft_distribution));
+      sampler.CopyDrawStateFrom(tentative);
+    }
+  }
   step.draft_rounds = 1;
   step.draft_tokens = 1;
   step.draft_accepted_tokens = accepted ? 1 : 0;
   runner_state.NoteSpeculation(accepted);
   if (Trace()) {
-    std::fprintf(stderr, "[runner] spec pos=%zu current=%d draft=%d verified=%d accepted=%d\n",
-                 position, current, draft, verified, accepted ? 1 : 0);
+    std::fprintf(stderr,
+                 "[runner] spec pos=%zu current=%d draft=%d verified=%d accepted=%d\n",
+                 position, current, draft, rows[0], accepted ? 1 : 0);
   }
-  if (accepted && !stops(verified)) {
-    emit(verified);
-    AdvanceLocked(runner_state, verified);
+  if (accepted && !stops(draft)) {
+    // The pass already fed both rows, so the state is the one two token steps leave: publish both
+    // and take the next token from the pass's own row (`engine.Argmax()` is that row's argmax, and
+    // a sampled request's next step draws from it).
+    emit(current);
+    runner_state.set_position(runner_state.position() + 1);
+    emit(draft);
+    runner_state.set_position(runner_state.position() + 1);
+    runner_state.set_hidden_valid(true);
+  } else if (accepted) {
+    // The draft would have ended the turn, and a terminating token is never published nor fed, so
+    // the two rows the pass appended cannot be kept: replay the trunk's own token instead and let
+    // this step report the stop.
+    engine.RestoreState();
+    emit(current);
+    AdvanceLocked(runner_state, current);
+    step.stop = true;
+  } else {
+    // A rejected round keeps the trunk's own token and replays it: the pass's state carries the
+    // draft's row, which this step never publishes. Greedy replays one token step and is done; the
+    // sampled form also publishes the residual draw, which needs the same one step to be fed.
+    emit(current);
+    engine.RestoreState();
+    AdvanceLocked(runner_state, current);
+    if (!greedy) {
+      if (stops(replaced)) {
+        step.stop = true;
+      } else {
+        emit(replaced);
+        AdvanceLocked(runner_state, replaced);
+      }
+    }
   }
+  const double round_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - round_begin)
+                              .count();
+  runner_state.NoteSpecRound(round_ms, accepted);
   return step;
 }
 

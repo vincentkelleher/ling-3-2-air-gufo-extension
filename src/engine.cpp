@@ -2247,6 +2247,14 @@ void Engine::RestoreState() {
 bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
                           std::uint32_t start_position,
                           std::int32_t* argmax_per_row, std::string* error) {
+  return VerifyDraftsLogits(tokens, count, start_position, argmax_per_row, nullptr, 0,
+                            error);
+}
+
+bool Engine::VerifyDraftsLogits(const std::int32_t* tokens, std::size_t count,
+                                std::uint32_t start_position,
+                                std::int32_t* argmax_per_row, float* row_logits,
+                                std::size_t row_stride, std::string* error) {
   Impl& m = *impl_;
   const std::size_t n_embd = m.config.n_embd;
   if (count == 0 || count > 8) {
@@ -2362,6 +2370,14 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
     std::int32_t value = -1;
     hipMemcpy(&value, m.argmax, sizeof(value), hipMemcpyDeviceToHost);
     argmax_per_row[row] = value;
+    if (row_logits != nullptr) {
+      // The head's own row for this position, for exact rejection sampling at temperature > 0:
+      // the host builds the target distribution from it with the request's sampler, so the
+      // verified distribution is the token path's, not an approximation of it.
+      hipMemcpy(row_logits + row * row_stride, m.logits,
+                static_cast<std::size_t>(m.config.n_vocab) * sizeof(float),
+                hipMemcpyDeviceToHost);
+    }
   }
   if (verify_warm) {
     // The carry: `m.h` still holds the last row's `output_norm`ed hidden from the head loop, which

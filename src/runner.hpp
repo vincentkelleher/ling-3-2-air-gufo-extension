@@ -61,6 +61,14 @@ class Ling3RunnerState final : public TextRunnerState {
   /// Serving trace: count one speculated step and report the per-request totals when
   /// the next request acquires this slot (the host already logs its own summary).
   void NoteSpeculation(bool accepted);
+  /// The adaptive switch: may this step speculate? True only when a plain step of this
+  /// request has been priced and the last rounds' cost per token came out below it.
+  /// `LING3_SPEC_ADAPTIVE=0` pins it on.
+  [[nodiscard]] bool SpeculationAllowed();
+  /// One plain decode step's wall time (the switch's denominator) and one speculative
+  /// round's (its numerator, divided by 1 + acceptance).
+  void NotePlainStep(double milliseconds);
+  void NoteSpecRound(double milliseconds, bool accepted);
   void ReportSpeculation();
   /// Image rows travel with the request as a prompt context (text.hpp), so the state
   /// keeps whatever the host last attached and the prefill step reads it from there.

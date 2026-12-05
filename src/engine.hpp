@@ -92,6 +92,15 @@ class Engine {
                                   std::uint32_t start_position,
                                   std::int32_t* argmax_per_row, std::string* error);
 
+  /// The same pass, also copying every row's full logit row out for exact rejection sampling
+  /// (`row_logits` is `count * row_stride` floats, one logit row a verified position). The rows
+  /// are the head's own output, so a stochastic sampler sees exactly the distribution the token
+  /// path would have produced for that position; the greedy callers pass nullptr.
+  [[nodiscard]] bool VerifyDraftsLogits(const std::int32_t* tokens, std::size_t count,
+                                        std::uint32_t start_position,
+                                        std::int32_t* argmax_per_row, float* row_logits,
+                                        std::size_t row_stride, std::string* error);
+
   /// Snapshots / restores the trunk state (KDA conv+delta, MLA caches).
   ///
   /// `live_rows` caps how much of each MLA cache is copied: only rows `[0, live_rows)` are live

@@ -217,10 +217,20 @@ int main(int argc, char** argv) {
     Check(differing == 0, "prefills whose logits differ", static_cast<double>(differing), 0.0);
   }
 
+  // `LING3_SPEC_PROBE_PROMPT=<0|1|2>` picks one of three framings for the long speculative
+  // probe (arm 5), so "byte-identical to plain decode" is checked on more than one prompt: a
+  // factual sentence, a short code request, and a French prose continuation. Each is run at 64
+  // tokens (`ling3_air_mtp_test <gguf> 64`).
+  const char* probe_env = std::getenv("LING3_SPEC_PROBE_PROMPT");
+  const int probe = probe_env != nullptr ? std::atoi(probe_env) : 0;
   const std::string framed =
-      "<role>SYSTEM</role>detailed thinking off<|role_end|>"
-      "<role>HUMAN</role>The capital of France is<|role_end|>"
-      "<role>ASSISTANT</role>\n<think" ">";
+      std::string("<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>") +
+      (probe == 1 ? std::string("Write a python function that reverses a list:")
+                  : probe == 2 ? std::string(
+                                     "Explique en francais pourquoi le ciel est bleu, avec "
+                                     "deux phrases:")
+                               : std::string("The capital of France is")) +
+      "<|role_end|><role>ASSISTANT</role>\n<think" ">";
   const auto prompt = tokenizer->Encode(framed, /*parse_special=*/true);
   // Feed everything except the last prompt token, checkpoint, then feed that token: the
   // checkpoint therefore sits *before* it, so a rewind feeds it exactly once. Taking the
@@ -753,9 +763,12 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "frontier: %s\n", error.c_str());
       return 1;
     }
+    // The probe length follows the command line (`steps`), so `... 64` is the 64-token probe
+    // the D5 card asks for; the state check below still runs at whatever position the loop ends.
+    const int probe_steps = std::max(steps, 2);
     std::vector<std::int32_t> plain;
     std::vector<std::vector<float>> plain_logits;
-    if (!Greedy(*engine, start, 32, &plain, &plain_logits, &error)) {
+    if (!Greedy(*engine, start, probe_steps, &plain, &plain_logits, &error)) {
       std::fprintf(stderr, "%s\n", error.c_str());
       return 1;
     }
@@ -817,9 +830,10 @@ int main(int argc, char** argv) {
     Check(logit_mismatches == 0, "speculative loop logits (mismatches)",
           static_cast<double>(logit_mismatches), 0.0);
     Check(worst == 0.0, "speculative loop logits (max delta)", worst, 0.0);
-    std::printf("     loop: %zu drafts, %zu accepted (%.0f %%), %.2f s for 32 tokens\n",
+    std::printf("     loop: %zu drafts, %zu accepted (%.0f %%), %.2f s for %d tokens\n",
                 drafts, accepted,
-                drafts == 0 ? 0.0 : 100.0 * static_cast<double>(accepted) / drafts, seconds);
+                drafts == 0 ? 0.0 : 100.0 * static_cast<double>(accepted) / drafts, seconds,
+                probe_steps);
   }
 
   // `LING3_VERIFY_STATE_CHECK=1`: does a two-row verification leave the same state as two token
