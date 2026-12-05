@@ -75,10 +75,17 @@ bool SpeculativeStep(Model& engine, std::uint32_t position, std::int32_t current
     return false;
   }
   *accepted = rows[0] == *draft;
-  // The two re-feeds stay: the chunked pass reproduces each row's logits exactly but its *final
-  // state* is not the token path's (see notes/optimization-plan.md, 2026-12-04: dropping them
-  // diverges 9 of 32 loop tokens), so the caller has to rebuild the state it means to keep.
-  // `LING3_VERIFY_WARM=1` is the enabler for the no-re-feed form, waiting on that fix.
+  // `LING3_SPEC_REFEEED=1` is the pre-2026-12-05 shape: roll both rows back and re-feed the
+  // accepted ones through the token path, which costs two more trunk steps a round. The default
+  // keeps the verification pass's own state, which is bit-identical to two token steps in every
+  // digest entry (`LING3_VERIFY_STATE_CHECK=1`, 0 of 86 -- the MTP block's cache and the carry
+  // included), so on a fully accepted round there is nothing to rebuild. A rejected or partly
+  // accepted round still restores and replays the accepted prefix, which is one step, not two.
+  const char* refeed_env = std::getenv("LING3_SPEC_REFEEED");
+  const bool refeed = refeed_env != nullptr && std::atoi(refeed_env) != 0;
+  if (*accepted && !refeed) {
+    return true;
+  }
   engine.RestoreState();
   if (!engine.ForwardToken(current, position, error)) return false;
   if (*accepted && !engine.ForwardToken(*draft, position + 1, error)) return false;

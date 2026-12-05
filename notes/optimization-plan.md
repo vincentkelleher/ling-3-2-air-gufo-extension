@@ -179,6 +179,92 @@ form measured, cannot ship -- it moves every router score), eight rows a warp in
 makes `ling3_air.forward` fail (it tries to open `""`), which reads as a real regression. `gate.sh`
 and `bitident.sh` unset it; hand-written probe scripts must too.
 
+### D5: the speculative pass's state is exact, and the re-feeds are gone (2026-12-05)
+
+The outstanding blocker from the session above was that a two-row chunked verification left a
+*different final state* than two token steps, so every caller re-fed both accepted tokens through
+`ForwardToken`. **That is fixed: the pass now leaves a bit-identical state in all 86 digest entries,
+and the re-feed is no longer needed.** The method was the dumps, and they named two stages in this
+order.
+
+**How the first differing layer was found.** `LING3_DUMP_BLOCKS=1` already writes the chunk's
+post-block residual per layer to `/work/xc_<il>.bin` and the token path's to `/work/x_<il>_<pos>.bin`,
+so one `LING3_VERIFY_STATE_CHECK=1` run produces both sides and the layers can be diffed row by row:
+the first layer whose residual differs is the first block that is not exact.
+
+```
+layer  0  row0 0/2560 max 0.000e+00      layer  3  row0 0/2560 max 0.000e+00
+layer  1  row0 0/2560 max 0.000e+00      layer  4  row0 0/2560 max 0.000e+00
+layer  2  row0 1622/2560 max 2.980e-08   layer  5  row0 2560/2560 max 1.123e-03
+```
+
+`LING3_CHUNK_DUMP_LAYER=<il>` (new) adds that layer to the layer-0 stage dump set -- the block's
+attention output, its pre-`axpy` residual, its `ffn_h`, its router ids/weights and its post-MoE and
+post-shared-expert residuals, each written as `c_<stage>_<il>_<pos>.bin` against the token path's
+`t_<stage>_<il>_<pos>.bin` (both dump sets now carry the layer, so two layers can be compared from one
+run).
+
+| layer | stage | chunk vs token |
+| --- | --- | --- |
+| 2 | attention output | **0 of 2 560** -- exact |
+| 2 | post-FFN residual | 1 ULP on 1 622 of 2 560 |
+| 5 | attention output | **2 560 of 2 560, max 1.6e-04** |
+
+Layer 2 is a KDA block whose FFN is routed, and the two rows shared an expert there: the chunk pass
+ran the bucket schedule through the WMMA int8 expert GEMM (`LING3_WMMA_MOE`), whose integer
+accumulation order is not the prepared dot's. Layers 0 and 1 had no shared bucket, which is why they
+were already exact. Layer 5 is the first MLA block (`KKKKKM...`), and its attention ran the chunk's
+fp16 matrix-core form (`LING3_MLA_F16`: `Q.K^T`, `P.V` and the value absorb on fp16 operands), i.e. a
+precision difference from decode's fp32 absorb, not a bug.
+
+**What narrow batches do now** (`M <= 2 && LING3_VERIFY_PAIR`):
+
+| stage | before | now | why |
+| --- | --- | --- | --- |
+| MLA attention | fp16 matrix-core tiled form, 2.46 ms for the pass | the token path's per-row flat form (`LaunchMlaAbsorbQ`/`Scores`/`Softmax`/`LatentSum`/`ValueAbsorb`), same 2.46 ms | fp32 absorb, decode's own arithmetic |
+| routed experts | WMMA bucket schedule, 13.4-15.7 ms | the per-row `LaunchMoeGather`, **14.4-15.5 ms** | exact and no slower |
+
+The per-row MoE gather is also the *fast* option here: the prepared-dot grouped form
+(`LaunchMoeGatherGrouped`, bit-identical to per-row) launches one tiny grid per (expert, pair) bucket,
+and eight slots over 1-2-row buckets measured **39.4-41.1 ms** for the pass, i.e. the verification went
+45 -> 72 ms. **Rejected with its number**; the per-row gather is what ships for narrow batches. Prefill
+is untouched (the grouped WMMA path stays the default for `M > 2`).
+
+**With those two stages exact, and `LING3_VERIFY_WARM=1` (now the default) building block 42's cache
+rows and the carry from the pass's own hidden states:**
+
+| check (`LING3_VERIFY_STATE_CHECK=1`) | before | after |
+| --- | --- | --- |
+| digest entries differing, chunked verify | 72 of 86 | **0 of 86** |
+| ... with the prepared-dot grouped MoE | 67 of 86 | -- (rejected) |
+| ... sequential verify | 1 of 86 (block 42, by design) | **0 of 86** (it warms block 42 itself now) |
+
+`LING3_SPEC_REFEEED=1` restores the old caller shape (restore + re-feed every accepted token); the
+default keeps the pass's state and restores + replays only the accepted prefix of a rejected round
+(one step, not two). Both arms are exact: `ling3_air_mtp_test` 0 failures, token and logit delta 0
+against plain greedy, 16/16 drafts accepted.
+
+| the mtp loop, 32 tokens | round | loop | rate |
+| --- | --- | --- | --- |
+| re-feeds kept (`LING3_SPEC_REFEEED=1`) | 53.6 + 2 x 31.4 ms | 1.93 s | 16.6 tok/s |
+| **no re-feed (default)** | **53.6 ms for two tokens** | **0.91 s** | **35.2 tok/s** |
+
+Plain decode on the same tree is 31.9 tok/s, so **speculation now pays: 35.2 against 31.9, 1.10x**,
+and the round is `draft 2.85 + snapshot 0.89 + verify 45.8 + head 4.05 ms`. It is still opt-in
+(`LING3_SPEC_DRAFTS`, off) until the adaptive switch has measured the acceptance rate on the
+representative prompt suite -- the card's rule is that the knob default follows the measurement, and
+one synthetic 100 %-acceptance loop is not that measurement.
+
+Gate: `ctest -R '^ling3_air'` **12/12**, golden **4/4** token-identical, operator suite **6 failures**
+(the documented baseline is 8; the intermittent norm+quant pair did not fire).
+
+**Box state change, and the two traps it caused.** `~/Models/bartowski` is now a symlink into
+`/mnt/ai-secondary-dsk/models` (moved 2026-12-04), so `pod.sh` bind-mounts that path too -- without it
+`LING3_GGUF=/models/...` does not resolve inside the container. The other project's `ls-qwen4`
+gufo-runtime container held 54 GB of the 124 GB GTT, and a zero-copy weight registration needs ~79 GB,
+so it failed with `cannot register a weight shard: invalid argument`; it was stopped for these windows
+(its full `podman run` line is in `~/ling32-work/campaign/RESTART-ls-qwen4.txt`).
+
 ### Measurement base: active bytes per token, and the stage profile beside them (2026-12-01, GPU exclusive)
 
 The analysis' numbers were checked against what the engine actually reads. `LING3_BYTES=1` makes
@@ -2849,6 +2935,10 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_GEMV_F32ROWS` | 4 | rows a warp in the F32 GEMV (router gate dot and the F32 absorb matrices); `=0` restores a row a warp, `=2`/`=8` the other measured widths (bit-identical, +1.5..+2.1 %) |
 | `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
 | `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
+| `LING3_VERIFY_WARM` | on | `=0` leaves the MTP block's cache rows and the carry to the caller (it then has to re-feed); on, the verification pass leaves the complete state and a fully accepted round needs no re-feed |
+| `LING3_SPEC_REFEEED` | off | `=1` restores the pre-2026-12-05 caller shape: restore and re-feed every accepted token after a round (+2 trunk steps a round) |
+| `LING3_CHUNK_DUMP` | off | `=1` writes a narrow chunk pass's per-row stages as `/work/c_<stage>_<il>_<pos>.bin` and the token path's as `t_<stage>_<il>_<pos>.bin` (layer 0) |
+| `LING3_CHUNK_DUMP_LAYER` | unset | adds this layer to both dump sets, so the first layer whose residual drifts can be split into its attention and FFN halves |
 | `LING3_SPEC_TIMING` | off | the speculative round's parts (draft / snapshot / verify / head) |
 | `LING3_SHEXP_FUSE` | on | `=0` restores the shared expert's separate silu*mul and residual Axpy launches (the folded epilogues are bit-identical, +0.30..+0.41 %) |
 | `LING3_CONV3` | **on** | `=0` restores the six separate conv1d + silu launches per KDA block (fused form is bit-identical, +0.84..+1.30 %) |

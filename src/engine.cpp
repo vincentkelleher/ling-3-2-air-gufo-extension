@@ -186,11 +186,11 @@ struct Engine::Impl {
   std::size_t pair_capacity{0};
   /// `LING3_VERIFY_PAIR=0` sends narrow chunks back to the tiled GEMM.
   bool verify_pair{true};
-  /// `LING3_VERIFY_WARM=1` builds the MTP block's cache rows (and the carry) for the verified
-  /// positions from the pass's own hidden states, which is what a caller needs to skip its
-  /// re-feed. Off by default until the chunked pass's final state matches the token path's: with
-  /// the re-feed removed it diverges 9 of 32 loop tokens (2026-12-04).
-  bool verify_warm{false};
+  /// `LING3_VERIFY_WARM=0` leaves the MTP block's cache rows (and the carry) for the verified
+  /// positions to the caller, which then has to re-feed every accepted token. On by default since
+  /// 2026-12-05: the narrow pass's state is bit-identical to two token steps in all 86 digest
+  /// entries with it (`LING3_VERIFY_STATE_CHECK=1`), which is what lets a caller skip the re-feed.
+  bool verify_warm{true};
   float* expert_gate{nullptr};
   float* expert_up{nullptr};
   float* expert_down{nullptr};
@@ -1070,8 +1070,14 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
   // `LING3_CHUNK_DUMP=1`: the token path's side of the KDA state comparison (layer 0 only), named
   // `t_<stage>_<position>` so a chunked verification's `c_*` dumps can be diffed against it.
   const bool chunk_dump = std::getenv("LING3_CHUNK_DUMP") != nullptr;
+  // the layer `LING3_CHUNK_DUMP_LAYER` adds to the layer-0 stage comparison (see PrefillChunk)
+  const char* token_dump_layer_env = std::getenv("LING3_CHUNK_DUMP_LAYER");
+  const std::uint32_t token_dump_layer =
+      token_dump_layer_env != nullptr
+          ? static_cast<std::uint32_t>(std::atoi(token_dump_layer_env))
+          : 0xffffffffu;
   auto dump_token_stage = [&](const char* name, const float* device, std::size_t count,
-                              std::uint32_t position) {
+                              std::uint32_t position, std::uint32_t layer) {
     if (!chunk_dump) {
       return;
     }
@@ -1079,7 +1085,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     std::vector<float> host(count);
     hipMemcpy(host.data(), device, count * sizeof(float), hipMemcpyDeviceToHost);
     char path[96];
-    std::snprintf(path, sizeof(path), "/work/t_%s_%u.bin", name, position);
+    std::snprintf(path, sizeof(path), "/work/t_%s_%u_%u.bin", name, layer, position);
     if (FILE* file = std::fopen(path, "wb")) {
       std::fwrite(host.data(), sizeof(float), count, file);
       std::fclose(file);
@@ -1211,7 +1217,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
     }
     dump_lp("/work/anorm_%u_%u.bin", m.h, n_embd, il, position);
     if (il == 0) {
-      dump_token_stage("hn", m.h, n_embd, position);
+      dump_token_stage("hn", m.h, n_embd, position, il);
     }
     if (il >= 30) {
       report_buf("post-norm h", m.h, n_embd);
@@ -1353,18 +1359,18 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         mark(il, 11);
       }
       if (il == 0) {
-        dump_token_stage("gate", m.kda_gate, kda_inner, position);
-        dump_token_stage("beta", m.beta, heads, position);
+        dump_token_stage("gate", m.kda_gate, kda_inner, position, il);
+        dump_token_stage("beta", m.beta, heads, position, il);
       }
 
       if (il == 0) {
-        dump_token_stage("convq", m.cq, kda_inner, position);
-        dump_token_stage("convv", m.cv, kda_inner, position);
+        dump_token_stage("convq", m.cq, kda_inner, position, il);
+        dump_token_stage("convv", m.cv, kda_inner, position, il);
       }
       hip::LaunchL2Norm(m.cq, m.qn, heads, kda_dim, eps, stream);
       hip::LaunchL2Norm(m.ck, m.kn, heads, kda_dim, eps, stream);
       if (il == 0) {
-        dump_token_stage("qn", m.qn, kda_inner, position);
+        dump_token_stage("qn", m.qn, kda_inner, position, il);
       }
       if (il == 0) {
         dump_at("/work/p_ck_%u.bin", m.ck, kda_inner, position);
@@ -1427,7 +1433,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                                  delta_debug);
       }
       if (il == 0) {
-        dump_token_stage("delta", m.cq, kda_inner, position);
+        dump_token_stage("delta", m.cq, kda_inner, position, il);
         dump_at("/work/p_kernel_%u.bin", m.kernel_debug, 8 * kda_dim, position);
       }
       if (il == 0) {
@@ -1443,7 +1449,7 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
                                              m.gate_pre, m.qn, m.act_values,
                                              m.act_scales32, heads, kda_dim, eps, stream);
           if (il == 0) {
-            dump_token_stage("epi", m.qn, kda_inner, position);
+            dump_token_stage("epi", m.qn, kda_inner, position, il);
           }
           mark(il, 12);
           m.DenseQ8Gemv(layer.kda_out, n_embd, kda_inner, m.act_values, m.act_scales32,
@@ -1725,6 +1731,9 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       if (il == 2) {
         dump_raw("/work/d2_after_gather.bin", m.x, n_embd);
       }
+      if (static_cast<std::uint32_t>(il) == token_dump_layer) {
+        dump_token_stage("moe", m.x, n_embd, position, il);
+      }
       if (ffn_prepared &&
           ffn_prepared_matches(Storage(layer.gate_shexp.type),
                                Storage(layer.up_shexp.type),
@@ -1768,13 +1777,16 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
       if (il == 2) {
         dump_raw("/work/d2_after_shared.bin", m.x, n_embd);
       }
+      if (static_cast<std::uint32_t>(il) == token_dump_layer) {
+        dump_token_stage("shared", m.x, n_embd, position, il);
+      }
       if (il == 31) {
         report_buf("x after shared", m.x, n_embd);
       }
     }
-    if (il == 0) {
-      dump_token_stage("attn", m.attn_out, n_embd, position);
-      dump_token_stage("res", m.x, n_embd, position);
+    if (il == 0 || static_cast<std::uint32_t>(il) == token_dump_layer) {
+      dump_token_stage("attn", m.attn_out, n_embd, position, il);
+      dump_token_stage("res", m.x, n_embd, position, il);
     }
     dump_lp("/work/x_%u_%u.bin", m.x, n_embd, il, position);
     if (il == 0) {
@@ -2263,19 +2275,19 @@ bool Engine::VerifyDrafts(const std::int32_t* tokens, std::size_t count,
   const char* seq_env = std::getenv("LING3_VERIFY_SEQ");
   const bool verify_seq = seq_env != nullptr && seq_env[0] != '0';
   if (verify_seq) {
-    const bool warm_seq = m.mtp_warm;
-    m.mtp_warm = false;
+    // Every row goes through the token path, block 42's cache and the carry included, so the
+    // state this leaves behind is a token step's by construction. (It used to suppress the MTP
+    // warm-up so the caller's re-feed would fill those rows; with `LING3_SPEC_REFEEED=0` there is
+    // no re-feed, so the pass has to leave the complete state itself.)
     for (std::size_t row = 0; row < count; ++row) {
       if (!ForwardToken(tokens[row], start_position + static_cast<std::uint32_t>(row),
                         error)) {
-        m.mtp_warm = warm_seq;
         return false;
       }
       // `Argmax()` is the same read the caller makes after a token step: the device argmax this
       // pass just produced, nothing recomputed.
       argmax_per_row[row] = Argmax();
     }
-    m.mtp_warm = warm_seq;
     if (spec_timing) {
       const double end = now_ms();
       std::fprintf(stderr,
@@ -2605,9 +2617,31 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
   for (std::uint32_t il = 0; il < c.n_layer; ++il) {
     const LayerWeights& layer = weights.layers[il];
     const bool kda = c.IsKda(il);
+    // `LING3_CHUNK_DUMP=1` writes the narrow pass's per-row intermediates under a `c_` prefix, for
+    // the layer-0 stage comparison; `LING3_CHUNK_DUMP_LAYER=<il>` adds one more layer -- the first
+    // one whose residual drifts when the per-layer `xc_<il>.bin` dumps are diffed against
+    // `x_<il>_<pos>.bin`. Both the layer and the position are in the file name, so two layers can
+    // be compared from one run.
+    const char* chunk_dump_layer_env = std::getenv("LING3_CHUNK_DUMP_LAYER");
+    const bool chunk_dump_narrow = std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2;
+    const bool dump_block =
+        chunk_dump_narrow &&
+        (il == 0 || (chunk_dump_layer_env != nullptr &&
+                     static_cast<std::uint32_t>(std::atoi(chunk_dump_layer_env)) == il));
+    auto dump_stage = [&](const char* name, const float* device, std::size_t count) {
+      hipStreamSynchronize(stream);
+      std::vector<float> host(count);
+      hipMemcpy(host.data(), device, count * sizeof(float), hipMemcpyDeviceToHost);
+      char path[96];
+      std::snprintf(path, sizeof(path), "/work/c_%s_%u_%u.bin", name, il, start_position);
+      if (FILE* file = std::fopen(path, "wb")) {
+        std::fwrite(host.data(), sizeof(float), host.size(), file);
+        std::fclose(file);
+      }
+    };
     hip::LaunchRmsNorm(m.bx, static_cast<const float*>(dev(layer.attn_norm)), m.bh, M,
                        n_embd, eps, stream);
-    if (il == 0 && std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2) {
+    if (il == 0 && chunk_dump_narrow) {
       hipStreamSynchronize(stream);
       std::vector<float> host(n_embd);
       hipMemcpy(host.data(), m.bh, n_embd * sizeof(float), hipMemcpyDeviceToHost);
@@ -2680,16 +2714,10 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // the token path's own under a `t_` prefix (`LING3_DUMP` cannot be used for this: it forces
       // the six-launch conv for layer 0, which perturbs the run it is meant to observe). One
       // `LING3_VERIFY_STATE_CHECK` run then produces both sides for the same position and rows.
-      const bool narrow_dump = std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2 && il == 0;
+      const bool narrow_dump = dump_block;
       auto dump_row = [&](const char* name, const float* device, std::size_t count) {
-        hipStreamSynchronize(stream);
-        std::vector<float> host(count);
-        hipMemcpy(host.data(), device, count * sizeof(float), hipMemcpyDeviceToHost);
-        char path[96];
-        std::snprintf(path, sizeof(path), "/work/c_%s_%u.bin", name, start_position);
-        if (FILE* file = std::fopen(path, "wb")) {
-          std::fwrite(host.data(), sizeof(float), count, file);
-          std::fclose(file);
+        if (narrow_dump) {
+          dump_stage(name, device, count);
         }
       };
       if (narrow_dump) {
@@ -2799,7 +2827,15 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     // "mla chunk attention/absorb rows bit-identical 0"), golden 4/4, and 1.79x on
     // the stage. LING3_MLA_BATCH=0 restores the per-row path.
     const char* mla_env = std::getenv("LING3_MLA_BATCH");
-    const bool mla_batched = !kda && M > 1 && !(mla_env != nullptr && mla_env[0] == '0');
+    // A narrow batch (the speculative verification's two rows) runs the token path's per-row MLA
+    // instead of the tiled/fp16 chunk attention: the chunk form puts `Q.K^T`, `P.V` and the value
+    // absorb on fp16 matrix cores, which rounds its operands, so the state a two-row pass left
+    // behind was not two token steps' (layer 5, the first MLA block, drifted by 1.6e-04 per
+    // element -- the stage dumps named it). Everything else in this pass was already the token
+    // path's arithmetic.
+    const bool narrow_mla = M <= 2 && m.verify_pair;
+    const bool mla_batched =
+        !kda && M > 1 && !narrow_mla && !(mla_env != nullptr && mla_env[0] == '0');
     if (mla_timing && !kda) {
       hipEventRecord(m.mla_start, stream);
     }
@@ -3002,18 +3038,10 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
     }
     // One add for the whole chunk: both buffers are contiguous, so the per-token loop was
     // 32 launches of a 2 560-element axpy where one launch does all of them.
-    if (il == 0 && std::getenv("LING3_CHUNK_DUMP") != nullptr && M <= 2) {
-      hipStreamSynchronize(stream);
+    if (dump_block) {
       for (const auto& item : {std::pair<const char*, const float*>{"attn", m.battn},
                                std::pair<const char*, const float*>{"preaxpy", m.bx}}) {
-        std::vector<float> host(n_embd);
-        hipMemcpy(host.data(), item.second, n_embd * sizeof(float), hipMemcpyDeviceToHost);
-        char path[96];
-        std::snprintf(path, sizeof(path), "/work/c_%s_%u.bin", item.first, start_position);
-        if (FILE* file = std::fopen(path, "wb")) {
-          std::fwrite(host.data(), sizeof(float), host.size(), file);
-          std::fclose(file);
-        }
+        dump_stage(item.first, item.second, static_cast<std::size_t>(M) * n_embd);
       }
     }
     hip::LaunchAxpy(m.bx, m.battn, 1.0f, static_cast<std::size_t>(M) * n_embd, stream);
@@ -3054,6 +3082,14 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
                               c.n_expert, c.n_group, c.n_group_used, c.n_expert_used,
                               c.expert_weights_scale, m.brouter_ids, m.brouter_w,
                               static_cast<std::size_t>(M), c.n_expert, stream);
+      if (dump_block && !layer.dense) {
+        // The chunk's router ids/weights and its post-FFN norm, the two stages the token path
+        // dumps as `moeids_<il>_<pos>.bin`/`moew_<il>_<pos>.bin` and `ffnh_<il>_<pos>.bin`.
+        dump_stage("ids", reinterpret_cast<const float*>(m.brouter_ids),
+                   static_cast<std::size_t>(M) * c.n_expert_used);
+        dump_stage("mw", m.brouter_w, static_cast<std::size_t>(M) * c.n_expert_used);
+        dump_stage("ffnh", m.bffnh, static_cast<std::size_t>(M) * n_embd);
+      }
       // Grouped expert read: one launch per weight matrix over the chunk, with the
       // (expert, token) buckets built and read on the device. Opt-in: it is 1.5x on
       // prefill but did not reach the 3x the schedule was expected to buy, so the
@@ -3065,9 +3101,17 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       // Grouped by default: bit-identical to the per-row gather (operator suite worst
       // diff 0), golden 4/4 with and without the knob, 1.53x on pp2048.
       // LING3_GROUPED_MOE=0 restores the per-row loop.
+      //
+      // A narrow batch (the speculative verification's two rows) takes the per-row gather: its
+      // grid spans all sixteen slots times the output columns, while the grouped form launches
+      // one tiny grid per (expert, pair) bucket, so eight slots over 1-2-row buckets is 39-41 ms
+      // for the pass against the per-row path's 24-25 ms (measured 2026-12-05). The two forms are
+      // bit-identical, and the per-row one is the token path's own kernel, so this is also the
+      // form whose state comparison is exact by construction.
       const char* grouped_env = std::getenv("LING3_GROUPED_MOE");
+      const bool narrow_gather = M <= 2 && m.verify_pair;
       bool grouped =
-          M > 1 && !(grouped_env != nullptr && grouped_env[0] == '0');
+          M > 1 && !narrow_gather && !(grouped_env != nullptr && grouped_env[0] == '0');
       if (grouped) {
         const hip::MoeGroupedWorkspace work{
             m.bcounts,       m.bcursor,        m.boffsets,
@@ -3082,11 +3126,18 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         // (integer accumulation order): operator grouped case 3.1e-2 abs / 1.2e-4 rel,
         // golden 4/4, decode unchanged, pp2048 71.8 -> 93.9-95.6 tok/s.
         // LING3_WMMA_MOE=0 restores the prepared dot.
+        //
+        // A narrow batch (the speculative verification's two rows) takes the prepared dot even
+        // when the WMMA bucket GEMM is on: the matrix-core form's integer accumulation order is
+        // not the prepared dot's, so a bucket that holds both rows would leave a residual that
+        // differs from two token steps by an ULP. Everything else in this pass runs the token
+        // path's own arithmetic, so this is the last stage that has to as well.
         const char* wmma_env = std::getenv("LING3_WMMA_MOE");
+        const bool narrow_moe = M <= 2 && m.verify_pair;
         const auto launch_grouped =
-            (wmma_env != nullptr && wmma_env[0] == '0')
-                ? &hip::LaunchMoeGatherGrouped
-                : &hip::LaunchMoeGatherGroupedWmma;
+            (!narrow_moe && (wmma_env == nullptr || wmma_env[0] != '0'))
+                ? &hip::LaunchMoeGatherGroupedWmma
+                : &hip::LaunchMoeGatherGrouped;
         grouped = launch_grouped(
             dev(layer.gate_exps), Storage(layer.gate_exps.type),
             dev(layer.up_exps), Storage(layer.up_exps.type),
@@ -3117,6 +3168,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         hipEventElapsedTime(&elapsed, m.moe_start, m.moe_stop);
         chunk_moe_ms += elapsed;
       }
+      if (dump_block) {
+        dump_stage("moe", m.bx, static_cast<std::size_t>(M) * n_embd);
+      }
       Gemm(dev(layer.gate_shexp), Storage(layer.gate_shexp.type),
            c.n_ff_shexp, n_embd, m.bffnh, M, n_embd, m.bffa, c.n_ff_shexp,
            stream, ffn_prep);
@@ -3127,6 +3181,9 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
       Gemm(dev(layer.down_shexp), Storage(layer.down_shexp.type), n_embd,
            c.n_ff_shexp, m.bffa, M, c.n_ff_shexp, m.bffout, n_embd, stream);
       hip::LaunchAxpy(m.bx, m.bffout, 1.0f, static_cast<std::size_t>(M) * n_embd, stream);
+      if (dump_block) {
+        dump_stage("shared", m.bx, static_cast<std::size_t>(M) * n_embd);
+      }
     }
     if (std::getenv("LING3_DUMP_BLOCKS") != nullptr) {
       // Post-block residual of the chunk's last row: the same quantity the per-token path
