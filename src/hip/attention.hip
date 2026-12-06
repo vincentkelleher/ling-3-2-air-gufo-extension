@@ -1,4 +1,5 @@
 #include "src/hip/attention.hpp"
+#include "src/hip/mla_decode.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -1424,6 +1425,24 @@ void LaunchMlaTiled32Attend(const float* q_nope, const float* q_pe, const float*
       q_nope, q_pe, wk_b, cache, wv_b, gate, static_cast<int>(heads),
       static_cast<int>(position0), static_cast<int>(cache_len), static_cast<int>(rows),
       out, out_stride, gate_stride, vec_stage ? 1 : 0);
+}
+
+
+// The public entry points for `src/hip/mla_decode.hpp`'s kernels: the header carries the
+// `__global__` bodies, so only a .hip translation unit can include it, and the engine (a .cpp)
+// sees these.
+std::size_t MlaSplitKTileFor(std::size_t cache_len) {
+  return MlaSplitKTileForImpl(cache_len);
+}
+
+std::size_t MlaSplitKPartialsFor(std::size_t heads) {
+  return MlaSplitKPartialsForImpl(heads);
+}
+
+void LaunchMlaSplitKLatent(const float* probs, const float* cache, std::size_t heads,
+                           std::size_t cache_len, std::size_t tile, float* partials,
+                           float* latent, hipStream_t stream) {
+  LaunchMlaSplitKLatentImpl(probs, cache, heads, cache_len, tile, partials, latent, stream);
 }
 
 }  // namespace gufo::ext::ling3_air::hip

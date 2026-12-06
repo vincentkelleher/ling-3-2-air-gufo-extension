@@ -156,6 +156,13 @@ struct Engine::Impl {
   float* q_pe{nullptr};
   float* scores{nullptr};
   float* latent{nullptr};
+  /// `LING3_MLA_SPLITK` scratch: one partial 512-vector per (position tile, head).
+  float* mla_partials{nullptr};
+  std::size_t mla_partials_floats{0};
+  /// `LING3_MLA_SPLITK`: the decode latent sum split over position tiles. On by default -- +14.7 %
+  /// at depth 8 192, +3.3 % at 2 048, +0.4 % at 512, neutral at depth 0, golden 4/4 and ppl
+  /// identical to five decimals (`LING3_MLA_SPLITK=0` restores the per-head walk).
+  bool mla_splitk{true};
   float* mla_out{nullptr};
   /// MLA chunk attention (`LING3_MLA_BATCH`): per-row query views, absorbed queries and the
   /// layer's gate, laid out `[row][head][...]` so a layer's attention is one launch per stage.
@@ -657,6 +664,9 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
       alloc(&m.kn, kda_inner > v_dim ? kda_inner : v_dim) &&
       alloc(&m.q_abs, heads * latent) && alloc(&m.q_pe, heads * config.n_rot) &&
       alloc(&m.scores, heads * context) && alloc(&m.latent, heads * latent) &&
+      (m.mla_partials = nullptr,
+       hipMalloc(reinterpret_cast<void**>(&m.mla_partials),
+                 hip::MlaSplitKPartialsFor(heads)) == hipSuccess) &&
       alloc(&m.mla_out, v_dim) && alloc(&m.kvq, kv_dim) &&
       alloc(&m.moe_logits, config.n_expert) &&
       alloc(&m.moe_logits_batch, Impl::kMaxChunk * config.n_expert) &&
@@ -803,6 +813,14 @@ std::unique_ptr<Engine> Engine::Create(const core::GgufReader& reader,
   }
   if (const char* knob = std::getenv("LING3_SHEXP_FUSE")) {
     m.shexp_fuse = std::atoi(knob) != 0;
+  }
+  // `LING3_MLA_SPLITK`: the decode latent sum split over position tiles. The shipped form gives
+  // each head one block that walks the whole cache, which at 8 192 positions is 16 blocks of a
+  // serial 8 192-step chain; the split form is 3.2x on the stage in `tools/mla_decode_bench.hip`
+  // and one fp32 tile-order difference (max abs 6.5e-08 on a 512-vector). `=0` restores the
+  // per-head walk.
+  if (const char* knob = std::getenv("LING3_MLA_SPLITK")) {
+    m.mla_splitk = std::atoi(knob) > 0;
   }
   if (const char* knob = std::getenv("LING3_VERIFY_PAIR")) {
     m.verify_pair = std::atoi(knob) != 0;
@@ -1592,6 +1610,10 @@ bool Engine::ForwardFromEmbedded(std::uint32_t position, std::string* error) {
         hip::LaunchMlaLatentSumMulti(m.scores, m.mla_cache[il], heads, position + 1,
                                      latent_group > 16 ? 16 : latent_group, m.latent,
                                      stream);
+      } else if (m.mla_splitk && m.mla_partials != nullptr) {
+        hip::LaunchMlaSplitKLatent(m.scores, m.mla_cache[il], heads, position + 1,
+                                   hip::MlaSplitKTileFor(position + 1), m.mla_partials,
+                                   m.latent, stream);
       } else {
         hip::LaunchMlaLatentSum(m.scores, m.mla_cache[il], heads, position + 1,
                                 m.latent, stream);
@@ -3016,8 +3038,16 @@ bool Engine::PrefillChunk(const std::int32_t* tokens, std::size_t count,
         hip::LaunchMlaScores(m.q_abs, m.q_pe, m.mla_cache[il], heads, position + 1,
                              m.scores, stream);
         hip::LaunchMlaSoftmax(m.scores, heads, position + 1, stream);
-        hip::LaunchMlaLatentSum(m.scores, m.mla_cache[il], heads, position + 1, m.latent,
-                                stream);
+        // The same latent-sum form the token path runs (`LING3_MLA_SPLITK`), so a verification
+        // pass leaves the state a token step leaves; the two forms differ by fp32 tile order.
+        if (m.mla_splitk && m.mla_partials != nullptr) {
+          hip::LaunchMlaSplitKLatent(m.scores, m.mla_cache[il], heads, position + 1,
+                                     hip::MlaSplitKTileFor(position + 1), m.mla_partials,
+                                     m.latent, stream);
+        } else {
+          hip::LaunchMlaLatentSum(m.scores, m.mla_cache[il], heads, position + 1, m.latent,
+                                  stream);
+        }
         hip::LaunchMlaValueAbsorb(m.latent, m.v_absorb[il], m.beta_pre, m.mla_out, heads,
                                   stream);
         hipMemcpyAsync(m.bgated + static_cast<std::size_t>(i) * v_dim, m.mla_out,

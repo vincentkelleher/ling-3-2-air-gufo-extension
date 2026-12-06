@@ -56,6 +56,17 @@ void LaunchMlaLatentSum(const float* probs, const float* cache,
                         std::size_t heads, std::size_t cache_len,
                         float* latent, hipStream_t stream);
 
+/// The decode latent sum split over position tiles (flash-decoding's combine side): one block per
+/// (head, tile) writes a partial 512-vector, a combine kernel sums the tiles. `partials` is the
+/// caller's scratch of at least `MlaSplitKPartialsFor(heads)` bytes. Not bit-identical to
+/// `LaunchMlaLatentSum` -- the tile order is fp32 noise (max abs 7.6e-08 at cache 8 192,
+/// `tools/mla_decode_bench.hip`) -- and 1.93x on the stage at 8 192.
+std::size_t MlaSplitKTileFor(std::size_t cache_len);
+std::size_t MlaSplitKPartialsFor(std::size_t heads);
+void LaunchMlaSplitKLatent(const float* probs, const float* cache, std::size_t heads,
+                           std::size_t cache_len, std::size_t tile, float* partials,
+                           float* latent, hipStream_t stream);
+
 /// `out[h][o] = sigmoid(gate[h]) * sum_i latent[h][i] * wv_b[h][o][i]`
 /// (`wv_b` is `[heads][kMlaV][kMlaLatent]`).
 void LaunchMlaValueAbsorb(const float* latent, const float* wv_b,

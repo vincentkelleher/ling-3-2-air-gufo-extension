@@ -339,6 +339,50 @@ the integer work per weight byte, which is exactly the case `v_dot4_i32_i8` exis
 it needs is already there (`LING3_DOT4_DENSE` measured bit-identical, only slower for *one* row). That
 is the next experiment, not a knob that is already shipped.
 
+#### D4+P4 — decode MLA: the latent sum split over position tiles (accepted, 2026-12-05)
+
+The profile puts depth on exactly one stage: at depth 8 192 a token costs 35.68 ms against 31.12 at
+depth 0, and the whole difference is the MLA window (2.79 -> 7.33 ms). Inside it, one kernel owns
+84 % of the time. `tools/mla_decode_bench.hip` (new) times the five decode MLA launches per layer on
+the model's real shape (32 heads, 512 latent + 64 rope, 128 value):
+
+| cache | absorb | scores | softmax | **latent** | value | total |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 | 0.057 | 0.029 | 0.007 | **0.085** | 0.034 | 0.212 ms |
+| 2048 | 0.066 | 0.029 | 0.012 | **0.310** | 0.034 | 0.451 ms |
+| 2420 | 0.057 | 0.029 | 0.014 | **0.365** | 0.034 | 0.499 ms |
+| 8192 | 0.057 | 0.105 | 0.034 | **1.216** | 0.034 | 1.446 ms |
+
+`LaunchMlaLatentSum` gives each head one block that walks the whole cache, so at 8 192 positions it
+is 32 blocks running a serial 8 192-step chain each -- and each step reads a 576-float cache row to
+do 512 multiply-adds, i.e. an arithmetic-intensity-bound loop on a twentieth of the device.
+
+**Accepted: `LING3_MLA_SPLITK`** (default on). One block per (head, position tile) writes a partial
+512-vector, a combine kernel sums the tiles; 32 heads x 16 tiles is 512 blocks at depth 8 192, and
+each block's walk is 512 positions. The per-position arithmetic is untouched (one thread per latent
+index, positions in increasing order), so the only difference is the order the tiles are added:
+
+| cache | shipped | split-K | speedup | max abs | max rel |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 0.212 | 0.165 | 1.28x | 1.0e-07 | 5.6e-04 |
+| 2048 | 0.451 | 0.295 | 1.53x | 8.6e-08 | 9.1e-04 |
+| 2420 | 0.499 | 0.287 | 1.74x | 8.9e-08 | 4.5e-03 |
+| 8192 | 1.446 | 0.747 | **1.93x** | 7.6e-08 | 3.2e-03 |
+
+Interleaved A/B inside one binary, median of 3, GPU exclusive:
+
+| decode depth | A (`SPLITK=0`) | B (`SPLITK=1`) | delta | B wins |
+| --- | --- | --- | --- | --- |
+| 0 | 31.96 | 31.94 | -0.06 % | 0/3 |
+| 512 | 31.64 | 31.77 | **+0.41 %** | 3/3 |
+| 2048 | 29.80 | 30.78 | **+3.29 %** | 3/3 |
+| 8192 | 24.49 | 28.09 | **+14.70 %** | 3/3 |
+
+Gate with it on: `ctest` **12/12**, golden **4/4** token-identical, operator suite at its documented
+baseline, `tools/ppl_check.py` mean NLL **3.10962 against 3.10962** (delta +0.00000, 24 positions).
+The narrow verification pass runs the same form (both sides of the state comparison must use one
+kernel), so the speculative state check still reports **0 of 86** entries differing.
+
 ### Measurement base: active bytes per token, and the stage profile beside them (2026-12-01, GPU exclusive)
 
 The analysis' numbers were checked against what the engine actually reads. `LING3_BYTES=1` makes
@@ -3008,6 +3052,7 @@ curl -s -H "Authorization: Bearer $AI_BOX_API_KEY" -H 'content-type: application
 | `LING3_Q5K_GROUPS` | on | `=0` restores the block-per-lane routed Q5_K `down` dot (the hoisted sub-block loop is bit-identical and 3.3x on that kernel, +3.7..+5.1 % decode) |
 | `LING3_GEMV_F32ROWS` | 4 | rows a warp in the F32 GEMV (router gate dot and the F32 absorb matrices); `=0` restores a row a warp, `=2`/`=8` the other measured widths (bit-identical, +1.5..+2.1 %) |
 | `LING3_MLA_SCORES_MH` | on (16) | decode MLA scores read the cache once per layer instead of once per head (+1.6 % at 2048, +5.5 % at 8192) |
+| `LING3_MLA_SPLITK` | on | the decode latent sum split over position tiles (one block per head and tile + a combine); bit-identical arithmetic per position, tile order fp32 noise: +0.4 % at 512, +3.3 % at 2048, +14.7 % at 8192; `=0` restores the per-head walk |
 | `LING3_VERIFY_SEQ` | on | the speculative verification runs the drafted rows through the token path |
 | `LING3_VERIFY_WARM` | on | `=0` leaves the MTP block's cache rows and the carry to the caller (it then has to re-feed); on, the verification pass leaves the complete state and a fully accepted round needs no re-feed |
 | `LING3_SPEC_REFEEED` | off | `=1` restores the pre-2026-12-05 caller shape: restore and re-feed every accepted token after a round (+2 trunk steps a round) |
