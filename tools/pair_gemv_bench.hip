@@ -19,6 +19,11 @@
 // `reps`), the weight bytes each reads, and the achieved GB/s. The pair's advantage is the
 // ratio of the two times; its ceiling is 2x (no bytes for the second row).
 //
+// `pair-dot4` is the same pair over the repacked (SoA) layout with `v_dot4_i32_i8`: four integer
+// products an instruction, which is what a pair needs because it does twice the integer work per
+// weight byte a single row does. It is checked for bit equality against the pair and against the
+// singles, and its ratio is the one that matters -- the pair reads the same bytes either way.
+//
 // Usage: pair_gemv_bench [reps]
 #include <hip/hip_runtime.h>
 
@@ -116,8 +121,9 @@ int main(int argc, char** argv) {
       {"dense ffn down", 2560, 6144},
   };
   std::printf("reps %d, medians; bytes are the weight stream one launch reads\n", reps);
-  std::printf("%-20s %7s %7s %10s %10s %8s %8s %8s  %s\n", "shape", "rows", "cols", "single_ms",
-              "pair_ms", "single", "pair", "ratio", "bit-equal");
+  std::printf("%-20s %7s %7s %10s %10s %10s %8s %8s %8s %8s  %s\n", "shape", "rows", "cols",
+              "single_ms", "pair_ms", "dot4_ms", "single", "pair", "dot4", "ratio",
+              "bit-equal");
   for (const Shape& shape : shapes) {
     const std::size_t row_bytes = hip::RowBytes(hip::kQ8_0, shape.cols);
     const std::size_t weight_bytes = shape.rows * row_bytes;
@@ -130,6 +136,10 @@ int main(int argc, char** argv) {
     float* y1 = nullptr;
     float* y2 = nullptr;
     float* y3 = nullptr;
+    std::uint16_t* soa_scales = nullptr;
+    std::int8_t* soa_codes = nullptr;
+    float* y4 = nullptr;
+    float* y5 = nullptr;
     if (!Check(hipMalloc(&weights, weight_bytes), "weights") ||
         !Check(hipMalloc(&values0, shape.cols), "values0") ||
         !Check(hipMalloc(&values1, shape.cols), "values1") ||
@@ -138,7 +148,12 @@ int main(int argc, char** argv) {
         !Check(hipMalloc(&y0, shape.rows * sizeof(float)), "y0") ||
         !Check(hipMalloc(&y1, shape.rows * sizeof(float)), "y1") ||
         !Check(hipMalloc(&y2, shape.rows * sizeof(float)), "y2") ||
-        !Check(hipMalloc(&y3, shape.rows * sizeof(float)), "y3")) {
+        !Check(hipMalloc(&y3, shape.rows * sizeof(float)), "y3") ||
+        !Check(hipMalloc(&y4, shape.rows * sizeof(float)), "y4") ||
+        !Check(hipMalloc(&y5, shape.rows * sizeof(float)), "y5") ||
+        !Check(hipMalloc(&soa_scales, shape.rows * (shape.cols / 32) * sizeof(std::uint16_t)),
+               "soa scales") ||
+        !Check(hipMalloc(&soa_codes, shape.rows * (shape.cols / 32) * 32), "soa codes")) {
       return 1;
     }
     FillQ8_0Kernel<<<static_cast<int>((shape.rows * (shape.cols / 32) + 255) / 256), 256>>>(
@@ -147,6 +162,7 @@ int main(int argc, char** argv) {
     FillKernel<<<static_cast<int>((shape.cols + 255) / 256), 256>>>(values1, shape.cols, 29);
     FillFloatKernel<<<1, 1>>>(scales0, shape.cols / 32, 0.01f);
     FillFloatKernel<<<1, 1>>>(scales1, shape.cols / 32, 0.02f);
+    hip::LaunchRepackQ8_0Soa(weights, shape.rows, shape.cols, soa_scales, soa_codes, nullptr);
     if (!Check(hipDeviceSynchronize(), "fill")) {
       return 1;
     }
@@ -168,6 +184,7 @@ int main(int argc, char** argv) {
     // Warm both forms, then alternate so a clock drift cannot be read as a difference.
     std::vector<double> single;
     std::vector<double> pair;
+    std::vector<double> dot4;
     hipEvent_t begin = nullptr;
     hipEvent_t end = nullptr;
     hipEventCreate(&begin);
@@ -191,9 +208,18 @@ int main(int argc, char** argv) {
       hipEventSynchronize(end);
       float pair_ms = 0.0f;
       hipEventElapsedTime(&pair_ms, begin, end);
+      evict();
+      hipEventRecord(begin, nullptr);
+      hip::LaunchGemvPreparedPairDot4(soa_scales, soa_codes, shape.rows, shape.cols, values0,
+                                      scales0, values1, scales1, y4, y5, nullptr);
+      hipEventRecord(end, nullptr);
+      hipEventSynchronize(end);
+      float dot4_ms = 0.0f;
+      hipEventElapsedTime(&dot4_ms, begin, end);
       if (rep >= 2) {
         single.push_back(ms);
         pair.push_back(pair_ms);
+        dot4.push_back(dot4_ms);
       }
     }
     // y0/y1 hold the single-row results from the last timed single launch, y2/y3 the pair's.
@@ -203,6 +229,8 @@ int main(int argc, char** argv) {
                             y1, nullptr);
     hip::LaunchGemvPreparedPair(weights, shape.rows, shape.cols, values0, scales0, values1,
                                 scales1, y2, y3, nullptr);
+    hip::LaunchGemvPreparedPairDot4(soa_scales, soa_codes, shape.rows, shape.cols, values0,
+                                    scales0, values1, scales1, y4, y5, nullptr);
     hipFree(flush);
     hipFree(sink);
     if (!Check(hipDeviceSynchronize(), "compare")) {
@@ -212,10 +240,14 @@ int main(int argc, char** argv) {
     std::vector<float> host1(shape.rows);
     std::vector<float> host2(shape.rows);
     std::vector<float> host3(shape.rows);
+    std::vector<float> host4(shape.rows);
+    std::vector<float> host5(shape.rows);
     hipMemcpy(host0.data(), y0, shape.rows * sizeof(float), hipMemcpyDeviceToHost);
     hipMemcpy(host1.data(), y1, shape.rows * sizeof(float), hipMemcpyDeviceToHost);
     hipMemcpy(host2.data(), y2, shape.rows * sizeof(float), hipMemcpyDeviceToHost);
     hipMemcpy(host3.data(), y3, shape.rows * sizeof(float), hipMemcpyDeviceToHost);
+    hipMemcpy(host4.data(), y4, shape.rows * sizeof(float), hipMemcpyDeviceToHost);
+    hipMemcpy(host5.data(), y5, shape.rows * sizeof(float), hipMemcpyDeviceToHost);
     std::size_t mismatches = 0;
     float worst = 0.0f;
     for (std::size_t r = 0; r < shape.rows; ++r) {
@@ -227,15 +259,29 @@ int main(int argc, char** argv) {
         worst = std::max(worst, d);
       }
     }
+    std::size_t dot4_mismatches = 0;
+    float dot4_worst = 0.0f;
+    for (std::size_t r = 0; r < shape.rows; ++r) {
+      const float d = std::max(std::fabs(host0[r] - host4[r]), std::fabs(host1[r] - host5[r]));
+      if (d != 0.0f) {
+        ++dot4_mismatches;
+        dot4_worst = std::max(dot4_worst, d);
+      }
+    }
     const double single_ms = Median(single);
     const double pair_ms = Median(pair);
+    const double dot4_ms = Median(dot4);
     const double gb = static_cast<double>(weight_bytes) / 1.0e9;
-    std::printf("%-20s %7zu %7zu %10.4f %10.4f %8.1f %8.1f %7.2fx  %s", shape.name, shape.rows,
-                shape.cols, single_ms, pair_ms, 2.0 * gb / (single_ms / 1.0e3),
-                gb / (pair_ms / 1.0e3), single_ms / pair_ms,
-                mismatches == 0 ? "0 mismatches" : "MISMATCH");
+    std::printf("%-20s %7zu %7zu %10.4f %10.4f %10.4f %8.1f %8.1f %8.1f %7.2fx  %s",
+                shape.name, shape.rows, shape.cols, single_ms, pair_ms, dot4_ms,
+                2.0 * gb / (single_ms / 1.0e3), gb / (pair_ms / 1.0e3),
+                gb / (dot4_ms / 1.0e3), single_ms / dot4_ms,
+                mismatches == 0 && dot4_mismatches == 0 ? "0 mismatches" : "MISMATCH");
     if (mismatches != 0) {
-      std::printf(" (%zu rows, worst abs %.6g)", mismatches, worst);
+      std::printf(" (pair %zu rows, worst abs %.6g)", mismatches, worst);
+    }
+    if (dot4_mismatches != 0) {
+      std::printf(" (dot4 %zu rows, worst abs %.6g)", dot4_mismatches, dot4_worst);
     }
     std::printf("\n");
     hipFree(weights);
@@ -247,6 +293,10 @@ int main(int argc, char** argv) {
     hipFree(y1);
     hipFree(y2);
     hipFree(y3);
+    hipFree(y4);
+    hipFree(y5);
+    hipFree(soa_scales);
+    hipFree(soa_codes);
     hipEventDestroy(begin);
     hipEventDestroy(end);
   }

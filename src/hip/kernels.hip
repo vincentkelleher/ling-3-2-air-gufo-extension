@@ -2362,6 +2362,65 @@ __global__ void __launch_bounds__(kThreads) GemvPreparedPairKernel(
   }
 }
 
+/// The pair over the repacked layout: two rows share each block's codes, four integer products an
+/// instruction. The pair dot is ALU-bound -- it does twice the integer work per weight byte that a
+/// single row does, which took it from the single row's 316 GB/s to 185 -- and `v_dot4_i32_i8`
+/// quarters that work. The per-block integer total is the same sum (integer addition is
+/// associative, and the four chains are summed in `GemvPreparedDot4Kernel`'s order), so each row's
+/// output is bit-identical to `GemvPreparedPairKernel`'s.
+__global__ void __launch_bounds__(kThreads) GemvPreparedPairDot4Kernel(
+    const std::uint16_t* scales, const std::int8_t* codes, const signed char* values0,
+    const float* scales0, const signed char* values1, const float* scales1, float* y0,
+    float* y1, int rows, int cols) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (warp >= rows) {
+    return;
+  }
+  const int lane = threadIdx.x & 31;
+  const int count = cols / 32;
+  const std::uint16_t* row_scales = scales + static_cast<std::size_t>(warp) * count;
+  const std::int8_t* row_codes = codes + static_cast<std::size_t>(warp) * count * 32;
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  for (int b = lane; b < count; b += 32) {
+    const int* q = reinterpret_cast<const int*>(row_codes + static_cast<std::size_t>(b) * 32);
+    const int* a0 = reinterpret_cast<const int*>(values0 + static_cast<std::size_t>(b) * 32);
+    const int* a1 = reinterpret_cast<const int*>(values1 + static_cast<std::size_t>(b) * 32);
+    int p0 = 0;
+    int p1 = 0;
+    int p2 = 0;
+    int p3 = 0;
+    int r0 = 0;
+    int r1 = 0;
+    int r2 = 0;
+    int r3 = 0;
+#pragma unroll
+    for (int k = 0; k < 8; k += 4) {
+      p0 = VDot4I32I8(q[k + 0], a0[k + 0], p0);
+      p1 = VDot4I32I8(q[k + 1], a0[k + 1], p1);
+      p2 = VDot4I32I8(q[k + 2], a0[k + 2], p2);
+      p3 = VDot4I32I8(q[k + 3], a0[k + 3], p3);
+      r0 = VDot4I32I8(q[k + 0], a1[k + 0], r0);
+      r1 = VDot4I32I8(q[k + 1], a1[k + 1], r1);
+      r2 = VDot4I32I8(q[k + 2], a1[k + 2], r2);
+      r3 = VDot4I32I8(q[k + 3], a1[k + 3], r3);
+    }
+    const int total0 = (p0 + p1) + (p2 + p3);
+    const int total1 = (r0 + r1) + (r2 + r3);
+    const float d = HalfToFloat(row_scales[b]);
+    sum0 += d * scales0[b] * static_cast<float>(total0);
+    sum1 += d * scales1[b] * static_cast<float>(total1);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum0 += __shfl_down(sum0, offset);
+    sum1 += __shfl_down(sum1, offset);
+  }
+  if (lane == 0) {
+    y0[warp] = sum0;
+    y1[warp] = sum1;
+  }
+}
+
 /// The Q8_0 prepared dot over the repacked layout. Identical arithmetic to
 /// `GemvPreparedKernel<kQ8_0>` -- the per-block integer product sums are exact, so the
 /// instruction that computes them cannot change the result -- with four independent
@@ -3828,6 +3887,18 @@ void LaunchGemvPreparedPair(const void* weights, std::size_t rows, std::size_t c
   GemvPreparedPairKernel<<<blocks, kThreads, 0, stream>>>(
       static_cast<const std::uint8_t*>(weights), values0, scales0, values1, scales1, y0,
       y1, warps, static_cast<int>(cols), row_bytes);
+}
+
+void LaunchGemvPreparedPairDot4(const std::uint16_t* scales, const std::int8_t* codes,
+                                std::size_t rows, std::size_t cols,
+                                const signed char* values0, const float* scales0,
+                                const signed char* values1, const float* scales1,
+                                float* y0, float* y1, hipStream_t stream) {
+  const int warps = static_cast<int>(rows);
+  const int blocks = (warps * 32 + kThreads - 1) / kThreads;
+  GemvPreparedPairDot4Kernel<<<blocks, kThreads, 0, stream>>>(
+      scales, codes, values0, scales0, values1, scales1, y0, y1, warps,
+      static_cast<int>(cols));
 }
 
 void LaunchGemvPreparedDot4(const std::uint16_t* scales, const std::int8_t* codes,

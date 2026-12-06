@@ -28,19 +28,22 @@ unset LING3_PROMPT_FILE
 
 echo "=== matrix $L arm '$ARM' $(date -Is)"
 
-# --- prefill sizes. The fixture is the pp2048 text truncated to roughly the token count asked for;
-# the engine's own row count is what the rate is divided by.
+# --- prefill sizes. `$SRC` holds 3 381 rows, so anything larger has to be built by *repeating* it:
+# truncating the file (what this script used to do) silently ran pp4096 and pp8192 on the same
+# 3 381 rows and printed them as 8 192-row numbers. The source is repeated until the fixture is at
+# least `PP * 4` bytes (~4 characters a token in English prose) and the engine's own row count is
+# what the rate is divided by, so every row prints the size it actually evaluated.
 for PP in 512 2048 4096 8192; do
   FILE="$SRC"
   if [ "$PP" != "2048" ]; then
     FILE="$OUT/pp-$PP.txt"
-    # ~4 characters per token in English prose; the exact count does not matter because the engine
-    # reports the rows it evaluated and the report divides by those.
-    head -c $((PP * 4)) "$SRC" > "$FILE"
+    : > "$FILE"
+    while [ "$(wc -c < "$FILE")" -lt $((PP * 4)) ]; do cat "$SRC" >> "$FILE"; done
+    head -c $((PP * 4)) "$FILE" > "$FILE.tmp" && mv "$FILE.tmp" "$FILE"
   fi
   env $EXTRA_ENV LING3_PREFILL_CHUNK=1 LING3_CHUNK_SIZE=1024 \
     python3 "$R" --engine "$E" --model "$M" --context $((PP + 2048)) \
-    --prompt-file "$FILE" --depths 0 --steps 1 --runs 2 --no-roofline \
+    --prompt-file "$FILE" --depths 0 --steps 1 --runs ${PREFILL_RUNS:-2} --no-roofline \
     > "$OUT/pp-$PP.log" 2>&1
   printf 'pp%-6s ' "$PP"
   grep -E 'prefill min|rows in' "$OUT/pp-$PP.log" | tail -1

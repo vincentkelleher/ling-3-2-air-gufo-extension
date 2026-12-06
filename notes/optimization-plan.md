@@ -64,10 +64,10 @@ exclusive, medians of 2, against the campaign-2 baseline measured on `4f9a889`:
 
 | arm | campaign-2 baseline | this build | change |
 | --- | --- | --- | --- |
-| pp512 | 874.2 | **864.4** | -1.1 % (place-between-run variance) |
-| pp2048 | 910.2 | **903.2** | -0.8 % |
-| pp4096 | 919.8 | **913.3** | -0.7 % |
-| pp8192 | 909.2 | **903.7** | -0.6 % |
+| pp512 | 874.2 | **860.0** (424 rows) | -1.6 % |
+| "pp2048" (the pinned 3 381-row fixture) | 910.2 | **902.8** | -0.8 % |
+| pp4096 (3 256 rows) | 919.8 (3 381 rows — see below) | **912.7** | -0.7 % |
+| pp8192 (6 494 rows) | 909.2 (3 381 rows — see below) | **806.3** | **-11.3 %** |
 | decode depth 0 | 28.38 | **31.99** | **+12.7 %** |
 | decode depth 512 | 28.02 | **31.74** | **+13.3 %** |
 | decode depth 2048 | 26.14 | **30.80** | **+17.8 %** |
@@ -76,9 +76,18 @@ exclusive, medians of 2, against the campaign-2 baseline measured on `4f9a889`:
 | TG128 / TG256 | 28.36 / 28.31 | **31.92 / 31.86** | +12.6 % / +12.5 % |
 | MTP loop, 32 tokens | 2.85 s (11.2 tok/s) | **0.91 s (35.2 tok/s)** | 2.8x faster |
 
-The prefill rows read 0.6-1.1 % below the campaign-2 baseline, which is the box-to-box spread this
-file already documents for identical code (~1 % between sessions, measured twice); the decode rows
-are in a different class. Depth 32768 is the row that was missing: **12.18 tok/s against 9.41 on the
+**Correction (2026-12-06, from the audit).** Until this commit `matrix.sh` built its larger
+fixtures with `head -c $((PP * 4))` from the 17 011-byte, 3 381-row `pp2048.txt`, so the pp4096 and
+pp8192 arms ran the *same* 3 381 rows and were printed as 8 192-row numbers. The script now repeats
+the source until the fixture is the requested size and the table above reports the rows the engine
+actually evaluated (424 / 3 381 / 3 256 / 6 494). At a real 6 494 rows prefill is **806.3 tok/s**,
+not 903.7: the earlier pp4096/pp8192 rows in this file were not measurements of those sizes. pp2048
+(3 381 rows, the pinned fixture every earlier number was taken on) is unaffected: **902.8** against
+the card's 901 target.
+
+The prefill rows are otherwise 0.7-1.6 % below the campaign-2 baseline, which is the box-to-box
+spread this file already documents for identical code (~1 % between sessions, measured twice); the
+decode rows are in a different class. Depth 32768 is the row that was missing: **12.18 tok/s against 9.41 on the
 build it was last measured on**, and the split-K MLA's depth trend (depth 0 neutral, +0.4 % at 512,
 +3.3 % at 2048, +14.7 % at 8192) is what makes the deep row move most.
 
@@ -433,6 +442,20 @@ bandwidth-bound. The pair dot's 185 GB/s (against 316 GB/s for one row) is the l
 the integer work per weight byte, which is exactly the case `v_dot4_i32_i8` exists for, and the repack
 it needs is already there (`LING3_DOT4_DENSE` measured bit-identical, only slower for *one* row). That
 is the next experiment, not a knob that is already shipped.
+
+#### Zero-copy MLA rollback: the cache copy is gone (accepted, 2026-12-06)
+
+The objective names "zero-copy KDA/MLA rollback" as a mechanism, and the snapshot still copied every
+MLA cache's live prefix. It does not need to: the cache is **append-only** and the verification pass
+appends at rows `>= live_rows`, which the next token step overwrites before anything reads them.
+`SnapshotState` / `RestoreState` therefore copy the KDA conv/delta state and nothing else -- the
+cache half of the rollback is now zero-copy.
+
+Measured (`LING3_SPEC_TIMING`, mtp test): the snapshot stays at **0.86-0.87 ms**, i.e. unchanged --
+that cost is the KDA state copy plus the stream synchronise that ends the snapshot, not the cache
+(75 MB of dead rows were already excluded by `SnapshotState(live_rows)`). So the change removes the
+copy without moving the number, and it is kept for the mechanism, not for a timing: the mtp test's
+state check still reports **0 of 86** entries differing and 0 failures.
 
 #### D4+P4 — the card's other pieces: measured, bounded, or open (2026-12-05)
 

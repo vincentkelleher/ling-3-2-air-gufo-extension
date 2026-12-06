@@ -284,6 +284,16 @@ void LaunchGemvPreparedPair(const void* weights, std::size_t rows, std::size_t c
                             const signed char* values1, const float* scales1, float* y0,
                             float* y1, hipStream_t stream);
 
+/// The pair above over the repacked (SoA) layout with `v_dot4_i32_i8`, four integer products an
+/// instruction: the pair is ALU-bound on twice the integer work per weight byte read, which is what
+/// this instruction exists for. Bit-identical to `LaunchGemvPreparedPair` -- both compute the same
+/// per-block integer total, and integer addition is associative, so the order cannot change it.
+void LaunchGemvPreparedPairDot4(const std::uint16_t* scales, const std::int8_t* codes,
+                                std::size_t rows, std::size_t cols,
+                                const signed char* values0, const float* scales0,
+                                const signed char* values1, const float* scales1,
+                                float* y0, float* y1, hipStream_t stream);
+
 /// y = x * rsqrt(mean(x^2) + eps) * weight, one block per row, and the 32-value (Q8_0)
 /// activation quantisation of the same row in the same launch: `y`, `values` and `scales`
 /// are all bit-identical to `LaunchRmsNorm` followed by `LaunchQuantizeActivations32`.

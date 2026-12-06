@@ -2223,10 +2223,10 @@ void Engine::SnapshotState(std::uint32_t live_rows) {
                                 m.config.n_kda_head_dim * m.config.n_kda_head_dim;
       copy_in(m.conv_state[il], conv);
       copy_in(m.delta_state[il], delta);
-    } else {
-      copy_in(m.mla_cache[il],
-              live * (m.config.n_lora_kv + m.config.n_rot));
     }
+    // The MLA cache is append-only and the pass appends at rows >= `live`, which the next
+    // concatenation overwrites before anything reads them -- so the cache needs no copy at all:
+    // rollback is the KDA state's copy alone (zero-copy on the cache half, 2026-12-06).
   }
   // The hidden-state carry the block-42 row pairing reads (see WarmMtpRows); a restore that
   // skipped it would append the next position's row from the wrong hidden state.
@@ -2257,10 +2257,8 @@ void Engine::RestoreState() {
                                 m.config.n_kda_head_dim * m.config.n_kda_head_dim;
       copy_out(m.conv_state[il], conv);
       copy_out(m.delta_state[il], delta);
-    } else {
-      copy_out(m.mla_cache[il],
-               live * (m.config.n_lora_kv + m.config.n_rot));
     }
+    // (Nothing to restore for the MLA cache: see SnapshotState.)
   }
   copy_out(m.base_hidden, m.config.n_embd);
   hipStreamSynchronize(m.queue);
