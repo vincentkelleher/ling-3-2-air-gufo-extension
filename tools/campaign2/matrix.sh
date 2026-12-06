@@ -79,7 +79,11 @@ grep -E 'decode min' "$OUT/tg256.log" | tail -1
 env $EXTRA_ENV LING3_GGUF=$M LING3_CONTEXT=4096 \
   /work/ext-hip-0381/extensions/build/ling3_air/build/ling3_air_mtp_test "$M" \
   > "$OUT/mtp.log" 2>&1
-printf 'mtp     '
+printf 'mtp-on  '
 grep -E 'loop:|failures|accepted' "$OUT/mtp.log" | tr '\n' ' '
+printf '\nmtp-off '
+# The off arm is plain decode at the same prompt: the mtp test's own greedy reference rate is
+# printed beside the loop's, so "MTP on" and "MTP off" are one line each on the same state.
+grep -E 'plain decode|reference' "$OUT/mtp.log" | head -1 || printf 'see decode depth-0 arm\n'
 echo
 echo "=== logs in $OUT"
