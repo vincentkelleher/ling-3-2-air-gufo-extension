@@ -50,6 +50,71 @@ hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
   src/hip/ops.hip src/hip/vision.hip -o /work/campaign/opgpu
 ```
 
+### Deployed: the 2026-12-06 module, and its live checks
+
+`master` at `6555a00` plus this commit, module sha256 **`8a274780e368…75b5b4`** (install digest
+`586d6b2fa5266cb9c8734c5b6cc593e2e89c739e7f470e4d9b022b165f55c9d6`), installed into
+`~/Inference/ling-3-2-air/runtime/ext`; the previous module (campaign 2's `ba47f0cb…`, install digest
+`f5ceca6a1485…`) was backed up to `ext.bak-20261206-015125`. The module carries the split-K MLA
+kernels and the speculative backend (`strings` on the .so shows `MlaSplitKLatentKernel`,
+`MlaSplitKCombineKernel`, `speculative_backend`).
+
+Live checks through `tools/campaign2/livepod.sh` (the gufo-runtime container, `runtime/ext` as
+`$GUFO_EXTENSIONS_DIR`), **both with and without speculation**:
+
+| check | plain | `LING3_SPEC_DRAFTS=1 LING3_SPEC_ADAPTIVE=1` |
+| --- | --- | --- |
+| `/ready` | 200 after 2 s | 200 after 2 s |
+| greedy "The capital of France is" | "… is **Paris**." | "… is **Paris**." |
+| `tools/check_http_restore.py` | **3/3 OK** | **3/3 OK** |
+
+The matrix recorded below (pp512 864.4 / pp2048 903.2 / pp4096 913.3 / pp8192 903.7; decode
+31.99 / 31.74 / 30.80 / 27.94 at depth 0/512/2048/8192; TG128 31.92, TG256 31.86) is the dev tree's
+`ling3_air_forward_test` from the same commit the module was installed from, which is how every
+earlier "deployed build" row in this file was taken.
+
+### Handoff — the 2026-12-06 session (read this first)
+
+**Where the build is.** `master` at `6555a00`, pushed; tree = `/work/ext-build-0381` (Gufo 0.38.1);
+module `8a274780…` installed in `runtime/ext` (above). Decode **31.99 / 31.74 / 30.80 / 27.94 tok/s**
+at depth 0/512/2048/8192, pp2048 **903.2**, TG128/256 31.92 / 31.86, MTP loop 0.23 s for 8 tokens
+with 4/4 accepted.
+
+**What this session kept**, each with its own A/B table and gate:
+
+| change | effect | commit |
+| --- | --- | --- |
+| the verification pass is state-exact (per-row MLA, per-row expert gather, `LING3_VERIFY_WARM` on) | state check **0 of 86** entries; the callers' re-feeds go: mtp loop 1.93 -> **0.91 s** / 32 tokens (**35.2 tok/s** against plain 31.9) | `5abbea6` |
+| exact rejection sampling at temperature > 0 + an adaptive on/off in the runner | 8-class live suite: greedy median -0.7 % (content identical), temp 1 -0.1 %; TV 0.0017 against p | `f60d56f` |
+| `LING3_MLA_SPLITK` — the decode latent sum split over position tiles | **+14.70 %** at depth 8192, +3.29 % at 2048, +0.41 % at 512, -0.06 % at 0; ppl identical | `27321bf` |
+
+**What is measured and left off**: speculation itself (opt-in, default off — it pays only above
+~90 % acceptance on this box), the fp16 router/beta/gate read (golden 3/4), the fp16 KV shadow
+(neutral), the prepared-dot grouped MoE for narrow batches (39-41 ms against the per-row gather's
+14-15), the 32/64-row expert tiles (P3, -12 %).
+
+**What is still open**, in the order a next session should take it:
+
+1. **The verification pass is still the half of speculation that does not pay**: 45.8 ms for two
+   rows, of which the pair dots run at 185 GB/s against one row's 316 GB/s. The pass reads ~4.4 GB
+   at 96 GB/s effective, so it is *not* bandwidth-bound; the pair dot is ALU-bound on twice the
+   integer work per weight byte, and `v_dot4_i32_i8` is the instruction that exists for that (its
+   repack already exists and is bit-identical). That is the next experiment.
+2. **D4+P4's remaining pieces** (the card is otherwise measured): fp16 `k_absorb`/`v_absorb` (117 MB
+   F32 per token, ~0.3 ms, and a precision change that needs golden + ppl), and the prefill-side
+   multi-head register-Q FlashMLA / batched WMMA absorb.
+3. **Depth 32768** on this build (`matrix.sh deep`, ~60 min per run) — the one campaign arm recorded
+   from an older build; the split-K MLA's gain should grow with depth rather than shrink.
+4. Optional prefill work: pp2048 903.2 with the 901 target met, the dense and expert GEMMs within
+   1.5-2x of their bounds, and every prefill lever that lost in section 9.
+
+**Box state.** The model files moved: `~/Models/*` are symlinks into `/mnt/ai-secondary-dsk/models`,
+so `pod.sh` and `livepod.sh` bind-mount that path too (without it `LING3_GGUF=/models/...` does not
+resolve in the container, and the failure reads as a missing model). The other project's `ls-qwen4`
+gufo-runtime container holds 54 GB of the 124 GB GTT and was **stopped** for these windows; it must
+stay stopped for the Ling-3.2-air service to load (a zero-copy registration needs ~79 GB). Its full
+`podman run` line is `~/ling32-work/campaign/RESTART-ls-qwen4.txt`.
+
 ### Handoff — the 2026-12-03 session (read this first)
 
 **Where the build is.** `master` at `0f35dad`, tree = `/work/ext-hip-0381` (Gufo 0.38.1, same
