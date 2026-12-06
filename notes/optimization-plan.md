@@ -59,6 +59,29 @@ hipcc -O3 --offload-arch=gfx1151 tests/operator_gpu_test.cpp -I. \
 kernels and the speculative backend (`strings` on the .so shows `MlaSplitKLatentKernel`,
 `MlaSplitKCombineKernel`, `speculative_backend`).
 
+**The full matrix on this build** (`matrix.sh splitk quick` + `matrix.sh splitk deep`), GPU
+exclusive, medians of 2, against the campaign-2 baseline measured on `4f9a889`:
+
+| arm | campaign-2 baseline | this build | change |
+| --- | --- | --- | --- |
+| pp512 | 874.2 | **864.4** | -1.1 % (place-between-run variance) |
+| pp2048 | 910.2 | **903.2** | -0.8 % |
+| pp4096 | 919.8 | **913.3** | -0.7 % |
+| pp8192 | 909.2 | **903.7** | -0.6 % |
+| decode depth 0 | 28.38 | **31.99** | **+12.7 %** |
+| decode depth 512 | 28.02 | **31.74** | **+13.3 %** |
+| decode depth 2048 | 26.14 | **30.80** | **+17.8 %** |
+| decode depth 8192 | 21.40 | **27.94** | **+30.6 %** |
+| decode depth 32768 | 9.41 | **12.18** | **+29.4 %** |
+| TG128 / TG256 | 28.36 / 28.31 | **31.92 / 31.86** | +12.6 % / +12.5 % |
+| MTP loop, 32 tokens | 2.85 s (11.2 tok/s) | **0.91 s (35.2 tok/s)** | 2.8x faster |
+
+The prefill rows read 0.6-1.1 % below the campaign-2 baseline, which is the box-to-box spread this
+file already documents for identical code (~1 % between sessions, measured twice); the decode rows
+are in a different class. Depth 32768 is the row that was missing: **12.18 tok/s against 9.41 on the
+build it was last measured on**, and the split-K MLA's depth trend (depth 0 neutral, +0.4 % at 512,
++3.3 % at 2048, +14.7 % at 8192) is what makes the deep row move most.
+
 Live checks through `tools/campaign2/livepod.sh` (the gufo-runtime container, `runtime/ext` as
 `$GUFO_EXTENSIONS_DIR`), **both with and without speculation**:
 
