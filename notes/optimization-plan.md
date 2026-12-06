@@ -100,9 +100,11 @@ with 4/4 accepted.
    at 96 GB/s effective, so it is *not* bandwidth-bound; the pair dot is ALU-bound on twice the
    integer work per weight byte, and `v_dot4_i32_i8` is the instruction that exists for that (its
    repack already exists and is bit-identical). That is the next experiment.
-2. **D4+P4's remaining pieces** (the card is otherwise measured): fp16 `k_absorb`/`v_absorb` (117 MB
-   F32 per token, ~0.3 ms, and a precision change that needs golden + ppl), and the prefill-side
-   multi-head register-Q FlashMLA / batched WMMA absorb.
+2. **D4+P4's remaining piece** is the prefill-side multi-head register-Q FlashMLA / batched WMMA
+   absorb: prefill MLA is 646 ms of a 3 754 ms pp2048 pass (17 %), the largest measured prefill
+   item left. The fp16 `k_absorb`/`v_absorb` bullet is bounded at 0.73 ms/token (2.3 %) with a
+   <=1.2 % ceiling and is deliberately not attempted while the golden gate is the cost of a
+   precision change.
 3. **Depth 32768** on this build (`matrix.sh deep`, ~60 min per run) — the one campaign arm recorded
    from an older build; the split-K MLA's gain should grow with depth rather than shrink.
 4. Optional prefill work: pp2048 903.2 with the 901 target met, the dense and expert GEMMs within
@@ -403,6 +405,24 @@ bandwidth-bound. The pair dot's 185 GB/s (against 316 GB/s for one row) is the l
 the integer work per weight byte, which is exactly the case `v_dot4_i32_i8` exists for, and the repack
 it needs is already there (`LING3_DOT4_DENSE` measured bit-identical, only slower for *one* row). That
 is the next experiment, not a knob that is already shipped.
+
+#### D4+P4 — the card's other pieces: measured, bounded, or open (2026-12-05)
+
+The FP16 pieces of this card were settled in earlier sessions and are not re-attempted here without
+a new argument: the plain cast of the decode router / `beta` / `gate` read is **+2.4 % and golden
+3/4** (reverted), the FP16 KV-cache shadow is **bit-identical and neutral** (reverted), and the
+prepared SoA repack dot is **-7.4 %** in decode. This session adds the numbers that were missing for
+the two remaining bullets:
+
+| remaining bullet | measured bound | decision |
+| --- | --- | --- |
+| fp16 `k_absorb` / `v_absorb` | the two absorb stages are **0.091 ms per MLA layer** (0.057 + 0.034, `tools/mla_decode_bench.hip`), i.e. **0.73 ms/token, 2.3 %** of a 31.1 ms step; halving their 117 MB of F32 would save at most ~1.2 % | **not attempted**: a precision change that puts the golden gate at risk for <=1.2 %, and this card's other fp16 cast already took golden to 3/4 |
+| prefill multi-head register-Q FlashMLA / batched WMMA absorb | prefill MLA is **646 ms of a 3 754 ms pp2048 pass (17 %)**, MoE 1 239 ms (33 %) | open, and the largest remaining prefill item; the existing tiled forms are what make it 17 % rather than 45 % (`LING3_MLA_F16` off 839.5 vs on 901.7 tok/s, `LING3_MLA_TILED32` off 691.4 vs on 898.8, both 3/3 at pp2048) |
+
+The three prefill MLA knobs were re-measured at pp2048 in this session's tree to confirm the shipped
+defaults (interleaved A/B, median of 3, 3 381 rows): `LING3_MLA_F16` **839.47 -> 901.65 (+7.41 %)**,
+`LING3_MLA_TILED32` (64-query block) **691.38 -> 898.75 (+29.99 %)**, `LING3_MLA_STAGE4` **901.62 ->
+901.27 (-0.04 %, 2/3)**: the first two stay on, the third is neutral and stays on as shipped.
 
 #### D4+P4 — decode MLA: the latent sum split over position tiles (accepted, 2026-12-05)
 
