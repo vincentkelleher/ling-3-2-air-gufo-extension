@@ -132,6 +132,11 @@ with 4/4 accepted.
    from an older build; the split-K MLA's gain should grow with depth rather than shrink.
 4. Optional prefill work: pp2048 903.2 with the 901 target met, the dense and expert GEMMs within
    1.5-2x of their bounds, and every prefill lever that lost in section 9.
+5. **Re-quantisation stays where the plan put it: after the kernel work, and only with perplexity
+   plus task-quality evidence.** None was attempted in this campaign -- every accepted lever is an
+   arithmetic-preserving or reordered-fp32 change with golden 4/4 and, where the arithmetic moved,
+   `tools/ppl_check.py` parity -- so there is no re-quantised form for the gate to have passed, and
+   the risk register's entry (attention re-quantisation, default off) is unchanged.
 
 **Box state.** The model files moved: `~/Models/*` are symlinks into `/mnt/ai-secondary-dsk/models`,
 so `pod.sh` and `livepod.sh` bind-mount that path too (without it `LING3_GGUF=/models/...` does not
