@@ -383,6 +383,46 @@ baseline, `tools/ppl_check.py` mean NLL **3.10962 against 3.10962** (delta +0.00
 The narrow verification pass runs the same form (both sides of the state comparison must use one
 kernel), so the speculative state check still reports **0 of 86** entries differing.
 
+#### Prefill GEMM: the expert bucket distribution, and the shipped tile choices re-measured (2026-12-05)
+
+The card's remaining prefill question was whether a *bucket-adaptive* routed-expert tile beats the
+shipped schedule. The distribution comes first (`LING3_EXPERT_HIST=1`, one 1 024-row chunk of the
+3 381-row fixture, per layer):
+
+| statistic | value (141-264 occupied buckets a layer) |
+| --- | --- |
+| pairs per layer | 8 192 (4 096 rows x top-2) |
+| occupied experts | 141-264 of 512 |
+| mean bucket size | 31-58 pairs (62-116 rows) |
+| buckets of 1-16 pairs | 71-182 |
+| buckets of 17-32 pairs | 2-35 |
+| buckets above 32 pairs | 44-76 |
+| 16-row tiles / 32-row tiles the schedule would need | 594-681 / 342-445 |
+
+So the buckets are **bimodal**: a long tail of small ones (half of them under 32 rows) and a body of
+large ones. The large ones already get the 128-row dense tile; the small ones are one tile each, so
+the only way a narrower tile could help is by cutting the *weight* read of a small bucket -- and it
+cannot, because one tile is already the minimum. That is why the 32- and 64-row bucket tiles measured
+**-12.1 %** and **-5 %** in P3 (already recorded above), and why no new tile is shipped here. The
+distribution is what makes writing the narrower tile once second-guessable; measuring it twice is not.
+
+The two bucket-schedule choices that are toggles were re-measured at pp2048 (chunk 1 024, 3 381
+rows, interleaved A/B, median of 3, one binary):
+
+| lever | off | on | delta | wins |
+| --- | --- | --- | --- | --- |
+| `LING3_WMMA_MOE` (WMMA int8 bucket GEMM vs the prepared dot) | 128.23 | **899.57** | **+601 %** | 3/3 |
+| `LING3_EXPERT_DOT2` (vectorised grouped pair dots) | 898.27 | **899.72** | +0.16 % | 2/3 |
+
+The first is the single largest prefill lever on this box and its default (on) is confirmed; the
+second is neutral-to-slightly-positive and stays on.
+
+Campaign-level matrix on the tree that carries `LING3_MLA_SPLITK` (`matrix.sh splitk quick`, GPU
+exclusive, medians of 2): pp512 **864.4**, pp2048 **903.2**, pp4096 **913.3**, pp8192 **903.7**;
+decode depth 0/512/2048/8192 **31.99 / 31.74 / 30.80 / 27.94**; TG128 **31.92**, TG256 **31.86**;
+MTP loop 0.23 s for 8 tokens with 4/4 accepted. pp2048 is past the card's 901 target on this tree,
+and the dense side is where the campaign left it (128/256-row tiles, one quantisation per norm).
+
 ### Measurement base: active bytes per token, and the stage profile beside them (2026-12-01, GPU exclusive)
 
 The analysis' numbers were checked against what the engine actually reads. `LING3_BYTES=1` makes
