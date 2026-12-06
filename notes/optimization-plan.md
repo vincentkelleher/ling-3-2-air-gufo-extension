@@ -105,6 +105,21 @@ The matrix recorded below (pp512 864.4 / pp2048 903.2 / pp4096 913.3 / pp8192 90
 `ling3_air_forward_test` from the same commit the module was installed from, which is how every
 earlier "deployed build" row in this file was taken.
 
+### Audit status (2026-12-06): what is closed, what is open
+
+An independent audit of the completion claim raised seven objections. Their state, so the next
+session starts from fact rather than from a task tree:
+
+| # | objection | state |
+| --- | --- | --- |
+| 1 | speculation does not pay on normal workloads | **OPEN.** Greedy live suite median -0.7 %, temperature 1 -0.1 %; the 1.10x is the 100 %-acceptance engine loop. The verify pass is 45.8 ms for two rows and the pair dot is 205 GB/s against 316 for one row; the pair-`v_dot4` form was built and **rejected** (205 -> 210 GB/s on the 4096x2560 shape, worse on three others, 0 mismatches), so the next lever is the routed gather's pair form (14.4 ms for two rows) |
+| 2 | zero-copy KDA/MLA rollback absent | **CLOSED** -- the MLA cache needs no copy at all (append-only, rows >= live are overwritten before read); snapshot is the KDA copy alone, 0.86 ms, state check 0 of 86 |
+| 3 | D4+P4's prefill half missing | **OPEN.** prefill MLA is 646 ms of a 3 754 ms pp2048 pass (17 %); multi-head register-Q FlashMLA / batched WMMA absorb is not implemented, and task-d4p4's "complete" therefore over-claims its card |
+| 4 | pp4096/pp8192 baselines invalid | **CLOSED** -- `matrix.sh` repeated the 3 381-row fixture; it now builds real fixtures and the numbers are 424 / 3 381 / 3 256 / 6 494 rows, **806.3 tok/s at 6 494 rows** rather than 903.7 |
+| 5 | quality/gate evidence incomplete | **PARTLY CLOSED.** Median-of-3 prefill runs and the corrected sizes are in; still missing: the split-K's top-k/KL agreement on the 44-row probe, a median-3 A/B of the speculation changes across depths, and an explicit MTP on/off arm in the matrix |
+| 6 | QFN comparison | **OPEN, environment.** The only same-box QFN numbers are another checkpoint's service (Qwen4-35B in `ls-qwen4`), which cannot be resident with this model on a 124 GB GTT; the kernel inspection (`notes/optimization-plan.md`, Gufo's native QFN kernels) is the reusable-technique half and is done |
+| 7 | artifacts and branches | **CLOSED for branches** (all 54 campaign branches are on origin); the live-check output is recorded in this file rather than as a saved log, and `ls-qwen4` is stopped with its restart line saved |
+
 ### Handoff — the 2026-12-06 session (read this first)
 
 **Where the build is.** `master` at `6555a00`, pushed; tree = `/work/ext-build-0381` (Gufo 0.38.1);
