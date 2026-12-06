@@ -458,6 +458,30 @@ the integer work per weight byte, which is exactly the case `v_dot4_i32_i8` exis
 it needs is already there (`LING3_DOT4_DENSE` measured bit-identical, only slower for *one* row). That
 is the next experiment, not a knob that is already shipped.
 
+#### The split-K latent sum's greedy agreement at depth, measured (2026-12-06, audit follow-up)
+
+The quality policy asks for a reordered-arithmetic change to record its logit delta and its token
+agreement *alongside* golden, not in place of it. At depth 8 192, 32 generated tokens, the same
+prompt and the same binary:
+
+| arm | tokens | rate |
+| --- | --- | --- |
+| `LING3_MLA_SPLITK=0` | 156905 156897 156895 156895 156895 156895 156892 156892 198 743 44737 300 259 3267 2023 300 **10268** 341 3825 ... | 24.48 tok/s |
+| `LING3_MLA_SPLITK=1` | 156905 156897 156895 156895 156895 156895 156892 156892 198 743 44737 300 259 3267 2023 300 **14070** 5550 341 ... | 28.00 tok/s |
+
+The streams agree for **15 of 32** tokens and then diverge: at 8 192 positions the fp32 tile-order
+difference (max abs 7.6e-08 on the latent vector, `tools/mla_decode_bench.hip`) is amplified through
+42 layers of residual into a different argmax, exactly as the earlier fp16 experiments showed a
+2.4e-05 drift eventually flipping tokens. That is **not** a defect in either form -- both are fp32
+sums in different orders -- but it is the one place where this campaign's largest decode win changes
+served tokens at long context, so it is recorded and the escape hatch is named: **`LING3_MLA_SPLITK=0`
+restores bit-for-bit agreement** with the pre-change token stream for a user who needs byte identity
+with earlier outputs.
+
+Golden 4/4 (short prompts) and `tools/ppl_check.py` parity hold with it on, which is what the policy
+requires of a reordering; the depth-8k divergence above is the greedy-agreement column that goes
+beside them, not a replacement for them.
+
 #### Zero-copy MLA rollback: the cache copy is gone (accepted, 2026-12-06)
 
 The objective names "zero-copy KDA/MLA rollback" as a mechanism, and the snapshot still copied every
